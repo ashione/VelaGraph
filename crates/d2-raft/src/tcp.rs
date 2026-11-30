@@ -259,15 +259,17 @@ impl TcpNode {
         );
         create_data_dir(&config.data_dir)?;
         crate::node::bind_durable_identity(&config.data_dir, 0, config.id)?;
-        let (log_store, state_machine) = DurableLogStore::open_for_node(&config.data_dir).await?;
+        let (log_store, worker) = DurableLogStore::open_for_node(&config.data_dir).await?;
+        let state_machine = worker.state.clone();
         let raft = Raft::new(
             config.id,
             raft_config,
             crate::raft_grpc::GrpcNetworkFactory,
-            log_store,
-            state_machine.clone(),
+            log_store.clone(),
+            worker,
         )
         .await?;
+        log_store.worker_started();
 
         let (stop, receiver) = watch::channel(false);
         let raft_task = tokio::spawn(crate::raft_grpc::serve(

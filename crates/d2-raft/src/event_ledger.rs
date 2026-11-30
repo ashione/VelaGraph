@@ -2581,7 +2581,21 @@ pub(super) fn history_page(
 }
 
 pub(super) fn reject_orphans(db: &DB) -> anyhow::Result<()> {
-    if let Some(item) = db
+    reject_snapshot_orphans(&db.snapshot())
+}
+
+pub(super) fn verify_purge_rows(
+    snapshot: &Snapshot<'_>,
+    descriptor: Option<&Descriptor>,
+) -> anyhow::Result<()> {
+    match descriptor {
+        Some(expected) => walk(snapshot, expected, |_, _, _| Ok(())).map(drop),
+        None => reject_snapshot_orphans(snapshot),
+    }
+}
+
+fn reject_snapshot_orphans(snapshot: &Snapshot<'_>) -> anyhow::Result<()> {
+    if let Some(item) = snapshot
         .iterator(IteratorMode::From(PREFIX, Direction::Forward))
         .next()
     {

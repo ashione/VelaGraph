@@ -18,6 +18,7 @@ mod coordinator_state;
 mod d1;
 mod decision_segments;
 mod durable_log_store;
+mod durable_worker;
 mod log_store;
 pub mod managed_rpc;
 mod network;

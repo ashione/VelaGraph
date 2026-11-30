@@ -121,7 +121,8 @@ impl Node {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create data dir {}", dir.display()))?;
         bind_durable_identity(dir, registry.group_id(), id)?;
-        let (log_store, state_machine) = DurableLogStore::open_for_node(dir).await?;
+        let (log_store, worker) = DurableLogStore::open_for_node(dir).await?;
+        let state_machine = worker.state.clone();
         let config = Arc::new(
             Config {
                 heartbeat_interval: 100,
@@ -136,14 +137,8 @@ impl Node {
             policy: policy.clone(),
             from: id,
         };
-        let raft = openraft::Raft::new(
-            id,
-            config,
-            network,
-            log_store.clone(),
-            state_machine.clone(),
-        )
-        .await?;
+        let raft = openraft::Raft::new(id, config, network, log_store.clone(), worker).await?;
+        log_store.worker_started();
         let registration = match registry.register(id, raft.clone()).await {
             Ok(registration) => registration,
             Err(error) => {

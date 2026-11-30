@@ -117,8 +117,30 @@ A purged index must be covered by the applied state. At the same index the
 full IDs must match, and at an earlier index the purged ID must precede the
 applied ID. An inconsistent pair fails startup before committed suffix replay
 or startup log cleanup. A valid pair can still replay a retained committed
-suffix or clean up to an already published snapshot. Coordinating live purge
-with concurrent snapshot installation remains open in [#124](https://github.com/ashione/VelaGraph/issues/124).
+suffix or clean up to an already published snapshot.
+
+Both durable node constructors bind the OpenRaft worker to its log store.
+Startup cleanup checks the published cut immediately. A live purge ahead of
+publication releases the state lock and waits for apply or snapshot installation.
+The worker signals completion, cancellation, and exit. Before deletion the store
+holds the state publication lock, the log lock, and a fresh state DB snapshot.
+It checks the full applied ID, the published metadata bytes, and their raw ledger
+rows through the existing structural walker. An interior endpoint must match a
+retained log ID or the previous purge marker. At the exact applied ID a snapshot
+can legitimately cover a hole or replace an uncommitted suffix. The existing
+synchronous batch deletes the prefix and advances the marker together.
+A storage error or wait expiry stops further bound purges until reopen.
+Standalone `DurableLogStore::open` remains available for raw storage tools.
+
+The provisional local wait ceiling is five seconds per purge, including lock
+acquisition and validation. Notifications share the original deadline. A check
+after synchronous validation prevents a new deletion once the deadline has
+expired. A running RocksDB write can finish later. The original OpenRaft
+200 ms final-install RPC budget still applies to the caller.
+`cargo test --release --locked -p d2-raft --test raft_grpc eight_mib_snapshot_final_ack_and_reopen -- --ignored --exact --nocapture`
+measures the final chunk ACK and checks the persisted boundary and reopened
+value. Policy qualification under load and fresh-process crash cuts are tracked
+in [#124](https://github.com/ashione/VelaGraph/issues/124).
 
 `Node::start_durable` / `Cluster::start_durable` expose the same stores for
 in-process restart tests. `tests/durable.rs` initializes three voters, writes a

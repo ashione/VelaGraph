@@ -5,10 +5,14 @@
 //! and vote write uses a synchronous write so acknowledged Raft state survives
 //! process restart.
 
+use crate::durable_worker::{stopped, terminate, DurableWorker, Phase};
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::{timeout_at, Instant};
 
 use openraft::storage::{LogFlushed, RaftLogStorage};
 use openraft::{
@@ -24,6 +28,9 @@ use crate::types::{NodeId, TypeConfig};
 // Soft encoded-byte cap: an oversized first entry remains indivisible.
 const CATCHUP_MAX_ENTRIES: usize = 256;
 const CATCHUP_MAX_BYTES: usize = 1024 * 1024;
+
+// Local storage wait budget. Each purge has a single absolute deadline.
+const PURGE_WAIT: Duration = Duration::from_secs(5);
 
 const LOG_PREFIX: &[u8] = b"raft/log/";
 const LOG_PREFIX_END: &[u8] = b"raft/log0";
@@ -65,6 +72,13 @@ where
 #[derive(Clone)]
 pub struct DurableLogStore {
     inner: Arc<Mutex<DurableLogStoreInner>>,
+    publication: Option<Publication>,
+}
+
+#[derive(Clone)]
+struct Publication {
+    state: Weak<StateMachine>,
+    progress: watch::Sender<Phase>,
 }
 
 struct DurableLogStoreInner {
@@ -80,12 +94,13 @@ impl DurableLogStore {
         let db = DB::open(&options, path.as_ref())?;
         Ok(Self {
             inner: Arc::new(Mutex::new(DurableLogStoreInner { db })),
+            publication: None,
         })
     }
     /// Validate the two persisted boundaries before OpenRaft can replay or
     /// clean up logs. Neither store has been handed to a worker at this point.
-    pub(crate) async fn open_for_node(dir: &Path) -> anyhow::Result<(Self, Arc<StateMachine>)> {
-        let logs = Self::open(dir.join("raft.db"))?;
+    pub(crate) async fn open_for_node(dir: &Path) -> anyhow::Result<(Self, DurableWorker)> {
+        let mut logs = Self::open(dir.join("raft.db"))?;
         let state = Arc::new(StateMachine::open(dir.join("state.db"))?);
         let applied = state.applied().await;
         let purged = {
@@ -96,7 +111,71 @@ impl DurableLogStore {
             log_cut_leq(purged, applied),
             "durable applied state {applied:?} does not cover purged log boundary {purged:?}"
         );
-        Ok((logs, state))
+        let (progress, _) = watch::channel(Phase::Starting);
+        logs.publication = Some(Publication {
+            state: Arc::downgrade(&state),
+            progress: progress.clone(),
+        });
+        Ok((logs, DurableWorker { state, progress }))
+    }
+
+    pub(crate) fn worker_started(&self) {
+        self.publication
+            .as_ref()
+            .expect("bound log store")
+            .progress
+            .send_if_modified(|phase| {
+                if matches!(phase, Phase::Starting) {
+                    *phase = Phase::Live;
+                    true
+                } else {
+                    false
+                }
+            });
+    }
+
+    async fn bound_purge(
+        &self,
+        state: &StateMachine,
+        progress: &watch::Sender<Phase>,
+        target: LogId<NodeId>,
+        deadline: Instant,
+    ) -> Result<(), StorageError<NodeId>> {
+        let mut updates = progress.subscribe();
+        loop {
+            let phase = updates.borrow_and_update().clone();
+            if let Phase::Terminal(error) = phase {
+                return Err(error.as_ref().clone());
+            }
+            let published = state.publication().await;
+            if log_cut_leq(Some(target), published.last_applied_log) {
+                // Physical checkpoints take the same state -> log lock order.
+                let inner = self.inner.lock().await;
+                return blocking_section(|| {
+                    state.with_verified_purge_state(&published, || {
+                        inner.check_purge_endpoint(target, published.last_applied_log)?;
+                        let phase = progress.borrow();
+                        if let Phase::Terminal(error) = &*phase {
+                            return Err(error.as_ref().clone());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(stopped("durable purge deadline expired"));
+                        }
+                        inner.purge(target)
+                    })
+                });
+            }
+            if matches!(phase, Phase::Starting)
+                || !log_cut_leq(published.last_applied_log, Some(target))
+            {
+                return Err(stopped("published state does not cover purge identity"));
+            }
+            drop(published);
+            updates
+                .changed()
+                .await
+                .map_err(|_| stopped("durable publication channel closed"))?;
+        }
     }
 
     // Lock is retained across both physical checkpoints. No purge policy changes.
@@ -134,6 +213,53 @@ impl DurableLogStore {
 }
 
 impl DurableLogStoreInner {
+    fn check_purge_endpoint(
+        &self,
+        target: LogId<NodeId>,
+        applied: Option<LogId<NodeId>>,
+    ) -> Result<(), StorageError<NodeId>> {
+        let previous = self.last_purged()?;
+        if !log_cut_leq(previous, Some(target)) {
+            return Err(stopped("durable purge would regress its boundary"));
+        }
+        // The exact applied ID can come from an installed snapshot spanning
+        // a local hole or a conflicting uncommitted suffix. For an interior
+        // cut, require an actual retained row or the exact prior purge ID.
+        if Some(target) != applied && Some(target) != previous {
+            #[derive(serde::Deserialize)]
+            struct Identity {
+                log_id: LogId<NodeId>,
+            }
+            let bytes = self
+                .db
+                .get(log_key(target.index))
+                .map_err(read_error)?
+                .ok_or_else(|| stopped("durable purge endpoint missing"))?;
+            if serde_json::from_slice::<Identity>(&bytes)
+                .map_err(read_error)?
+                .log_id
+                != target
+            {
+                return Err(stopped("durable purge endpoint identity mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    fn purge(&self, target: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        let end = target
+            .index
+            .checked_add(1)
+            .map_or_else(|| LOG_PREFIX_END.to_vec(), log_key);
+        let mut batch = WriteBatch::default();
+        batch.delete_range(LOG_PREFIX.to_vec(), end);
+        batch.put(
+            LAST_PURGED_KEY,
+            serde_json::to_vec(&target).map_err(write_error)?,
+        );
+        self.write_batch(batch)
+    }
+
     fn write_batch(&self, batch: WriteBatch) -> Result<(), StorageError<NodeId>> {
         let mut options = WriteOptions::default();
         options.set_sync(true);
@@ -377,15 +503,21 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let inner = self.inner.lock().await;
-        blocking_section(|| {
-            let end = log_key(log_id.index.saturating_add(1));
-            let value = serde_json::to_vec(&log_id).map_err(write_error)?;
-            let mut batch = WriteBatch::default();
-            batch.delete_range(LOG_PREFIX.to_vec(), end);
-            batch.put(LAST_PURGED_KEY, value);
-            inner.write_batch(batch)
-        })
+        let Some(Publication { state, progress }) = &self.publication else {
+            let inner = self.inner.lock().await;
+            return blocking_section(|| inner.purge(log_id));
+        };
+        let state = state
+            .upgrade()
+            .ok_or_else(|| terminate(progress, stopped("durable state machine dropped")))?;
+        let deadline = Instant::now() + PURGE_WAIT;
+        timeout_at(
+            deadline,
+            self.bound_purge(&state, progress, log_id, deadline),
+        )
+        .await
+        .unwrap_or_else(|_| Err(stopped("durable purge deadline expired")))
+        .map_err(|error| terminate(progress, error))
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -599,7 +731,7 @@ mod tests {
     }
 }
 
-fn log_cut_leq(a: Option<LogId<NodeId>>, b: Option<LogId<NodeId>>) -> bool {
+pub(crate) fn log_cut_leq(a: Option<LogId<NodeId>>, b: Option<LogId<NodeId>>) -> bool {
     match (a, b) {
         (None, _) => true,
         (Some(_), None) => false,
