@@ -105,7 +105,52 @@ Unactivated participants and participants with visibility disabled or behind
 the requested version cannot be selected. Discard a sample on poll failure.
 The caller controls polling and backoff; the client performs one request.
 
-The managed gateway currently pins a single participant endpoint per member.
-A router using these hints must still submit every required member for normal
-admission and verify its proof at the exact requested version. The public
-fixed-session readiness endpoint continues to exercise that full capture.
+## Explicit-version session failover
+
+`Gateway::bind_remote_with_read_alternate` accepts one additional approved
+managed endpoint for one data member. Startup validates the primary routes.
+Once the gateway is running, a new materialized `OpenSession(Some(V))` tries
+the configured primary first. An unavailable or timed-out capture, or a member
+behind V, permits one more complete capture with that member's alternate. The
+alternate must have a distinct address and node ID and match the primary's
+group, shard, epoch, mode, authority and complete cohort.
+
+Both attempts use the requested V and the original acquisition, request and
+session time bounds. The first gets up to half the available acquisition time
+so the alternate has time to respond. Each attempt may repeat admission and
+capture work up to the existing per-capture limits. The gateway publishes a
+session only after it verifies every required member. A retained session reads
+its original materialized data. Writes, latest-version opens and data-local
+query sessions continue to use their configured endpoints.
+
+The gateway performs this fallback on demand. A test-only comparison polls the
+alternate's bound Visibility RPC once per explicit open and tries it first if
+it can serve V. The test runs two public gRPC gateways against the same
+three-voter data group, second data shard and coordinator on loopback. It
+measures from stopping the elected Raft node to the first successful V2 open.
+Each driver retries failed opens after 20 ms and checks a distinct vertex in
+each shard. It also checks future-version rejection and quorum loss with a
+previously opened session still in use. All listeners are already bound before
+the measured failure. The fixture keeps the third voter from campaigning so
+both policies encounter the same eligible successor.
+
+Run the paired regression with
+`cargo test --locked -p replicated-graph --lib explicit_version_read_selection_after_leader_loss -- --nocapture`.
+The output includes elapsed microseconds, failed public opens, failed internal
+capture attempts and extra gRPC probes dispatched. Each invocation starts a
+fresh cluster.
+
+Ten paired runs on one Apple Silicon host (Rust 1.100.0, debug profile) all
+returned V2 and the expected rows from both shards. Latencies are medians;
+failure and probe counts are totals across ten rounds.
+
+| Phase | Selection | Time to complete open | Failed opens | Failed captures | Extra probe RPCs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Healthy | Primary first | 4.76 ms | 0 | 0 | 0 |
+| Healthy | Probe alternate | 5.27 ms | 0 | 0 | 10 |
+| Leader loss | Primary first | 1094.53 ms | 454 | 918 | 0 |
+| Leader loss | Probe alternate | 1094.22 ms | 453 | 907 | 463 |
+
+The small recovery-time difference and healthy-request overhead favor
+request-time retries for this fixture. Cached background observations and
+multi-host recovery timing remain separate experiments.

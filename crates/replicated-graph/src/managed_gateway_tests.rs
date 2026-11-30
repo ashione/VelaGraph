@@ -3106,3 +3106,6 @@ async fn reusable_gateway_client_close_after_submit_dispatch_is_unknown() {
     // The controlled peer received the command. Unknown must not be interpreted
     // as proof of non-execution; this test does not simulate a durable commit.
 }
+
+#[path = "managed_gateway_read_selection_tests.rs"]
+mod read_selection;

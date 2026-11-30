@@ -646,6 +646,15 @@ impl Client {
             _admitted: admitted,
         })
     }
+    /// Count outgoing gRPC dispatches on this transport for isolated validation.
+    #[cfg(feature = "test-hooks")]
+    pub fn dispatched_calls(&self) -> u64 {
+        self.transport.dispatched.load(Ordering::Relaxed)
+    }
+    /// Configured transport address, including for lazy connections.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
