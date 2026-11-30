@@ -139,7 +139,14 @@ expired. A running RocksDB write can finish later. The original OpenRaft
 200 ms final-install RPC budget still applies to the caller.
 `cargo test --release --locked -p d2-raft --test raft_grpc eight_mib_snapshot_final_ack_and_reopen -- --ignored --exact --nocapture`
 measures the final chunk ACK and checks the persisted boundary and reopened
-value.
+value. For a two-target comparison on the same host, run
+`cargo test --release --locked -p d2-raft --test raft_grpc concurrent_eight_mib_snapshot_acks_and_purges -- --ignored --exact --nocapture`.
+Each target stages its own 8 MiB snapshot. A barrier releases the two final
+requests together. The probe verifies their measured intervals overlap and
+reports microseconds from each final request to its ACK and to observation of
+the matching Raft purge marker. Both targets then reopen and check their
+distinct 4 MiB values. The purge observation includes installation and metrics
+delivery. The internal storage wait budget still needs separate qualification.
 
 `coordinator_snapshot_purge_recovers_across_process_death` kills the writer
 before snapshot sync, after sync, after the worker signals publication, after

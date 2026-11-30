@@ -9,7 +9,11 @@ use openraft::{
     storage::RaftSnapshotBuilder,
     BasicNode, Vote,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
 use tokio::time::{sleep, timeout};
 async fn node(id: u64, path: &std::path::Path) -> anyhow::Result<TcpNode> {
     TcpNode::start(TcpNodeConfig {
@@ -303,13 +307,46 @@ async fn zero_http2_window_cannot_hold_raft_admission() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit release-profile snapshot latency probe"]
 async fn eight_mib_snapshot_final_ack_and_reopen() -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(20),
+        install_eight_mib(2, 0, &tokio::sync::Barrier::new(1)),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit release-profile concurrent snapshot latency probe"]
+async fn concurrent_eight_mib_snapshot_acks_and_purges() -> anyhow::Result<()> {
+    let ready = tokio::sync::Barrier::new(2);
+    timeout(Duration::from_secs(30), async {
+        let (a, b) = tokio::try_join!(
+            install_eight_mib(2, 0, &ready),
+            install_eight_mib(3, 1, &ready)
+        )?;
+        let overlap = a
+            .end
+            .min(b.end)
+            .saturating_duration_since(a.start.max(b.start));
+        anyhow::ensure!(!overlap.is_zero(), "final RPCs did not overlap");
+        eprintln!("final_rpc_overlap_us={}", overlap.as_micros());
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+async fn install_eight_mib(
+    target_id: u64,
+    byte: u8,
+    ready: &tokio::sync::Barrier,
+) -> anyhow::Result<Range<Instant>> {
     use openraft::storage::{RaftLogStorage, RaftStateMachine};
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
     let a = tempfile::tempdir()?;
     let b = tempfile::tempdir()?;
     let mut source = std::sync::Arc::new(d2_raft::StateMachine::open(a.path())?);
-    // Two encoded bytes per zero including the separator.
-    let value = vec![0u8; 4 * 1024 * 1024];
+    // Two encoded bytes per single-digit value including the separator.
+    let value = vec![byte; 4 * 1024 * 1024];
     let installed = LogId::new(CommittedLeaderId::new(3, 1), 9);
     source
         .apply([Entry {
@@ -320,36 +357,53 @@ async fn eight_mib_snapshot_final_ack_and_reopen() -> anyhow::Result<()> {
     let image = source.build_snapshot().await?;
     let bytes = image.snapshot.into_inner();
     assert!((8 * 1024 * 1024..8 * 1024 * 1024 + 128).contains(&bytes.len()));
-    let target = node(2, b.path()).await?;
+    let target = node(target_id, b.path()).await?;
     let mut client = GrpcNetworkFactory
-        .new_client(2, &BasicNode::new(&target.raft_addr))
+        .new_client(target_id, &BasicNode::new(&target.raft_addr))
         .await;
     let ttl = openraft::Config::default().install_snapshot_timeout();
     assert_eq!(ttl, Duration::from_millis(200));
+    let request = |offset: usize, data: &[u8], done| InstallSnapshotRequest {
+        vote: Vote::new_committed(9, 1),
+        meta: image.meta.clone(),
+        offset: offset as u64,
+        data: data.to_vec(),
+        done,
+    };
+    let mut chunks = bytes.chunks(512 * 1024);
+    let last = chunks.next_back().unwrap();
     let mut offset = 0;
-    for chunk in bytes.chunks(512 * 1024) {
-        let done = offset + chunk.len() == bytes.len();
-        let request = InstallSnapshotRequest {
-            vote: Vote::new_committed(9, 1),
-            meta: image.meta.clone(),
-            offset: offset as u64,
-            data: chunk.to_vec(),
-            done,
-        };
-        let start = std::time::Instant::now();
-        let ack = client
-            .install_snapshot(request, RPCOption::new(ttl))
+    for chunk in chunks {
+        client
+            .install_snapshot(request(offset, chunk, false), RPCOption::new(ttl))
             .await?;
-        if done {
-            assert_eq!(ack.vote, Vote::new_committed(9, 1));
-            eprintln!(
-                "{} byte snapshot final RPC ACK in {:?}",
-                bytes.len(),
-                start.elapsed()
-            );
-        }
         offset += chunk.len();
     }
+    let final_request = request(offset, last, true);
+    let mut metrics = target.raft.metrics();
+    ready.wait().await;
+    let start = Instant::now();
+    let ack = async {
+        let ack = client
+            .install_snapshot(final_request, RPCOption::new(ttl))
+            .await?;
+        assert_eq!(ack.vote, Vote::new_committed(9, 1));
+        anyhow::Ok(Instant::now())
+    };
+    let observe_purge = async {
+        metrics.wait_for(|m| m.purged == Some(installed)).await?;
+        anyhow::Ok(start.elapsed())
+    };
+    let (acked, purged) = tokio::try_join!(ack, observe_purge)?;
+    assert!(acked - start <= ttl, "final ACK exceeded {ttl:?}");
+    eprintln!(
+        "target={target_id} snapshot_bytes={} final_ack_us={} purge_observed_us={}",
+        bytes.len(),
+        (acked - start).as_micros(),
+        purged.as_micros()
+    );
+    // Keep shutdown and cold-open IO outside both targets' measurement windows.
+    ready.wait().await;
     assert_eq!(target.state_machine.applied().await, Some(installed));
     target.shutdown().await;
     let mut raw = d2_raft::DurableLogStore::open(b.path().join("raft.db"))?;
@@ -358,14 +412,14 @@ async fn eight_mib_snapshot_final_ack_and_reopen() -> anyhow::Result<()> {
         Some(installed)
     );
     drop(raw);
-    let reopened = node(2, b.path()).await?;
+    let reopened = node(target_id, b.path()).await?;
     assert_eq!(reopened.state_machine.applied().await, Some(installed));
     assert_eq!(
         reopened.state_machine.get_raw(b"large").await.as_deref(),
         Some(value.as_slice())
     );
     reopened.shutdown().await;
-    Ok(())
+    Ok(start..acked)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
