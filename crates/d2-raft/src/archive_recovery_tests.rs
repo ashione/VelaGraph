@@ -824,16 +824,17 @@ async fn archive_retirement_crash_child() -> anyhow::Result<()> {
     anyhow::bail!("parent must kill child after retirement sync and before publication")
 }
 
+struct Child(std::process::Child);
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn process_death_after_index_retirement_sync_recovers_exact_old_id_plan_and_v(
 ) -> anyhow::Result<()> {
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     for profile in profiles() {
         for append in [false, true] {
             let dir = tempfile::tempdir()?;
@@ -1594,3 +1595,6 @@ async fn bound_purge_verifies_raw_coordinator_rows_without_loading_a_journal() -
     }
     Ok(())
 }
+
+#[path = "purge_crash_tests.rs"]
+mod purge_crash_tests;
