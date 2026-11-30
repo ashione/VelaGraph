@@ -174,9 +174,18 @@ impl Cluster {
                 (initialize && i == 0).then_some(bootstrap.as_str()),
             )?);
         }
-        let leader = timeout(Duration::from_secs(35), async {
+        let leader = Self::ready_leader(&addresses, &[0, 1, 2]).await?;
+        Ok(Self {
+            addresses,
+            leader,
+            _processes: processes,
+            _dirs: dirs,
+        })
+    }
+    async fn ready_leader(addresses: &[SocketAddr], candidates: &[usize]) -> anyhow::Result<usize> {
+        timeout(Duration::from_secs(35), async {
             loop {
-                for i in 0..3 {
+                for &i in candidates {
                     if let Ok(ControlResponse::Status(status)) =
                         send_control(&addresses[4 * i + 1].to_string(), ControlRequest::Status)
                             .await
@@ -203,13 +212,7 @@ impl Cluster {
             }
         })
         .await
-        .context("typed shard leader readiness")?;
-        Ok(Self {
-            addresses,
-            leader,
-            _processes: processes,
-            _dirs: dirs,
-        })
+        .context("typed shard leader readiness")
     }
     fn stop(&mut self) -> anyhow::Result<()> {
         for process in &mut self._processes {
@@ -878,14 +881,30 @@ impl Proxy {
     }
 }
 async fn unknown_outcome(endpoint: SocketAddr, identity: RemoteIdentity) -> anyhow::Result<()> {
-    let proxy = Proxy::start(endpoint).await?;
-    let mut slow = Client::connect(proxy.address, identity, Duration::from_millis(500)).await?;
-    slow.probe(SHARD).await?;
     let mut direct = Client::connect(endpoint, identity, BUDGET)
         .await
         .context("connect leader")?;
     let before = direct.metadata(SHARD).await?.2;
     let request = write(10, Some(before));
+    lose_write_reply(endpoint, identity, &request).await?;
+    ensure!(
+        direct.metadata(SHARD).await?.2 == before + 1,
+        "timed-out write actually committed; no rollback inference"
+    );
+    assert!(
+        matches!(direct.write(request).await?,D1Result::Write {status:D1WriteStatus::Duplicate,sequence,..} if sequence==before+1)
+    );
+    Ok(())
+}
+
+async fn lose_write_reply(
+    endpoint: SocketAddr,
+    identity: RemoteIdentity,
+    request: &D1WriteRequest,
+) -> anyhow::Result<()> {
+    let proxy = Proxy::start(endpoint).await?;
+    let mut slow = Client::connect(proxy.address, identity, Duration::from_millis(500)).await?;
+    slow.probe(SHARD).await?;
     proxy.paused.send(true)?;
     let before_gate = format!("{:?}", proxy.evidence);
     let pending_request = request.clone();
@@ -912,13 +931,6 @@ async fn unknown_outcome(endpoint: SocketAddr, identity: RemoteIdentity) -> anyh
         "unknown write outcome must preserve request identity: {result:?}"
     );
     proxy.paused.send(false)?;
-    ensure!(
-        direct.metadata(SHARD).await?.2 == before + 1,
-        "timed-out write actually committed; no rollback inference"
-    );
-    assert!(
-        matches!(direct.write(request).await?,D1Result::Write {status:D1WriteStatus::Duplicate,sequence,..} if sequence==before+1)
-    );
     Ok(())
 }
 
@@ -1591,3 +1603,84 @@ async fn graph_engine_recovers_department_membership_after_voter_restart() -> an
 
 #[path = "support/graph_replication_delivery.rs"]
 mod graph_replication_delivery;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_write_reply_and_snapshot_cursor_across_leader_loss() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(90), failover_with_pending_retry()).await?
+}
+
+async fn failover_with_pending_retry() -> anyhow::Result<()> {
+    let mut cluster = Cluster::start().await?;
+    let old = cluster.leader;
+    let endpoint = cluster.grpc(old);
+    let owner = cluster.identity(old);
+    let mut writer = Client::connect(endpoint, owner, BUDGET).await?;
+    // One row beyond the page boundary. Only that last row changes in the
+    // ambiguous write, making an accidental snapshot refresh visible.
+    let tail = u32::try_from(remote::MAX_PAGE_ROWS)?;
+    let keys = (0..=tail).collect::<Vec<_>>();
+    let mut sequence = 0;
+    for (batch, chunk) in keys.chunks(512).enumerate() {
+        let mut request = write(u8::try_from(batch + 1)?, Some(sequence));
+        request.operations = chunk
+            .iter()
+            .map(|i| WriteOp::put(i.to_be_bytes(), [1]))
+            .collect();
+        sequence += 1;
+        assert!(matches!(writer.write(request).await?, D1Result::Write {
+            sequence: s, status: D1WriteStatus::Committed, ..
+        } if s == sequence));
+    }
+    let snapshots = SnapshotClient::connect(endpoint, owner, BUDGET).await?;
+    let old_view = snapshots.open(SHARD, BUDGET).await?;
+    assert_eq!(old_view.sequence, sequence);
+    let first = snapshots.page(old_view.clone(), None, BUDGET).await?;
+    assert_eq!(first.entries.len(), remote::MAX_PAGE_ROWS);
+    let old_first_rows = first.entries;
+    let cursor = first.next.context("old snapshot must have a second page")?;
+
+    let mut pending = write(191, Some(sequence));
+    pending.operations = vec![WriteOp::put(tail.to_be_bytes(), [2])];
+    lose_write_reply(endpoint, owner, &pending).await?;
+    assert_eq!(writer.metadata(SHARD).await?.2, sequence + 1);
+    let last = snapshots
+        .page(old_view, Some(cursor.clone()), BUDGET)
+        .await?;
+    assert_eq!(last.entries, vec![(tail.to_be_bytes().to_vec(), vec![1])]);
+    assert!(last.next.is_none());
+
+    let mut killed = cluster._processes.remove(old);
+    killed.process.0.kill()?;
+    killed.process.0.wait()?;
+    killed.success = true;
+    let survivors: Vec<_> = (0..3).filter(|i| *i != old).collect();
+    let elected = Cluster::ready_leader(&cluster.addresses, &survivors).await?;
+    let mut writer =
+        Client::connect(cluster.grpc(elected), cluster.identity(elected), BUDGET).await?;
+    assert!(
+        matches!(writer.write(pending.clone()).await?, D1Result::Write {
+        status: D1WriteStatus::Duplicate, sequence: s, applied_operations: 1,
+    } if s == sequence + 1)
+    );
+    pending.operations = vec![WriteOp::put(tail.to_be_bytes(), [3])];
+    assert!(matches!(
+        writer.write(pending).await,
+        Err(RemoteError::Application(D1Error::IdempotencyConflict))
+    ));
+    let snapshots =
+        SnapshotClient::connect(cluster.grpc(elected), cluster.identity(elected), BUDGET).await?;
+    let fresh = snapshots.open(SHARD, BUDGET).await?;
+    assert_eq!(fresh.sequence, sequence + 1);
+    let first = snapshots.page(fresh.clone(), None, BUDGET).await?;
+    assert_eq!(first.entries, old_first_rows);
+    let next = first.next.context("new snapshot must have a second page")?;
+    assert!(matches!(
+        snapshots.page(fresh.clone(), Some(cursor), BUDGET).await,
+        Err(RemoteError::InvalidArgument)
+    ));
+    let last = snapshots.page(fresh.clone(), Some(next), BUDGET).await?;
+    assert_eq!(last.entries, vec![(tail.to_be_bytes().to_vec(), vec![2])]);
+    assert!(last.next.is_none());
+    snapshots.close(fresh, BUDGET).await?;
+    cluster.stop()
+}
