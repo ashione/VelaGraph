@@ -113,3 +113,48 @@ fn concurrent_expected_heads_and_failed_batches() {
     drop(velagraph::temporal_store::TemporalStore::open(unrelated.path()).unwrap());
     assert!(ProjectionStore::open(unrelated.path(), true).is_err());
 }
+
+#[test]
+fn open_preserves_unrelated_files_and_shard_directories() {
+    for directory in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let sentinel = root.path().join("existing");
+        if directory {
+            std::fs::create_dir(&sentinel).unwrap();
+            std::fs::write(sentinel.join("data"), b"shard").unwrap();
+        } else {
+            std::fs::write(&sentinel, b"unrelated").unwrap();
+        }
+        assert!(matches!(
+            ProjectionStore::open(root.path(), true),
+            Err(Error::CorruptData(_))
+        ));
+        let contents = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(contents.as_slice(), std::slice::from_ref(&sentinel));
+        if directory {
+            assert_eq!(std::fs::read(sentinel.join("data")).unwrap(), b"shard");
+        } else {
+            assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("new");
+    drop(ProjectionStore::open(&path, false).unwrap());
+    ProjectionStore::open(&path, true).unwrap();
+}
+
+#[test]
+fn open_does_not_adopt_an_unmarked_rocksdb() {
+    let root = tempfile::tempdir().unwrap();
+    drop(rocksdb::DB::open_default(root.path()).unwrap());
+    assert!(matches!(
+        ProjectionStore::open(root.path(), false),
+        Err(Error::CorruptData(_))
+    ));
+    let db =
+        rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), root.path(), false).unwrap();
+    assert!(db.iterator(rocksdb::IteratorMode::Start).next().is_none());
+}

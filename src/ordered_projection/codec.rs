@@ -17,11 +17,12 @@ fn append(out: &mut Vec<u8>, entries: &[Entry]) {
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
-    if !bytes.len().is_multiple_of(WIDTH) || bytes.len() / WIDTH > MAX_ROW_ENTRIES {
+    let (entries, tail) = bytes.as_chunks::<WIDTH>();
+    if !tail.is_empty() || entries.len() > MAX_ROW_ENTRIES {
         return Err(corrupt());
     }
-    bytes
-        .chunks_exact(WIDTH)
+    entries
+        .iter()
         .map(|b| {
             let e = Entry {
                 id: u64::from_be_bytes(b[..8].try_into().unwrap()),

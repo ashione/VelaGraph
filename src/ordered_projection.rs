@@ -3,7 +3,7 @@
 mod codec;
 
 use crate::{Error, ExecutionControl, Result};
-use rocksdb::{IteratorMode, Options, Snapshot, WriteBatch, WriteOptions, DB};
+use rocksdb::{Options, Snapshot, WriteBatch, WriteOptions, DB};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Mutex};
 
@@ -118,25 +118,35 @@ fn latest_row(
 impl ProjectionStore {
     /// Enable peer reuse for new rows when the saved bytes justify an extra point read.
     pub fn open(path: impl AsRef<Path>, reuse_peer: bool) -> Result<Self> {
+        let path = path.as_ref();
+        let inspect_error = |err: std::io::Error| {
+            crate::StorageNodeError::Storage(format!("inspect projection directory: {err}"))
+        };
+        let fresh = match std::fs::read_dir(path) {
+            Ok(mut entries) => entries.next().transpose().map_err(inspect_error)?.is_none(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => return Err(inspect_error(err).into()),
+        };
         let mut options = Options::default();
-        options.create_if_missing(true);
-        let db = DB::open(&options, path)?;
-        let mut sync = WriteOptions::default();
-        sync.set_sync(true);
-        match db.get(FORMAT)?.as_deref() {
-            Some([1]) => (),
-            None => {
-                if db
-                    .iterator(IteratorMode::Start)
-                    .next()
-                    .transpose()?
-                    .is_some()
-                {
-                    return Err(corrupt());
-                }
-                db.put_opt(FORMAT, [1], &sync)?;
+        options.create_if_missing(fresh);
+        options.set_error_if_exists(fresh);
+        if !fresh {
+            // Check ownership before a writable open can recover or create any DB files.
+            if !path.join("CURRENT").is_file() {
+                return Err(corrupt());
             }
-            Some(_) => return Err(corrupt()),
+            let existing = DB::open_for_read_only(&options, path, false)?;
+            if existing.get(FORMAT)?.as_deref() != Some(&[1]) {
+                return Err(corrupt());
+            }
+        }
+        let db = DB::open(&options, path)?;
+        if fresh {
+            let mut sync = WriteOptions::default();
+            sync.set_sync(true);
+            db.put_opt(FORMAT, [1], &sync)?;
+        } else if db.get(FORMAT)?.as_deref() != Some(&[1]) {
+            return Err(corrupt());
         }
         Ok(Self {
             db,
