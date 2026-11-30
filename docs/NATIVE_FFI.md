@@ -290,3 +290,9 @@ prepare and correctness checks are outside timing. These generated warm local
 measurements isolate embedding overhead; they are not RPC, production or hierarchy
 comparisons. See [initial JSON validation](NATIVE_FFI_VALIDATION.md) and the subsequent
 [packed/view comparison](NATIVE_FFI_ZERO_COPY_VALIDATION.md) for recorded results.
+
+## Ordered projection handles
+
+[Projection operations 8–10](ORDERED_PROJECTIONS.md) publish independent local
+versions and point-read ordered interval rows. Use a dedicated projection
+handle for this API.

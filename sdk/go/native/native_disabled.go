@@ -21,3 +21,14 @@ func Stats() (RuntimeStats, error)                      { return RuntimeStats{},
 func (*Store) QueryView(context.Context, []Query, QueryOptions) (*BatchView, error) {
 	return nil, ErrUnavailable
 }
+
+func OpenOrderedProjections(context.Context, string, bool) (*ProjectionStore, error) {
+	return nil, ErrUnavailable
+}
+func (*ProjectionStore) Close() error { return nil }
+func (*ProjectionStore) Publish(context.Context, uint64, ProjectionView, uint64, []ProjectionChange) (uint64, error) {
+	return 0, ErrUnavailable
+}
+func (*ProjectionStore) Point(context.Context, uint64, ProjectionView, *uint64, int64, uint64) (ProjectionPoint, error) {
+	return ProjectionPoint{}, ErrUnavailable
+}

@@ -3,6 +3,7 @@ mod bounds;
 mod engine;
 mod output;
 mod packed;
+mod projection;
 mod registry;
 mod status;
 mod wire;
@@ -158,10 +159,13 @@ pub unsafe extern "C" fn vg_call(
         out.write(Reply::default());
     }
     let out = unsafe { &mut *out };
-    let may_write = std::cell::Cell::new(op == 2 || op == 5);
+    let may_write = std::cell::Cell::new(matches!(op, 2 | 5 | 9));
     boundary(out, &may_write, || {
-        if !(1..=7).contains(&op) {
+        if !(1..=10).contains(&op) {
             return Err(status::unsupported("unknown native operation"));
+        }
+        if (8..=10).contains(&op) && len > 2 << 20 {
+            return Err(status::limit("projection request exceeds 2 MiB"));
         }
         if len > bounds::MAX_INPUT as u64 || len > isize::MAX as u64 {
             return Err(status::limit("native input limit"));
@@ -198,6 +202,8 @@ pub unsafe extern "C" fn vg_call(
             unsafe { std::slice::from_raw_parts(input, len as usize) }
         };
         match op {
+            8 => projection::open(store, data, &c, &may_write),
+            9 | 10 => projection::call(op, store, data, &c, max_output),
             1 => {
                 if store != 0 {
                     return Err(status::invalid("open requires zero store handle"));
@@ -236,16 +242,7 @@ pub unsafe extern "C" fn vg_call(
                         Ok((0, 0))
                     }
                     3 | 4 | 7 => {
-                        let max = if max_output == 0 {
-                            bounds::DEFAULT_OUTPUT
-                        } else {
-                            usize::try_from(max_output)
-                                .map_err(|_| status::limit("output limit"))?
-                        };
-                        if max > bounds::MAX_OUTPUT {
-                            return Err(status::limit("output limit"));
-                        }
-                        let output = output::Output::reserve(max)?;
+                        let output = output::Output::reserve(output_limit(max_output)?)?;
                         if op == 3 || op == 7 {
                             let q = serde_json::from_slice(data)?;
                             engine.query(q, &c, output, op == 7)
@@ -260,6 +257,16 @@ pub unsafe extern "C" fn vg_call(
                 }
             }
         }
+    })
+}
+fn output_limit(max: u64) -> Result<usize> {
+    if max > bounds::MAX_OUTPUT as u64 {
+        return Err(status::limit("output limit"));
+    }
+    Ok(if max == 0 {
+        bounds::DEFAULT_OUTPUT
+    } else {
+        max as usize
     })
 }
 /// Retire any published handle; admitted work keeps ownership until completion.

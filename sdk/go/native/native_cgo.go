@@ -364,3 +364,98 @@ func Stats() (RuntimeStats, error) {
 	}
 	return RuntimeStats{uint64(s.registered_handles), uint64(s.wire_reserved_bytes), uint64(s.plan_reserved_bytes), uint64(s.active_calls)}, nil
 }
+
+// OpenOrderedProjections opens a dedicated RocksDB. reusePeer enables compact
+// writes referencing an immutable row in the other view. Both modes read all rows.
+func OpenOrderedProjections(ctx context.Context, path string, reusePeer bool) (*ProjectionStore, error) {
+	if err := checkString(path); err != nil {
+		return nil, err
+	}
+	id, _, err := invoke(ctx, uint32(C.VG_PROJECTION_OPEN), 0, struct {
+		Path      string `json:"path"`
+		ReusePeer bool   `json:"reuse_peer"`
+	}{path, reusePeer}, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	s := new(ProjectionStore)
+	s.store.id.Store(id)
+	return s, nil
+}
+
+func (s *ProjectionStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.store.Close()
+}
+
+// Publish atomically applies the changes to one view if its head matches expected.
+func (s *ProjectionStore) Publish(ctx context.Context, pair uint64, view ProjectionView, expected uint64, changes []ProjectionChange) (uint64, error) {
+	if s == nil {
+		return 0, ErrClosed
+	}
+	id, err := s.store.handle()
+	if err != nil {
+		return 0, err
+	}
+	if view != FirstView && view != SecondView {
+		return 0, &Error{Code: CodeInvalidArgument, Message: "unknown projection view"}
+	}
+	if len(changes) > 256 {
+		return 0, &Error{Code: CodeLimit, Message: "projection row limit"}
+	}
+	type change struct {
+		Op      string             `json:"op"`
+		ID      uint64             `json:"id"`
+		Entries *[]ProjectionEntry `json:"entries,omitempty"`
+	}
+	wire := make([]change, 0, len(changes))
+	total := 0
+	for _, c := range changes {
+		if len(c.Entries) > 4096 || len(c.Entries) > 16384-total {
+			return 0, &Error{Code: CodeLimit, Message: "projection entry limit"}
+		}
+		total += len(c.Entries)
+		w := change{Op: "remove", ID: c.ID}
+		if c.Entries != nil {
+			w.Op = "set"
+			w.Entries = &c.Entries
+		}
+		wire = append(wire, w)
+	}
+	version, _, err := invoke(ctx, uint32(C.VG_PROJECTION_PUBLISH), id, struct {
+		Pair     uint64         `json:"pair"`
+		View     ProjectionView `json:"view"`
+		Expected uint64         `json:"expected_version"`
+		Changes  []change       `json:"changes"`
+	}{pair, view, expected, wire}, 0, 0)
+	return version, err
+}
+
+// Point selects the latest published version when version is nil.
+func (s *ProjectionStore) Point(ctx context.Context, pair uint64, view ProjectionView, version *uint64, validTime int64, row uint64) (ProjectionPoint, error) {
+	var result ProjectionPoint
+	if s == nil {
+		return result, ErrClosed
+	}
+	id, err := s.store.handle()
+	if err != nil {
+		return result, err
+	}
+	if view != FirstView && view != SecondView {
+		return result, &Error{Code: CodeInvalidArgument, Message: "unknown projection view"}
+	}
+	_, buf, err := invoke(ctx, uint32(C.VG_PROJECTION_POINT), id, struct {
+		Pair    uint64         `json:"pair"`
+		View    ProjectionView `json:"view"`
+		Version *uint64        `json:"version"`
+		Time    int64          `json:"valid_time"`
+		ID      uint64         `json:"id"`
+	}{pair, view, version, validTime, row}, 0, 128<<10)
+	if err != nil {
+		return result, err
+	}
+	err = json.Unmarshal(buf, &result)
+	return result, err
+}

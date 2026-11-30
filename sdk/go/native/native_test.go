@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -327,5 +328,33 @@ func TestNativeEdgePathAndCountRows(t *testing.T) {
 	}
 	if r.Results[2].Rows[0].Kind != "Count" || r.Results[2].Rows[0].Count != 1 {
 		t.Fatal(r)
+	}
+}
+
+func TestProjectionMembershipAndOrder(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenOrderedProjections(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	entries := []ProjectionEntry{{ID: 4, From: -1, To: 1}, {ID: 2, From: -1, To: 1}, {ID: 2, From: -1, To: 1}, {ID: 1, From: -1, To: 1}}
+	for _, view := range []ProjectionView{FirstView, SecondView} {
+		if v, err := s.Publish(ctx, 77, view, 0, []ProjectionChange{{ID: 8, Entries: entries}, {ID: 9, Entries: []ProjectionEntry{}}}); v != 1 || err != nil {
+			t.Fatal(v, err)
+		}
+	}
+	if _, err := s.Publish(ctx, 77, FirstView, 1, []ProjectionChange{{ID: 8}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		view ProjectionView
+		id   uint64
+		want []uint64
+	}{{FirstView, 8, nil}, {FirstView, 9, []uint64{}}, {SecondView, 8, []uint64{4, 2, 2, 1}}} {
+		p, err := s.Point(ctx, 77, tc.view, nil, 0, tc.id)
+		if err != nil || !reflect.DeepEqual(p.IDs, tc.want) {
+			t.Fatal(p, err)
+		}
 	}
 }

@@ -1,0 +1,72 @@
+# Paired ordered projections
+
+Use an ordered projection when a producer already has a derived adjacency list
+and needs durable point reads at a particular publication and effective time.
+One RocksDB directory holds multiple caller-selected numeric pairs. Each pair has
+two views with independent row membership, publication history and version counter.
+A row can exist without any incoming edge. The producer owns referential integrity,
+the ordering of entries, and their half-open signed time intervals. Duplicate IDs
+remain distinct occurrences.
+
+Rust exposes `ordered_projection::ProjectionStore`. The Go binding exposes
+`native.OpenOrderedProjections`, `Publish`, `Point` and `Close`. A successful
+publication checks the expected view head and syncs one RocksDB WriteBatch
+containing all row changes and the next head. A stale expected version conflicts.
+Each read pins one RocksDB snapshot. Requesting a future version conflicts.
+Version zero is empty. At a selected version, missing or removed rows return
+null. Present rows return an array, possibly empty after interval filtering.
+
+## Native ABI1
+
+The three additive operations use `vg_call` and its existing control, status,
+buffer and release conventions. The dedicated projection handle accepts the
+publish and point operations. Older libraries return `VG_UNSUPPORTED` for
+these operation numbers. Each request accepts up to 2 MiB of JSON input.
+
+| Operation | Request example | Result |
+| --- | --- | --- |
+| 8, open | `{"path":"example.db","reuse_peer":true}` | Handle in `value` |
+| 9, publish | `{"pair":3,"view":"first","expected_version":0,"changes":[{"op":"set","id":8,"entries":[{"id":2,"from":0,"to":10}]}]}` | New version in `value` |
+| 10, point | `{"pair":3,"view":"first","id":8,"valid_time":5,"version":1}` | JSON buffer with `{"version":1,"ids":[2]}` |
+
+Open takes a zero input handle. Views are `first` and `second`. Omit the point
+version to select the current head. To remove a row publish
+`{"op":"remove","id":8}`. An empty change array advances the head. Bounds
+are 256 distinct row changes, 4,096 entries per row and 16,384 input entries per
+publication. The current writer lock serializes publications in the same view
+lane across pairs. Opposite lanes may publish concurrently. An uncertain sync
+outcome requires inspecting the durable head before retrying.
+
+## Local format 1
+
+Open a fresh dedicated directory and rebuild projections from the source to
+migrate. The format marker is `graph/ordered-projection/format = 01`. Other
+nonempty layouts are rejected. All numerical key and value components are
+big-endian. Signed times use two's-complement encoding.
+
+| Key | Value |
+| --- | --- |
+| `H <pair:u64> <view:u8>` | Local head, u64. Missing means zero. |
+| `R <pair:u64> <view:u8> <row:u64> <~version:u64>` | Immutable row revision. |
+
+View bytes are 0 and 1. A point read seeks the descending revision index to the
+requested version. Tag 0 alone records absence. Tag 1 holds zero or more
+24-byte triples of ID, start and end. Tag 2 holds a u64 anchor version, u16
+prefix count, u16 suffix count and literal triples. Its anchor is a raw row at
+the same pair and row ID in the opposite view. Reconstruct the target by
+appending the copied prefix, literal entries and copied suffix. Counts must fit
+the anchor without overlap. Historical reads require retaining referenced raw
+revisions. This format retains all revisions; it has no reclamation protocol.
+
+Peer reuse is an explicit write policy (default off in the wire API). For four
+or more entries, the writer can inspect the latest peer revision and encode a
+common prefix and suffix if the result is smaller. Readers can reopen either
+policy and read either encoding. Inline records require one revision seek;
+shared records also require an immutable anchor lookup. A scattered reorder
+can therefore favor inline storage. Publication scope is local to one view.
+
+Run `cargo run --locked --release --example ordered_projection` for a generated
+inline/shared comparison. Each run uses a fresh directory, checks 4,096 point
+responses and publishes 128 replacements after seeding. It prints local point
+timings and the lengths of WAL and SST files after close. Results depend on
+row overlap, cache state, compaction and hardware.
