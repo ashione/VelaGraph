@@ -139,8 +139,15 @@ expired. A running RocksDB write can finish later. The original OpenRaft
 200 ms final-install RPC budget still applies to the caller.
 `cargo test --release --locked -p d2-raft --test raft_grpc eight_mib_snapshot_final_ack_and_reopen -- --ignored --exact --nocapture`
 measures the final chunk ACK and checks the persisted boundary and reopened
-value. Policy qualification under load and fresh-process crash cuts are tracked
-in [#124](https://github.com/ashione/VelaGraph/issues/124).
+value.
+
+`coordinator_snapshot_purge_recovers_across_process_death` kills the writer
+before snapshot sync, after sync, after the worker signals publication, after
+log purge, and on each side of saving a later commit marker. It inspects both
+databases before restart, then reopens a durable node and checks request IDs,
+Plan bytes, cohort identity and the earlier coordinator terminal prefix.
+Participant data reads at a fixed version and wait-budget qualification under
+load remain tracked in [#124](https://github.com/ashione/VelaGraph/issues/124).
 
 `Node::start_durable` / `Cluster::start_durable` expose the same stores for
 in-process restart tests. `tests/durable.rs` initializes three voters, writes a
