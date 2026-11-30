@@ -65,3 +65,6 @@ pub use graph::incremental::{
     IncrementalMode, IncrementalMutation, IncrementalQueryLimits, IncrementalReadView,
     IncrementalToken, IncrementalTransaction,
 };
+
+/// Experimental durable ordered projections with independent publication histories.
+pub mod ordered_projection;

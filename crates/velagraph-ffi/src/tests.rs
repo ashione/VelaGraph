@@ -608,3 +608,43 @@ fn packed_errors_and_lease_exhaustion_release_reservations() {
     assert_eq!(bounds::usage(), usage);
     assert_eq!(registry::count(), count);
 }
+
+#[test]
+fn paired_projections_keep_point_membership_and_order_across_reopen() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = tempfile::tempdir().unwrap();
+    let open = || {
+        let (s, r) = call(8, 0, json!({"path": d.path(),"reuse_peer":true}));
+        assert_eq!(s, status::OK);
+        r.value
+    };
+    let store = open();
+    let put = |view: &str, changes: Value| json!({"pair":7,"view":view,"expected_version":0,"changes":changes});
+    let points = |h, view: &str, id, version| {
+        let (s, r) = call(
+            10,
+            h,
+            json!({"pair":7,"view":view,"id":id,"version":version,"valid_time":0}),
+        );
+        assert_eq!(s, status::OK);
+        output(r.buffer)["ids"].clone()
+    };
+    let entries: Vec<_> = [7, 2, 7, 9, 1]
+        .map(|id| json!({"id":id,"from":-1,"to":1}))
+        .into();
+    for view in ["first", "second"] {
+        let q = put(view, json!([{"op":"set","id":99,"entries":entries}]));
+        assert_eq!(call(9, store, q.clone()).1.value, 1);
+        assert_eq!(call(9, store, q).0, status::CONFLICT);
+    }
+    let q = json!({"pair":7,"view":"first","expected_version":1,"changes":[{"op":"remove","id":99},{"op":"set","id":88,"entries":[]}]});
+    assert_eq!(call(9, store, q).1.value, 2);
+    assert_eq!(vg_release(store), status::OK);
+    let store = open();
+    assert_eq!(points(store, "first", 99, 2), Value::Null);
+    assert_eq!(points(store, "first", 88, 2), json!([]));
+    assert_eq!(points(store, "first", 99, 1), json!([7, 2, 7, 9, 1]));
+    assert_eq!(points(store, "second", 99, 1), json!([7, 2, 7, 9, 1]));
+    assert_eq!(points(store, "second", 88, 1), Value::Null);
+    assert_eq!(vg_release(store), status::OK);
+}

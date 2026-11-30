@@ -19,6 +19,7 @@ pub struct Plan {
 pub enum Resource {
     Pending,
     Store(Engine),
+    Projection(velagraph::ordered_projection::ProjectionStore),
     Control(CancellationToken),
     Plan(Plan),
     Buffer(Buffer),

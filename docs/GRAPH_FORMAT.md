@@ -132,3 +132,8 @@ It is not a reinterpretation or migration of these keys, and has no distributed
 version. Bounded explicit-ID Gremlin and indexed out/in/both reuse its fixed-V/T
 visibility. The document defines the explicit experimental format, candidate
 index, bounds, old-format refusal and recovery exceptions.
+
+## Ordered projection records
+
+[Paired ordered projections](ORDERED_PROJECTIONS.md) use a separate versioned
+directory for application-supplied rows, membership and immutable peer anchors.
