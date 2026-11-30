@@ -67,6 +67,7 @@ fn logical<T: serde::Serialize>(v: &T, end: Instant) -> Result<(), Status> {
 }
 #[derive(Clone)]
 struct Handler {
+    incarnation: [u8; 16],
     raft: Raft,
     state: Arc<StateMachine>,
 }
@@ -89,7 +90,12 @@ impl wire::control_service_server::ControlService for Handler {
         }
         let response = timeout_at(
             end,
-            crate::tcp::execute_control(self.raft.clone(), self.state.clone(), request),
+            crate::tcp::execute_control(
+                self.raft.clone(),
+                self.state.clone(),
+                self.incarnation,
+                request,
+            ),
         )
         .await
         .map_err(|_| Status::deadline_exceeded("control outcome unknown"))?;
@@ -147,11 +153,16 @@ pub(crate) async fn serve(
     listener: TcpListener,
     raft: Raft,
     state: Arc<StateMachine>,
+    incarnation: [u8; 16],
     mut stop: watch::Receiver<bool>,
 ) {
-    let service = wire::control_service_server::ControlServiceServer::new(Handler { raft, state })
-        .max_decoding_message_size(MAX_LINE)
-        .max_encoding_message_size(MAX_LINE);
+    let service = wire::control_service_server::ControlServiceServer::new(Handler {
+        raft,
+        state,
+        incarnation,
+    })
+    .max_decoding_message_size(MAX_LINE)
+    .max_encoding_message_size(MAX_LINE);
     let service = admission::AdmittedService::new(service, CONNECTIONS, RPC_TIMEOUT);
     let cancel = tokio_util::sync::CancellationToken::new();
     let guard = cancel.clone().drop_guard();

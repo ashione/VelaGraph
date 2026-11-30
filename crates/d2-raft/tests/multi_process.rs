@@ -250,6 +250,22 @@ async fn scenario() -> anyhow::Result<()> {
     let before = observed.raft.context("leader Raft observation")?;
     assert_eq!(before.role, openraft::ServerState::Leader);
 
+    let mut incarnations = BTreeMap::new();
+    for (id, address) in &control_addrs {
+        let status = cli_raft_status(address)?;
+        assert_eq!(status.id, *id);
+        let token = status
+            .raft
+            .and_then(|v| v.incarnation)
+            .context("missing incarnation")?;
+        assert!(
+            !incarnations.values().any(|v| *v == token),
+            "two nodes share an incarnation"
+        );
+        incarnations.insert(*id, token);
+    }
+    assert_eq!(before.incarnation, Some(incarnations[&leader]));
+
     // Kill the leader process; the two remaining processes must elect a leader.
     let mut old_leader = nodes.remove(&leader).context("leader process")?;
     old_leader.kill();
@@ -272,6 +288,7 @@ async fn scenario() -> anyhow::Result<()> {
     let after = observed.raft.context("new leader Raft observation")?;
     assert_eq!(after.role, openraft::ServerState::Leader);
     assert!(after.term > before.term);
+    assert_eq!(after.incarnation, Some(incarnations[&new_leader]));
 
     // Restart the old leader against the same durable directories; it must
     // recover its log/state and then catch up through normal replication.
@@ -293,6 +310,16 @@ async fn scenario() -> anyhow::Result<()> {
         .context("restarted follower Raft observation")?;
     assert_eq!(rejoined.role, openraft::ServerState::Follower);
     assert!(rejoined.term >= after.term);
+    let restarted_token = rejoined
+        .incarnation
+        .context("missing restarted incarnation")?;
+    assert!(!incarnations.values().any(|v| *v == restarted_token));
+    assert_eq!(
+        cli_raft_status(&control_addrs[&leader])?
+            .raft
+            .and_then(|r| r.incarnation),
+        Some(restarted_token)
+    );
     Ok(())
 }
 

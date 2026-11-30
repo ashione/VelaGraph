@@ -233,6 +233,7 @@ impl From<RaftObservation> for wire::RaftObservation {
         Self {
             term: Some(v.term),
             role: role as i32,
+            incarnation: v.incarnation.map(|id| id.to_vec()),
         }
     }
 }
@@ -249,6 +250,16 @@ impl TryFrom<wire::RaftObservation> for RaftObservation {
             wire::RaftRole::Shutdown => ServerState::Shutdown,
         };
         Ok(Self {
+            incarnation: v
+                .incarnation
+                .map(|bytes| {
+                    let id: [u8; 16] = bytes.try_into().map_err(|_| bad())?;
+                    if id == [0; 16] {
+                        return Err(bad());
+                    }
+                    Ok(id)
+                })
+                .transpose()?,
             term: req(v.term)?,
             role,
         })
@@ -338,7 +349,11 @@ mod tests {
             ServerState::Leader,
             ServerState::Shutdown,
         ] {
-            let obs = RaftObservation { term: 0, role };
+            let obs = RaftObservation {
+                term: 0,
+                role,
+                incarnation: Some([7; 16]),
+            };
             let bytes = encode_response(ControlResponse::Status(NodeStatus {
                 raft: Some(obs),
                 ..status.clone()
@@ -354,13 +369,55 @@ mod tests {
         }
         for (term, role) in [(None, 1), (Some(1), 0), (Some(1), 99)] {
             let wire_status = wire::NodeStatus {
-                raft: Some(wire::RaftObservation { term, role }),
+                raft: Some(wire::RaftObservation {
+                    term,
+                    role,
+                    incarnation: None,
+                }),
                 ..Default::default()
             };
             assert!(decode_response(wire::ControlResponse {
                 result: Some(wire::control_response::Result::Status(wire_status))
             })
             .is_err());
+        }
+    }
+
+    #[test]
+    fn status_incarnation_is_optional_but_present_tokens_are_checked() {
+        // Older role-aware peer: node 1, term 2, Leader, no incarnation.
+        let legacy = [0x32, 8, 8, 1, 0x2a, 4, 8, 2, 16, 4];
+        super::super::bounded::check::<wire::ControlResponse>(&legacy).unwrap();
+        let ControlResponse::Status(status) =
+            decode_response(wire::ControlResponse::decode(legacy.as_slice()).unwrap()).unwrap()
+        else {
+            panic!("expected status")
+        };
+        assert_eq!(
+            status.raft.unwrap(),
+            RaftObservation {
+                term: 2,
+                role: ServerState::Leader,
+                incarnation: None,
+            }
+        );
+        for length in [0, 15, 16, 17] {
+            let wire = wire::ControlResponse {
+                result: Some(wire::control_response::Result::Status(wire::NodeStatus {
+                    raft: Some(wire::RaftObservation {
+                        term: Some(2),
+                        role: wire::RaftRole::Leader as i32,
+                        incarnation: Some(vec![0; length]),
+                    }),
+                    ..Default::default()
+                })),
+            };
+            assert_eq!(
+                super::super::bounded::check::<wire::ControlResponse>(&wire.encode_to_vec())
+                    .is_ok(),
+                length == 16
+            );
+            assert!(decode_response(wire).is_err());
         }
     }
 

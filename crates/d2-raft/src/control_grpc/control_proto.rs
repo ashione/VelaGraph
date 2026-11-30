@@ -241,15 +241,17 @@ pub struct OptionalValue {
     pub value: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RaftObservation {
     #[prost(uint64, optional, tag = "1")]
     pub term: ::core::option::Option<u64>,
     #[prost(enumeration = "RaftRole", tag = "2")]
     pub role: i32,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub incarnation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NodeStatus {
     #[prost(uint64, tag = "1")]
     pub id: u64,

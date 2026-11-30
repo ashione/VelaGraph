@@ -123,6 +123,7 @@ fn field(s: S, t: u32) -> Option<F> {
         (Response, 7) => f(t, Bytes(None)),
         (CapacityRequest | Activated | ErrorPair, 1 | 2) => f(t, V),
         (NodeStatus, 5) => f(t, Child(RaftObservation)),
+        (RaftObservation, 3) => f(t, Bytes(Some(16))),
         (RaftObservation, 1 | 2) => f(t, V),
         (SetCapacity | NodeStatus, 1..=4) => f(t, V),
         (Capacity, 1..=5) => f(t, V),
