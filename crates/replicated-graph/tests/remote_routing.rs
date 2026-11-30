@@ -3,7 +3,10 @@
 use d2_raft::{send_control, ControlRequest, ControlResponse};
 use replicated_graph::{
     catalog::{Catalog, CatalogError, Placement},
-    remote::{grpc::paged_snapshot as snapshot_identified, RemoteIdentity},
+    remote::{
+        grpc::paged_snapshot as snapshot_identified, operations_grpc::Client, RemoteError,
+        RemoteIdentity,
+    },
     routing::{RemoteReplica, RouteError, RouteResolver},
     run_blocking, RemoteStorageNode,
 };
@@ -408,7 +411,31 @@ async fn verify_data_leader_loss(resolver: RouteResolver, data: &mut Group) -> a
     .await??;
     // Leave the newly elected leader running but remove its last voting peer.
     let follower = (0..3).find(|i| *i != current && *i != previous).unwrap();
+    let replica = &data.replicas[current];
+    let shard = data.placement.shard;
+    let mut survivor = Client::connect(
+        replica.endpoint,
+        RemoteIdentity {
+            group: replica.group,
+            node: replica.node,
+        },
+        BUDGET,
+    )
+    .await?;
+    survivor.probe(shard).await?;
     stop(&mut data.processes[follower])?;
+    let refusal = survivor.probe(shard).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(RemoteError::Unavailable | RemoteError::NotLeader { .. })
+        ),
+        "minority probe: {refusal:?}"
+    );
+    assert_eq!(
+        survivor.metadata(shard).await?,
+        (shard, data.placement.epoch, 8)
+    );
     run_blocking(move || -> anyhow::Result<()> {
         let result = resolver.read_view(1, Duration::from_secs(2));
         assert!(

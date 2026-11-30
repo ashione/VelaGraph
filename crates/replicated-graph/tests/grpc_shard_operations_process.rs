@@ -887,14 +887,29 @@ async fn unknown_outcome(endpoint: SocketAddr, identity: RemoteIdentity) -> anyh
     let before = direct.metadata(SHARD).await?.2;
     let request = write(10, Some(before));
     lose_write_reply(endpoint, identity, &request).await?;
-    ensure!(
-        direct.metadata(SHARD).await?.2 == before + 1,
-        "timed-out write actually committed; no rollback inference"
-    );
+    wait_for_applied_sequence(&mut direct, before + 1).await?;
     assert!(
         matches!(direct.write(request).await?,D1Result::Write {status:D1WriteStatus::Duplicate,sequence,..} if sequence==before+1)
     );
     Ok(())
+}
+
+async fn wait_for_applied_sequence(client: &mut Client, expected: u64) -> anyhow::Result<()> {
+    timeout(BUDGET, async {
+        loop {
+            let (_, _, applied) = client.metadata(SHARD).await?;
+            ensure!(
+                applied <= expected,
+                "applied sequence {applied} exceeded {expected}"
+            );
+            if applied == expected {
+                return anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("timed-out write did not become visible within the observation budget")?
 }
 
 async fn lose_write_reply(
@@ -1642,7 +1657,7 @@ async fn failover_with_pending_retry() -> anyhow::Result<()> {
     let mut pending = write(191, Some(sequence));
     pending.operations = vec![WriteOp::put(tail.to_be_bytes(), [2])];
     lose_write_reply(endpoint, owner, &pending).await?;
-    assert_eq!(writer.metadata(SHARD).await?.2, sequence + 1);
+    wait_for_applied_sequence(&mut writer, sequence + 1).await?;
     let last = snapshots
         .page(old_view, Some(cursor.clone()), BUDGET)
         .await?;
