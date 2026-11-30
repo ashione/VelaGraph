@@ -919,6 +919,142 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_read_hint_respects_version_and_never_certifies_a_required_shard() {
+        use crate::managed_rpc::{grpc::Server, Client, Identity, ReadEligibility::*, Role};
+        use std::sync::Arc;
+
+        let _resources = managed_rpc::test_resource_guard().await;
+        let cluster = Cluster::new();
+        let mut journal = Journal::new([9; 16]).unwrap();
+        journal
+            .apply(Command::BindCohort { cohort: cohort() })
+            .unwrap();
+        let coordinator = start(&cluster, 9, &journal).await;
+        let a = start(&cluster, 7, &journal).await;
+        let b = Arc::new(start(&cluster, 8, &journal).await);
+        let identity = Identity {
+            group: b.group_id(),
+            node: b.id,
+            target: target(8),
+            role: Role::Participant,
+            authority: authority(),
+            cohort: cohort(),
+        };
+        let budget = Duration::from_secs(5);
+        let server = Server::bind(
+            b.clone(),
+            identity.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            budget,
+        )
+        .await
+        .unwrap();
+        let endpoint = server.local_addr();
+        let client = Client::new_grpc(endpoint, identity.clone(), budget).unwrap();
+        let read = |version| {
+            acquire_endpoints(
+                NodeRef::Local(&coordinator),
+                authority(),
+                1,
+                vec![
+                    (NodeRef::Local(&a), target(7)),
+                    (NodeRef::Remote(&client), target(8)),
+                ],
+                Some(version),
+                limit(),
+                budget,
+            )
+        };
+
+        commit(&coordinator, &[(&a, 7)], 1, 0).await;
+        advance(&coordinator, &a, 7, 1).await;
+        let old = client.observe_read_visibility().await.unwrap();
+        assert_eq!(old.applied_prefix(), Some(0));
+        let generation = old.generation().unwrap();
+        assert_eq!(generation.incarnation, b.incarnation);
+        assert_eq!(generation.term, b.raft.metrics().borrow().current_term);
+        assert_eq!(client.read_eligibility(None, 0, None), Unknown);
+        assert_eq!(
+            client.read_eligibility(Some(&old), 0, Some(generation)),
+            Candidate
+        );
+        assert_eq!(client.read_eligibility(Some(&old), 1, None), Ineligible);
+        let mut foreign = identity;
+        foreign.group += 1;
+        let other = Client::new_grpc(endpoint, foreign, budget).unwrap();
+        assert_eq!(other.read_eligibility(Some(&old), 0, None), Ineligible);
+        let other_term = managed_rpc::LeaderGeneration {
+            term: generation.term + 1,
+            ..generation
+        };
+        assert_eq!(
+            client.read_eligibility(Some(&old), 0, Some(other_term)),
+            Ineligible
+        );
+        assert_eq!(
+            read(1).await.unwrap_err(),
+            Error::Application(D1Error::VisibilityNotApplied)
+        );
+
+        advance(&coordinator, &b, 8, 1).await;
+        let sample = client.observe_read_visibility().await.unwrap();
+        assert_eq!(
+            client.read_eligibility(Some(&sample), 1, Some(generation)),
+            Candidate
+        );
+        let session = read(1).await.unwrap();
+        assert_eq!(session.version().unwrap(), 1);
+        assert_eq!(session.shard(7).unwrap().version, 1);
+        assert_eq!(session.shard(8).unwrap().version, 1);
+        // Leave the gRPC endpoint running while consensus stops. The prior positive
+        // hint cannot make either a new quorum barrier or a complete capture succeed.
+        crate::Node::shutdown(&b, &cluster.registry).await;
+        assert_eq!(read(1).await.unwrap_err(), Error::Unavailable);
+        assert!(matches!(
+            client.observe_read_visibility().await,
+            Err(managed_rpc::Error::Unavailable)
+        ));
+        server.shutdown().await;
+
+        // A replacement on the exact same address with the same deployment identity
+        // starts at V0. The earlier incarnation cannot select the replacement.
+        let replacement = Arc::new(start(&cluster, 8, &journal).await);
+        let replacement_server = Server::bind(
+            replacement.clone(),
+            client.identity().clone(),
+            endpoint,
+            budget,
+        )
+        .await
+        .unwrap();
+        let reconnected = Client::new_grpc(endpoint, client.identity().clone(), budget).unwrap();
+        let next = reconnected.observe_read_visibility().await.unwrap();
+        assert_eq!(next.applied_prefix(), Some(0));
+        assert_ne!(
+            next.generation().unwrap().incarnation,
+            generation.incarnation
+        );
+        assert_eq!(
+            reconnected.read_eligibility(Some(&next), 0, Some(generation)),
+            Ineligible
+        );
+        assert_eq!(
+            reconnected.read_eligibility(Some(&next), 0, None),
+            Candidate
+        );
+        assert_eq!(
+            reconnected.read_eligibility(Some(&next), 1, None),
+            Ineligible
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(client.read_eligibility(Some(&sample), 1, None), Unknown);
+        replacement_server.shutdown().await;
+        for node in [&coordinator, &a, &replacement] {
+            node.raft.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn complete_cohort_same_version_survives_continuing_writes_and_refuses_partial_apply() {
         let _resources = crate::managed_rpc::test_resource_guard().await;
         let cluster = Cluster::new();

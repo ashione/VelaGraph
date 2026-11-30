@@ -573,6 +573,10 @@ pub struct VisibilityInfo {
     pub cohort: ::core::option::Option<Cohort>,
     #[prost(uint64, tag = "4")]
     pub applied_prefix: u64,
+    #[prost(uint64, optional, tag = "5")]
+    pub leader_term: ::core::option::Option<u64>,
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub leader_incarnation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

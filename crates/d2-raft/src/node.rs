@@ -16,6 +16,13 @@ use crate::types::NodeId;
 
 pub struct Node;
 
+pub(crate) fn new_incarnation() -> anyhow::Result<[u8; 16]> {
+    let mut incarnation = [0; 16];
+    getrandom::fill(&mut incarnation).map_err(|e| anyhow::anyhow!("node incarnation: {e}"))?;
+    anyhow::ensure!(incarnation != [0; 16], "empty node incarnation");
+    Ok(incarnation)
+}
+
 // Keep the log store paired with its startup identity and state allocation.
 // A weak reference preserves existing state-machine ownership and teardown.
 struct DurableCheckpointSource {
@@ -25,6 +32,7 @@ struct DurableCheckpointSource {
 }
 
 pub struct NodeHandle {
+    pub(crate) incarnation: [u8; 16],
     registry: Registry,
     registration: Arc<()>,
     checkpoint_source: Option<DurableCheckpointSource>,
@@ -71,6 +79,7 @@ impl Node {
         policy: Arc<DropPolicy>,
     ) -> anyhow::Result<NodeHandle> {
         let _startup = registry.reserve_startup(id).await?;
+        let incarnation = new_incarnation()?;
         let config = Arc::new(
             Config {
                 heartbeat_interval: 100,
@@ -97,6 +106,7 @@ impl Node {
             }
         };
         Ok(NodeHandle {
+            incarnation,
             registry,
             registration,
             checkpoint_source: None,
@@ -117,6 +127,7 @@ impl Node {
         policy: Arc<DropPolicy>,
     ) -> anyhow::Result<NodeHandle> {
         let _startup = registry.reserve_startup(id).await?;
+        let incarnation = new_incarnation()?;
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create data dir {}", dir.display()))?;
@@ -147,6 +158,7 @@ impl Node {
             }
         };
         Ok(NodeHandle {
+            incarnation,
             registry,
             registration,
             checkpoint_source: Some(DurableCheckpointSource {

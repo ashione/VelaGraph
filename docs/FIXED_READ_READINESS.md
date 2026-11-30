@@ -85,3 +85,27 @@ process alive. The committed write status remains accessible but both probes
 must fail. This is local multi-process evidence, not multi-host deployment or
 partition-tolerance certification. Cancellation and cleanup checks are separate
 lower-level tests; CI results must be recorded for the exact tested revision.
+
+## Managed participant routing observations
+
+A trusted router can poll a configured participant with
+`managed_rpc::Client::observe_read_visibility` and call `read_eligibility`
+for the requested graph version at selection time. The existing Visibility RPC
+binds the endpoint to its group, node, shard, epoch, mode, authority and complete
+cohort. It reads the participant's applied decision prefix without fetching
+graph rows. A leader reports its term and startup incarnation only when it
+observes the same leadership generation before the quorum barrier and after
+reading the prefix.
+
+A sample expires one second after the caller starts the poll, including queue
+and transport time. A candidate must match the configured address and identity,
+any supplied leadership generation, and have applied at least the requested
+version. Missing, expired and older-peer observations yield `Unknown`.
+Unactivated participants and participants with visibility disabled or behind
+the requested version cannot be selected. Discard a sample on poll failure.
+The caller controls polling and backoff; the client performs one request.
+
+The managed gateway currently pins a single participant endpoint per member.
+A router using these hints must still submit every required member for normal
+admission and verify its proof at the exact requested version. The public
+fixed-session readiness endpoint continues to exercise that full capture.
