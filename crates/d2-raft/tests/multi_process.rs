@@ -94,6 +94,21 @@ async fn status(control: &str) -> anyhow::Result<NodeStatus> {
     }
 }
 
+fn cli_raft_status(control: &str) -> anyhow::Result<NodeStatus> {
+    let output = Command::new(env!("CARGO_BIN_EXE_d2-ctl"))
+        .args([control, "status"])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "status CLI: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    match serde_json::from_slice(&output.stdout)? {
+        ControlResponse::Status(status) => Ok(status),
+        other => bail!("unexpected CLI response: {other:?}"),
+    }
+}
+
 async fn leader_of(controls: &BTreeMap<u64, String>, timeout_ms: u64) -> anyhow::Result<u64> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
@@ -230,6 +245,27 @@ async fn scenario() -> anyhow::Result<()> {
         }
     }
 
+    let observed = cli_raft_status(&control_addrs[&leader])?;
+    assert_eq!(observed.id, leader);
+    let before = observed.raft.context("leader Raft observation")?;
+    assert_eq!(before.role, openraft::ServerState::Leader);
+
+    let mut incarnations = BTreeMap::new();
+    for (id, address) in &control_addrs {
+        let status = cli_raft_status(address)?;
+        assert_eq!(status.id, *id);
+        let token = status
+            .raft
+            .and_then(|v| v.incarnation)
+            .context("missing incarnation")?;
+        assert!(
+            !incarnations.values().any(|v| *v == token),
+            "two nodes share an incarnation"
+        );
+        incarnations.insert(*id, token);
+    }
+    assert_eq!(before.incarnation, Some(incarnations[&leader]));
+
     // Kill the leader process; the two remaining processes must elect a leader.
     let mut old_leader = nodes.remove(&leader).context("leader process")?;
     old_leader.kill();
@@ -244,6 +280,16 @@ async fn scenario() -> anyhow::Result<()> {
         wait_value(control, "after", "failover", 10_000).await?;
     }
 
+    let observed = cli_raft_status(&control_addrs[&new_leader])?;
+    assert_eq!(
+        (observed.id, observed.leader),
+        (new_leader, Some(new_leader))
+    );
+    let after = observed.raft.context("new leader Raft observation")?;
+    assert_eq!(after.role, openraft::ServerState::Leader);
+    assert!(after.term > before.term);
+    assert_eq!(after.incarnation, Some(incarnations[&new_leader]));
+
     // Restart the old leader against the same durable directories; it must
     // recover its log/state and then catch up through normal replication.
     let data_dir = data_dirs[&leader].path().to_string_lossy().into_owned();
@@ -257,6 +303,23 @@ async fn scenario() -> anyhow::Result<()> {
     nodes.insert(leader, restarted);
     wait_ready(&control_addrs[&leader], 10_000).await?;
     wait_value(&control_addrs[&leader], "after", "failover", 10_000).await?;
+    let observed = cli_raft_status(&control_addrs[&leader])?;
+    assert_eq!((observed.id, observed.leader), (leader, Some(new_leader)));
+    let rejoined = observed
+        .raft
+        .context("restarted follower Raft observation")?;
+    assert_eq!(rejoined.role, openraft::ServerState::Follower);
+    assert!(rejoined.term >= after.term);
+    let restarted_token = rejoined
+        .incarnation
+        .context("missing restarted incarnation")?;
+    assert!(!incarnations.values().any(|v| *v == restarted_token));
+    assert_eq!(
+        cli_raft_status(&control_addrs[&leader])?
+            .raft
+            .and_then(|r| r.incarnation),
+        Some(restarted_token)
+    );
     Ok(())
 }
 

@@ -23,5 +23,7 @@ message WriteResult { uint64 sequence = 1; WriteStatus status = 2; uint64 applie
 message ApplicationResult { oneof result { HistorySynced history_synced = 1; uint64 visibility = 2; velagraph.internal.managed.v1.Status participant = 3; uint64 coordinator = 4; Activated activated = 5; uint64 epoch = 6; uint64 dedup_capacity = 7; ManagedWritesEnabled managed_enabled = 8; ManagedWrite managed_write = 9; WriteResult write = 10; } }
 message AdminResponse { oneof result { ApplicationResult value = 1; velagraph.internal.managed.v1.ApplicationError error = 2; } }
 message OptionalValue { optional string value = 1; }
-message NodeStatus { uint64 id = 1; optional uint64 leader = 2; uint64 applied = 3; uint64 last_log = 4; }
+enum RaftRole { RAFT_ROLE_UNSPECIFIED = 0; LEARNER = 1; FOLLOWER = 2; CANDIDATE = 3; LEADER = 4; SHUTDOWN = 5; }
+message RaftObservation { optional uint64 term = 1; RaftRole role = 2; optional bytes incarnation = 3; }
+message NodeStatus { uint64 id = 1; optional uint64 leader = 2; uint64 applied = 3; uint64 last_log = 4; RaftObservation raft = 5; }
 message ControlResponse { oneof result { CapacityResponse capacity = 1; AdminResponse admin = 2; Empty ack = 3; uint64 index = 4; OptionalValue value = 5; NodeStatus status = 6; string error = 7; } }

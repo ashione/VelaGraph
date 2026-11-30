@@ -241,7 +241,17 @@ pub struct OptionalValue {
     pub value: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RaftObservation {
+    #[prost(uint64, optional, tag = "1")]
+    pub term: ::core::option::Option<u64>,
+    #[prost(enumeration = "RaftRole", tag = "2")]
+    pub role: i32,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub incarnation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NodeStatus {
     #[prost(uint64, tag = "1")]
     pub id: u64,
@@ -251,6 +261,8 @@ pub struct NodeStatus {
     pub applied: u64,
     #[prost(uint64, tag = "4")]
     pub last_log: u64,
+    #[prost(message, optional, tag = "5")]
+    pub raft: ::core::option::Option<RaftObservation>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -305,6 +317,45 @@ impl WriteStatus {
             "WRITE_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
             "COMMITTED" => Some(Self::Committed),
             "DUPLICATE" => Some(Self::Duplicate),
+            _ => None,
+        }
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RaftRole {
+    Unspecified = 0,
+    Learner = 1,
+    Follower = 2,
+    Candidate = 3,
+    Leader = 4,
+    Shutdown = 5,
+}
+impl RaftRole {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RAFT_ROLE_UNSPECIFIED",
+            Self::Learner => "LEARNER",
+            Self::Follower => "FOLLOWER",
+            Self::Candidate => "CANDIDATE",
+            Self::Leader => "LEADER",
+            Self::Shutdown => "SHUTDOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RAFT_ROLE_UNSPECIFIED" => Some(Self::Unspecified),
+            "LEARNER" => Some(Self::Learner),
+            "FOLLOWER" => Some(Self::Follower),
+            "CANDIDATE" => Some(Self::Candidate),
+            "LEADER" => Some(Self::Leader),
+            "SHUTDOWN" => Some(Self::Shutdown),
             _ => None,
         }
     }

@@ -98,6 +98,19 @@ pub struct NodeStatus {
     pub leader: Option<NodeId>,
     pub applied: u64,
     pub last_log: u64,
+    /// Absent when the peer predates the typed Raft observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft: Option<RaftObservation>,
+}
+
+/// Local Raft metrics sampled together. Routing still needs its request-time checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftObservation {
+    pub term: u64,
+    pub role: openraft::ServerState,
+    /// Identifies one running node instance across polls and elections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +144,7 @@ pub async fn send_control(addr: &str, request: ControlRequest) -> anyhow::Result
 pub(crate) async fn execute_control(
     raft: Raft,
     state_machine: Arc<StateMachine>,
+    incarnation: [u8; 16],
     request: ControlRequest,
 ) -> ControlResponse {
     let response = match request {
@@ -199,17 +213,23 @@ pub(crate) async fn execute_control(
         },
         ControlRequest::Get { key } => ControlResponse::Value(state_machine.get(&key).await),
         ControlRequest::Status => {
-            let metrics = raft.metrics().borrow().clone();
             let applied = state_machine
                 .applied()
                 .await
                 .map(|log_id| log_id.index)
                 .unwrap_or(0);
+            let receiver = raft.metrics();
+            let metrics = receiver.borrow();
             ControlResponse::Status(NodeStatus {
                 id: metrics.id,
                 leader: metrics.current_leader,
                 applied,
                 last_log: metrics.last_log_index.unwrap_or(0),
+                raft: Some(RaftObservation {
+                    term: metrics.current_term,
+                    role: metrics.state,
+                    incarnation: Some(incarnation),
+                }),
             })
         }
     };
@@ -243,6 +263,9 @@ pub struct TcpNode {
 
 impl TcpNode {
     pub async fn start(config: TcpNodeConfig) -> anyhow::Result<Self> {
+        let mut incarnation = [0; 16];
+        getrandom::fill(&mut incarnation).map_err(|e| anyhow::anyhow!("node incarnation: {e}"))?;
+        anyhow::ensure!(incarnation != [0; 16], "empty node incarnation");
         let raft_listener = TcpListener::bind(&config.raft_addr).await?;
         let control_listener = TcpListener::bind(&config.control_addr).await?;
         let raft_addr = raft_listener.local_addr()?.to_string();
@@ -282,6 +305,7 @@ impl TcpNode {
             control_listener,
             raft.clone(),
             state_machine.clone(),
+            incarnation,
             receiver,
         ));
         Ok(Self {
