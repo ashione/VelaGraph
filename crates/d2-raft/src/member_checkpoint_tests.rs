@@ -580,44 +580,61 @@ async fn observed_commit(sm: &mut Arc<StateMachine>, profile: CapacityProfile) -
             })
             .unwrap();
     }
+    observe_write(sm, &mut journal, profile, 0, id(99), request(1)).await;
+    assert_eq!(status(sm).await.1, 0);
+    assert_eq!(sm.get_raw(b"x").await, None);
+    journal
+}
+
+async fn observe_write(
+    sm: &mut Arc<StateMachine>,
+    journal: &mut Journal,
+    profile: CapacityProfile,
+    version: u64,
+    external: [u8; 16],
+    write: crate::D1WriteRequest,
+) {
+    let transaction = write.request_id;
     let plan = crate::request_plans::Plan {
         version: 1,
-        id: id(1),
+        id: transaction,
         authority: authority(),
         cohort: cohort(profile),
-        validation_version: 0,
+        validation_version: version,
         parts: vec![crate::request_plans::Part {
             descriptor: descriptor(7),
-            request: request(1),
+            request: write.clone(),
         }],
     };
     journal
         .apply(Command::AdmitRequest {
-            id: id(99),
+            id: external,
             request: b"original".to_vec(),
             payload: plan.encode().unwrap(),
-            transaction_id: id(1),
+            transaction_id: transaction,
             participants: vec![descriptor(7)],
         })
         .unwrap();
-    sync_all(sm, &journal).await;
-    no_member_journal(apply(sm, prepare(1))).await.unwrap();
+    sync_all(sm, journal).await;
+    let prepare = D1Command::PrepareParticipant {
+        authority: authority(),
+        participant: descriptor(7),
+        request: write,
+    };
+    no_member_journal(apply(sm, prepare)).await.unwrap();
     journal
         .apply(Command::Prepared {
-            id: id(1),
+            id: transaction,
             participant: descriptor(7),
         })
         .unwrap();
     journal
         .apply(Command::Decide {
-            id: id(1),
+            id: transaction,
             decision: Decision::Commit,
         })
         .unwrap();
-    sync_all(sm, &journal).await;
-    assert_eq!(status(sm).await.1, 0);
-    assert_eq!(sm.get_raw(b"x").await, None);
-    journal
+    sync_all(sm, journal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -657,39 +674,18 @@ async fn member_checkpoint_crash_child() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn process_death_after_member_sync_recovers_commit_and_exact_retry() -> anyhow::Result<()> {
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let dir = tempfile::tempdir()?;
-    let mut child = Child(
-        std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "state_machine::member_checkpoint_tests::member_checkpoint_crash_child",
-                "--nocapture",
-            ])
-            .env("D2_MEMBER_CHECKPOINT_CRASH_DIRECTORY", dir.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?,
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        while !dir.path().join("synced").exists() {
-            anyhow::ensure!(
-                child.0.try_wait()?.is_none(),
-                "member checkpoint child exited before sync"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    child.0.kill()?;
-    child.0.wait()?;
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "state_machine::member_checkpoint_tests::member_checkpoint_crash_child",
+            "--nocapture",
+        ])
+        .env("D2_MEMBER_CHECKPOINT_CRASH_DIRECTORY", dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    kill_when_ready(child, &dir.path().join("synced")).await?;
     let index: u64 = std::fs::read_to_string(dir.path().join("synced"))?.parse()?;
     let expected: Vec<(Vec<u8>, Vec<u8>)> =
         serde_json::from_slice(&std::fs::read(dir.path().join("committed-disk.json"))?)?;
@@ -2393,3 +2389,32 @@ async fn explicit_full_evidence_preserves_reopen_and_corruption_checks() {
         }
     }
 }
+
+async fn kill_when_ready(child: std::process::Child, marker: &Path) -> anyhow::Result<()> {
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Child(child);
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !marker.exists() {
+            anyhow::ensure!(
+                child.0.try_wait()?.is_none(),
+                "member child exited before {}",
+                marker.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    child.0.kill()?;
+    child.0.wait()?;
+    Ok(())
+}
+
+#[path = "member_purge_crash_tests.rs"]
+mod purge_crash_tests;
