@@ -1555,3 +1555,42 @@ async fn actual_disk12_disk14_member_migration_rejects_request_orphans() {
         }
     }
 }
+
+#[tokio::test]
+async fn bound_purge_verifies_raw_coordinator_rows_without_loading_a_journal() -> anyhow::Result<()>
+{
+    use openraft::storage::RaftLogStorage;
+    for legacy in [true, false] {
+        for damaged in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("state.db");
+            let profile = profiles()[0];
+            if legacy {
+                legacy_fixture(&path, profile).await;
+            } else {
+                let mut state = Arc::new(StateMachine::open(&path)?);
+                setup(&mut state, profile).await;
+            }
+            let (mut logs, worker) = crate::DurableLogStore::open_for_node(dir.path()).await?;
+            logs.worker_started();
+            let state = &worker.state;
+            let applied = state.applied().await.unwrap();
+            let (key, _) = rows(state, event_ledger::PREFIX).pop().unwrap();
+            if damaged {
+                state.storage.as_ref().unwrap().db.delete(key)?;
+            }
+            state.forbid_coordinator_journal(true);
+            let result = logs.purge(applied).await;
+            assert_eq!(
+                result.is_ok(),
+                !damaged,
+                "legacy={legacy}, damaged={damaged}: {result:?}"
+            );
+            assert_eq!(
+                logs.get_log_state().await?.last_purged_log_id,
+                (!damaged).then_some(applied)
+            );
+        }
+    }
+    Ok(())
+}

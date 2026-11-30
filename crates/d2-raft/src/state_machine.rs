@@ -1818,6 +1818,62 @@ impl StateMachine {
             .collect()
     }
 
+    pub(crate) async fn publication(&self) -> tokio::sync::RwLockReadGuard<'_, StateMachineData> {
+        self.state.read().await
+    }
+
+    // Metadata is retained from strict cold load or successful synchronous
+    // publication. Decode the expected descriptor from those bytes only.
+    pub(crate) fn with_verified_purge_state<T>(
+        &self,
+        published: &StateMachineData,
+        delete: impl FnOnce() -> Result<T, StorageError<NodeId>>,
+    ) -> Result<T, StorageError<NodeId>> {
+        #[derive(Deserialize)]
+        struct LedgerHeader {
+            version: u32,
+            ledger: Option<event_ledger::Descriptor>,
+        }
+        let storage = self.storage.as_ref().expect("bound durable state");
+        let snapshot = storage.db.snapshot();
+        let verify = || -> anyhow::Result<()> {
+            let applied = snapshot
+                .get(APPLIED_KEY)?
+                .map(|v| serde_json::from_slice(&v))
+                .transpose()?
+                .flatten();
+            anyhow::ensure!(
+                applied == published.last_applied_log,
+                "durable purge applied marker changed"
+            );
+            let expected = storage.metadata.lock().unwrap();
+            anyhow::ensure!(
+                snapshot.get(D1_KEY)?.as_deref() == expected.as_deref(),
+                "durable purge state metadata changed"
+            );
+            let header = expected
+                .as_ref()
+                .map(|bytes| serde_json::from_slice::<LedgerHeader>(bytes))
+                .transpose()?;
+            let descriptor = match header {
+                Some(LedgerHeader {
+                    version: 11..=17,
+                    ledger: Some(descriptor),
+                }) => Some(descriptor),
+                Some(LedgerHeader {
+                    version: 1..=10,
+                    ledger: None,
+                })
+                | None => None,
+                _ => anyhow::bail!("unexpected published ledger format"),
+            };
+            event_ledger::verify_purge_rows(&snapshot, descriptor.as_ref())
+        };
+        self.coordinator_operation(verify)
+            .map_err(|e| StorageIOError::read_state_machine(&std::io::Error::other(e)))?;
+        delete()
+    }
+
     pub async fn applied(&self) -> Option<LogId<NodeId>> {
         self.state.read().await.last_applied_log
     }
@@ -2387,12 +2443,7 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachine> {
         }
         // Serialize persistence and publication with apply and snapshot build.
         let mut sm = self.state.write().await;
-        if sm.last_applied_log.is_some_and(|current| {
-            meta.last_log_id.is_none_or(|incoming| {
-                incoming.index < current.index
-                    || (incoming.index == current.index && incoming != current)
-            })
-        }) {
+        if !crate::durable_log_store::log_cut_leq(sm.last_applied_log, meta.last_log_id) {
             return Err(StorageIOError::read_snapshot(
                 Some(meta.signature()),
                 &std::io::Error::other("snapshot would regress applied state"),
@@ -4427,3 +4478,6 @@ mod retained_source_role_tests {
 
 #[path = "physical_checkpoint.rs"]
 pub(crate) mod physical_checkpoint;
+
+#[cfg(test)]
+mod purge_tests;

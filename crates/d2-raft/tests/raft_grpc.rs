@@ -70,6 +70,7 @@ async fn snapshot_chunks_preserve_offset_mismatch_and_install() -> anyhow::Resul
             matches!(error, openraft::error::RPCError::RemoteError(_)),
             "{error:?}"
         );
+        let installed = image.meta.last_log_id;
         let request = InstallSnapshotRequest {
             vote: Vote::new_committed(9, 1),
             meta: image.meta,
@@ -77,15 +78,24 @@ async fn snapshot_chunks_preserve_offset_mismatch_and_install() -> anyhow::Resul
             data: data[split..].to_vec(),
             done: true,
         };
+        let start = std::time::Instant::now();
         client
-            .install_snapshot(request, RPCOption::new(Duration::from_secs(3)))
+            .install_snapshot(request, RPCOption::new(Duration::from_millis(200)))
             .await?;
+        eprintln!("tiny snapshot final RPC ACK in {:?}", start.elapsed());
         assert_eq!(
             target.state_machine.get_raw(b"key").await,
             Some(vec![0, 255, 42])
         );
         source.shutdown().await;
         target.shutdown().await;
+        let reopened = node(2, b.path()).await?;
+        assert_eq!(reopened.state_machine.applied().await, installed);
+        assert_eq!(
+            reopened.state_machine.get_raw(b"key").await,
+            Some(vec![0, 255, 42])
+        );
+        reopened.shutdown().await;
         anyhow::Ok(())
     })
     .await?
@@ -285,5 +295,134 @@ async fn zero_http2_window_cannot_hold_raft_admission() -> anyhow::Result<()> {
     );
     drop(held);
     node.shutdown().await;
+    Ok(())
+}
+
+/// Run optimized to measure the production codec with OpenRaft's unmodified
+/// final-install RPC option. All earlier chunks use that same option.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit release-profile snapshot latency probe"]
+async fn eight_mib_snapshot_final_ack_and_reopen() -> anyhow::Result<()> {
+    use openraft::storage::{RaftLogStorage, RaftStateMachine};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let mut source = std::sync::Arc::new(d2_raft::StateMachine::open(a.path())?);
+    // Two encoded bytes per zero including the separator.
+    let value = vec![0u8; 4 * 1024 * 1024];
+    let installed = LogId::new(CommittedLeaderId::new(3, 1), 9);
+    source
+        .apply([Entry {
+            log_id: installed,
+            payload: EntryPayload::Normal(LogCommand::put("large", &value)),
+        }])
+        .await?;
+    let image = source.build_snapshot().await?;
+    let bytes = image.snapshot.into_inner();
+    assert!((8 * 1024 * 1024..8 * 1024 * 1024 + 128).contains(&bytes.len()));
+    let target = node(2, b.path()).await?;
+    let mut client = GrpcNetworkFactory
+        .new_client(2, &BasicNode::new(&target.raft_addr))
+        .await;
+    let ttl = openraft::Config::default().install_snapshot_timeout();
+    assert_eq!(ttl, Duration::from_millis(200));
+    let mut offset = 0;
+    for chunk in bytes.chunks(512 * 1024) {
+        let done = offset + chunk.len() == bytes.len();
+        let request = InstallSnapshotRequest {
+            vote: Vote::new_committed(9, 1),
+            meta: image.meta.clone(),
+            offset: offset as u64,
+            data: chunk.to_vec(),
+            done,
+        };
+        let start = std::time::Instant::now();
+        let ack = client
+            .install_snapshot(request, RPCOption::new(ttl))
+            .await?;
+        if done {
+            assert_eq!(ack.vote, Vote::new_committed(9, 1));
+            eprintln!(
+                "{} byte snapshot final RPC ACK in {:?}",
+                bytes.len(),
+                start.elapsed()
+            );
+        }
+        offset += chunk.len();
+    }
+    assert_eq!(target.state_machine.applied().await, Some(installed));
+    target.shutdown().await;
+    let mut raw = d2_raft::DurableLogStore::open(b.path().join("raft.db"))?;
+    assert_eq!(
+        raw.get_log_state().await?.last_purged_log_id,
+        Some(installed)
+    );
+    drop(raw);
+    let reopened = node(2, b.path()).await?;
+    assert_eq!(reopened.state_machine.applied().await, Some(installed));
+    assert_eq!(
+        reopened.state_machine.get_raw(b"large").await.as_deref(),
+        Some(value.as_slice())
+    );
+    reopened.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_final_chunk_retains_logs_until_publication_and_allows_retry(
+) -> anyhow::Result<()> {
+    use openraft::{CommittedLeaderId, LogId, SnapshotMeta};
+    let dir = tempfile::tempdir()?;
+    let target = node(2, dir.path()).await?;
+    let mut client = GrpcNetworkFactory
+        .new_client(2, &BasicNode::new(&target.raft_addr))
+        .await;
+    let meta = SnapshotMeta {
+        last_log_id: Some(LogId::new(CommittedLeaderId::new(3, 1), 9)),
+        snapshot_id: "retry".into(),
+        ..Default::default()
+    };
+    let vote = Vote::new_committed(9, 1);
+    let request = |offset, data: &[u8], done| InstallSnapshotRequest {
+        vote,
+        meta: meta.clone(),
+        offset,
+        data: data.to_vec(),
+        done,
+    };
+    let ttl = openraft::Config::default().install_snapshot_timeout();
+    client
+        .install_snapshot(request(0, b"[", false), RPCOption::new(ttl))
+        .await?;
+    let pause = target.state_machine.pause_state().await;
+    let error = client
+        .install_snapshot(request(1, b"]", true), RPCOption::new(ttl))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, openraft::error::RPCError::Unreachable(_)),
+        "{error:?}"
+    );
+    // Independent RocksDB handle reads the persisted WAL while publication is held.
+    let read_purge = || -> anyhow::Result<Option<LogId<u64>>> {
+        let db = rocksdb::DB::open_for_read_only(
+            &rocksdb::Options::default(),
+            dir.path().join("raft.db"),
+            false,
+        )?;
+        Ok(db
+            .get(b"raft/last_purged")?
+            .map(|v| serde_json::from_slice(&v))
+            .transpose()?)
+    };
+    assert_eq!(read_purge()?, None);
+    drop(pause);
+    let ack = client
+        .install_snapshot(request(0, b"[]", true), RPCOption::new(ttl))
+        .await?;
+    assert_eq!(ack.vote, vote);
+    assert_eq!(target.state_machine.applied().await, meta.last_log_id);
+    assert_eq!(read_purge()?, meta.last_log_id);
+    target.shutdown().await;
     Ok(())
 }
