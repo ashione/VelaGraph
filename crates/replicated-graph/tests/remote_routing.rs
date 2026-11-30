@@ -1,5 +1,5 @@
 //! Nine independent OS processes: one metadata group and two data groups.
-//! Functional routing/identity coverage, not failover, TLS or crash evidence.
+//! Exercises static routing, identity, data leader loss and loss of data quorum on loopback.
 use d2_raft::{send_control, ControlRequest, ControlResponse};
 use replicated_graph::{
     catalog::{Catalog, CatalogError, Placement},
@@ -30,7 +30,8 @@ impl Drop for Process {
 }
 struct Group {
     // Drop children before removing their durable directories, including errors.
-    _processes: Vec<Process>,
+    processes: Vec<Process>,
+    controls: Vec<SocketAddr>,
     _dirs: Vec<tempfile::TempDir>,
     placement: Placement,
     replicas: Vec<RemoteReplica>,
@@ -145,7 +146,8 @@ impl Group {
         })
         .await?;
         Ok(Self {
-            _processes: processes,
+            processes,
+            controls: (0..3).map(|i| addresses[3 * i + 1]).collect(),
             _dirs: dirs,
             placement: Placement {
                 shard,
@@ -165,7 +167,7 @@ async fn remote_catalog_routes_two_shards_with_overlapping_ids() -> anyhow::Resu
 }
 async fn scenario() -> anyhow::Result<()> {
     let metadata = Group::start(10, 110).await?;
-    let a = Group::start(20, 120).await?;
+    let mut a = Group::start(20, 120).await?;
     let b = Group::start(30, 130).await?;
     let catalog = Catalog::new_remote(
         metadata.replicas[metadata.leader].endpoint,
@@ -209,6 +211,7 @@ async fn scenario() -> anyhow::Result<()> {
         a.placement.shard,
         BUDGET,
     )?;
+    let failover_resolver = resolver.clone();
     run_blocking(move || -> anyhow::Result<()> {
         let registration = catalog.prepare_registration([1; 16], 1, a_placement.clone())?;
         let stale_registration = catalog.prepare_registration([9; 16], 9, b_placement.clone())?;
@@ -354,6 +357,81 @@ async fn scenario() -> anyhow::Result<()> {
         Ok(())
     })
     .await??;
+    verify_data_leader_loss(failover_resolver, &mut a).await
+}
+
+async fn verify_data_leader_loss(resolver: RouteResolver, data: &mut Group) -> anyhow::Result<()> {
+    // Read succeeds only on a leader that can establish a quorum barrier.
+    async fn leader(group: &Group, exclude: Option<usize>) -> anyhow::Result<usize> {
+        Ok(timeout(Duration::from_secs(15), async {
+            loop {
+                for (i, addr) in group.controls.iter().enumerate() {
+                    if Some(i) != exclude
+                        && matches!(
+                            send_control(
+                                &addr.to_string(),
+                                ControlRequest::Read {
+                                    key: "leader-probe".into()
+                                }
+                            )
+                            .await,
+                            Ok(ControlResponse::Value(_))
+                        )
+                    {
+                        return i;
+                    }
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await?)
+    }
+    fn stop(process: &mut Process) -> anyhow::Result<()> {
+        process.0.kill()?;
+        process.0.wait()?;
+        Ok(())
+    }
+    let previous = leader(data, None).await?;
+    stop(&mut data.processes[previous])?;
+    let current = leader(data, Some(previous)).await?;
+    let routed = resolver.clone();
+    run_blocking(move || -> anyhow::Result<()> {
+        let view = routed.read_view(1, BUDGET)?;
+        assert_eq!(
+            view.get_vertex(1)?.unwrap().properties["name"],
+            Value::Text("alpha".into())
+        );
+        assert_eq!(view.sequence(), 8);
+        assert_eq!(view.get(b"same")?, Some(vec![1]));
+        Ok(())
+    })
+    .await??;
+    // Leave the newly elected leader running but remove its last voting peer.
+    let follower = (0..3).find(|i| *i != current && *i != previous).unwrap();
+    stop(&mut data.processes[follower])?;
+    run_blocking(move || -> anyhow::Result<()> {
+        let result = resolver.read_view(1, Duration::from_secs(2));
+        assert!(
+            matches!(
+                result,
+                Err(RouteError::Storage(
+                    StorageNodeError::Unavailable(_)
+                        | StorageNodeError::NotLeader { .. }
+                        | StorageNodeError::Timeout { request_id: None }
+                ))
+            ),
+            "minority must reject a fresh read; error={:?}",
+            result.err()
+        );
+        assert_eq!(resolver.read_view(2, BUDGET)?.get(b"same")?, Some(vec![2]));
+        Ok(())
+    })
+    .await??;
+    let status = send_control(&data.controls[current].to_string(), ControlRequest::Status).await?;
+    assert!(
+        matches!(status, ControlResponse::Status(s) if s.id == data.replicas[current].node),
+        "surviving minority replica must still answer status"
+    );
     Ok(())
 }
 

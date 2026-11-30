@@ -8,8 +8,12 @@ Tracking: [#224](https://github.com/ashione/VelaGraph/issues/224).
 
 Versions start at **v0.0.1**, only after their finite acceptance scope passes.
 These are experimental prereleases, not production, HA or state-of-the-art claims.
-The sequence is a prioritization aid, not a calendar commitment. Independent work
-can proceed in parallel; an umbrella issue is not closed by shipping one slice.
+As of 2026-11-30, new implementation work prioritizes v0.0.3 (elastic routing
+and bounded concurrency) ahead of v0.0.2 (consistency and verified recovery).
+Both milestones retain their version numbers and release acceptance gates.
+Work that depends on a recovery guarantee still requires that guarantee.
+Independent work can proceed in parallel, and each umbrella issue retains its
+own acceptance criteria.
 
 ## Verified GitHub milestone registry
 
@@ -78,7 +82,7 @@ open until its complete acceptance is met.
 
 ## v0.0.2 — sustainable consistent graph and verified recovery
 
-The next core gate is sustained operation, not a larger constant. Planned recovery
+This milestone requires sustained operation within explicit resource bounds. Planned recovery
 slices are [#349](https://github.com/ashione/VelaGraph/issues/349) (fixed-V capture
 evidence and retention), [#350](https://github.com/ashione/VelaGraph/issues/350)
 (global manifest closure), [#351](https://github.com/ashione/VelaGraph/issues/351)
