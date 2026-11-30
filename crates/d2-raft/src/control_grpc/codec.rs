@@ -1,5 +1,7 @@
 use super::*;
+use crate::tcp::RaftObservation;
 use crate::{D1Capacity, D1Result, D1WriteStatus};
+use openraft::ServerState;
 fn req<T>(v: Option<T>) -> Result<T, Status> {
     v.ok_or_else(|| Status::invalid_argument("missing control field"))
 }
@@ -219,6 +221,39 @@ fn unapplication(v: wire::ApplicationResult) -> Result<D1Result, Status> {
         },
     })
 }
+impl From<RaftObservation> for wire::RaftObservation {
+    fn from(v: RaftObservation) -> Self {
+        let role = match v.role {
+            ServerState::Learner => wire::RaftRole::Learner,
+            ServerState::Follower => wire::RaftRole::Follower,
+            ServerState::Candidate => wire::RaftRole::Candidate,
+            ServerState::Leader => wire::RaftRole::Leader,
+            ServerState::Shutdown => wire::RaftRole::Shutdown,
+        };
+        Self {
+            term: Some(v.term),
+            role: role as i32,
+        }
+    }
+}
+
+impl TryFrom<wire::RaftObservation> for RaftObservation {
+    type Error = Status;
+    fn try_from(v: wire::RaftObservation) -> Result<Self, Self::Error> {
+        let role = match wire::RaftRole::try_from(v.role).map_err(|_| bad())? {
+            wire::RaftRole::Unspecified => return Err(bad()),
+            wire::RaftRole::Learner => ServerState::Learner,
+            wire::RaftRole::Follower => ServerState::Follower,
+            wire::RaftRole::Candidate => ServerState::Candidate,
+            wire::RaftRole::Leader => ServerState::Leader,
+            wire::RaftRole::Shutdown => ServerState::Shutdown,
+        };
+        Ok(Self {
+            term: req(v.term)?,
+            role,
+        })
+    }
+}
 pub(super) fn encode_response(v: ControlResponse) -> wire::ControlResponse {
     use wire::control_response::Result as R;
     wire::ControlResponse {
@@ -243,6 +278,7 @@ pub(super) fn encode_response(v: ControlResponse) -> wire::ControlResponse {
                 leader: v.leader,
                 applied: v.applied,
                 last_log: v.last_log,
+                raft: v.raft.map(Into::into),
             }),
             ControlResponse::Err(e) => R::Error(e),
         }),
@@ -267,6 +303,7 @@ pub(super) fn decode_response(v: wire::ControlResponse) -> Result<ControlRespons
             leader: v.leader,
             applied: v.applied,
             last_log: v.last_log,
+            raft: v.raft.map(TryInto::try_into).transpose()?,
         }),
         R::Error(e) => ControlResponse::Err(e),
     })
@@ -282,6 +319,51 @@ mod tests {
             serde_json::to_value(b).unwrap()
         );
     }
+    #[test]
+    fn raft_status_accepts_old_peers_and_requires_complete_known_observations() {
+        // v1 status response with node ID 1, predating the Raft field.
+        let old = [0x32, 0x02, 0x08, 0x01];
+        super::super::bounded::check::<wire::ControlResponse>(&old).unwrap();
+        let ControlResponse::Status(status) =
+            decode_response(wire::ControlResponse::decode(old.as_slice()).unwrap()).unwrap()
+        else {
+            panic!("expected node status")
+        };
+        assert_eq!(status.id, 1);
+        assert!(status.raft.is_none());
+        for role in [
+            ServerState::Learner,
+            ServerState::Follower,
+            ServerState::Candidate,
+            ServerState::Leader,
+            ServerState::Shutdown,
+        ] {
+            let obs = RaftObservation { term: 0, role };
+            let bytes = encode_response(ControlResponse::Status(NodeStatus {
+                raft: Some(obs),
+                ..status.clone()
+            }))
+            .encode_to_vec();
+            super::super::bounded::check::<wire::ControlResponse>(&bytes).unwrap();
+            let ControlResponse::Status(decoded) =
+                decode_response(wire::ControlResponse::decode(bytes.as_slice()).unwrap()).unwrap()
+            else {
+                panic!("expected node status")
+            };
+            assert_eq!(decoded.raft, Some(obs));
+        }
+        for (term, role) in [(None, 1), (Some(1), 0), (Some(1), 99)] {
+            let wire_status = wire::NodeStatus {
+                raft: Some(wire::RaftObservation { term, role }),
+                ..Default::default()
+            };
+            assert!(decode_response(wire::ControlResponse {
+                result: Some(wire::control_response::Result::Status(wire_status))
+            })
+            .is_err());
+        }
+    }
+
     #[test]
     fn request_golden_all_commands_and_strict_fields() {
         assert_eq!(
@@ -362,6 +444,7 @@ mod tests {
                 leader: None,
                 applied: 2,
                 last_log: 3,
+                raft: None,
             }),
             ControlResponse::Err("unknown outcome".into()),
             ControlResponse::D1Capacity(Ok(D1Capacity {

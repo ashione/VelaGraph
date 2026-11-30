@@ -32,9 +32,12 @@ Startup explicitly activates D1 with the supplied shard/epoch. Each process
 waits up to 30 seconds for activation; only a leader can submit it. Existing
 stored ownership must match exactly. Startup never changes an existing epoch.
 Use `--bootstrap` only for first initialization, not a populated cluster restart.
-Send SIGINT for graceful shutdown. The typed-RPC `d2-ctl <control> status` exposes
-leader ID; callers select its configured graph address themselves. Leader hints
-are IDs, never trusted arbitrary network addresses.
+Send SIGINT for graceful shutdown. The typed-RPC `d2-ctl <control> status` reports
+the node ID and its latest leader ID. With an updated node and client it also
+returns `raft.term` and `raft.role` from the same local Raft metrics sample.
+Older nodes omit `raft`, leaving term and role unknown. Use the configured
+graph address for a reported ID. A leader observation can outlive quorum and
+does not establish eligibility to serve a particular graph version.
 
 Construct the adapter on a live Tokio runtime, then execute synchronous graph
 work through `run_blocking`:

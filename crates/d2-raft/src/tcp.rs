@@ -98,6 +98,16 @@ pub struct NodeStatus {
     pub leader: Option<NodeId>,
     pub applied: u64,
     pub last_log: u64,
+    /// Absent when the peer predates the typed Raft observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft: Option<RaftObservation>,
+}
+
+/// Local Raft metrics sampled together. Routing still needs its request-time checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaftObservation {
+    pub term: u64,
+    pub role: openraft::ServerState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,17 +209,22 @@ pub(crate) async fn execute_control(
         },
         ControlRequest::Get { key } => ControlResponse::Value(state_machine.get(&key).await),
         ControlRequest::Status => {
-            let metrics = raft.metrics().borrow().clone();
             let applied = state_machine
                 .applied()
                 .await
                 .map(|log_id| log_id.index)
                 .unwrap_or(0);
+            let receiver = raft.metrics();
+            let metrics = receiver.borrow();
             ControlResponse::Status(NodeStatus {
                 id: metrics.id,
                 leader: metrics.current_leader,
                 applied,
                 last_log: metrics.last_log_index.unwrap_or(0),
+                raft: Some(RaftObservation {
+                    term: metrics.current_term,
+                    role: metrics.state,
+                }),
             })
         }
     };
