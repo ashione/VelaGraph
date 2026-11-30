@@ -78,6 +78,7 @@ pub enum S {
 enum K {
     V,
     Bool,
+    Role,
     Bytes(Option<usize>),
     Child(S),
 }
@@ -124,7 +125,8 @@ fn field(s: S, t: u32) -> Option<F> {
         (CapacityRequest | Activated | ErrorPair, 1 | 2) => f(t, V),
         (NodeStatus, 5) => f(t, Child(RaftObservation)),
         (RaftObservation, 3) => f(t, Bytes(Some(16))),
-        (RaftObservation, 1 | 2) => f(t, V),
+        (RaftObservation, 1) => f(t, V),
+        (RaftObservation, 2) => f(t, Role),
         (SetCapacity | NodeStatus, 1..=4) => f(t, V),
         (Capacity, 1..=5) => f(t, V),
         (Member, 1) => f(t, V),
@@ -294,6 +296,13 @@ fn scan(
                     charge(left, 16)?;
                 }
             }
+            (K::Role, 0) => {
+                let raw = i32::try_from(varint(&mut d)?).map_err(|_| bad())?;
+                match wire::RaftRole::try_from(raw) {
+                    Ok(wire::RaftRole::Unspecified) | Err(_) => return Err(bad()),
+                    Ok(_) => (),
+                }
+            }
             (K::V, 2) if f.repeated => {
                 scan_packed_ids(bytes(&mut d)?, left, || {
                     if tokio::time::Instant::now() >= end {
@@ -376,6 +385,32 @@ mod tests {
         assert!(check::<wire::ControlRequest>(&[8, 1, 16, 1, 90, 0]).is_ok());
         assert!(check::<wire::ControlResponse>(&[0x1a, 0]).is_ok());
         assert!(check::<wire::ControlResponse>(&[0x1a, 0, 0x20, 1]).is_err());
+    }
+    #[test]
+    fn raft_role_must_fit_its_enum_while_term_uses_all_64_bits() {
+        let mut term = vec![8];
+        prost::encoding::encode_varint(u64::MAX, &mut term);
+        let check_role = |role| {
+            let mut observation = term.clone();
+            observation.push(16);
+            prost::encoding::encode_varint(role, &mut observation);
+            let mut response = vec![
+                0x32,
+                (observation.len() + 4) as u8,
+                8,
+                1,
+                0x2a,
+                observation.len() as u8,
+            ];
+            response.extend(observation);
+            check::<wire::ControlResponse>(&response)
+        };
+        let leader = wire::RaftRole::Leader as u64;
+        check_role(leader).unwrap();
+        assert_eq!(
+            check_role((1u64 << 32) + leader).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
     #[test]
     fn packed_ids_check_deadline_during_scan_and_at_completion() {
