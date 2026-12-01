@@ -27,6 +27,8 @@ use crate::{
     RemoteStorageNode, ReplicatedStorageNode,
 };
 
+pub mod directory;
+
 /// Shared limits across all clones, groups, candidates, and retained sessions.
 pub const MAX_OPERATIONS: usize = 32;
 pub const MAX_REGISTERED_REPLICAS: usize = MAX_SHARDS * MAX_REPLICAS;
@@ -64,6 +66,7 @@ pub struct GlobalScanResult {
 
 #[derive(Debug)]
 pub enum RouteError {
+    UnknownGraph(directory::GraphId),
     Storage(StorageNodeError),
     Catalog(CatalogError),
     Graph(velagraph::Error),
@@ -80,6 +83,7 @@ impl fmt::Display for RouteError {
             Self::Catalog(e) => write!(f, "{e}"),
             Self::Graph(e) => write!(f, "{e}"),
             Self::InvalidArgument(s) => write!(f, "invalid route argument: {s}"),
+            Self::UnknownGraph(id) => write!(f, "unknown graph {}", id.0),
             Self::MissingPartition(p) => write!(f, "partition {p} is not registered"),
             Self::MissingReplica { group, node } => {
                 write!(f, "unregistered replica ({group}, {node})")

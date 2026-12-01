@@ -33,6 +33,35 @@ identity disagreement fails closed. Low-level raw D1/Raft handles are trusted
 administrative access, not an authorization boundary: bypassing the catalog to
 overwrite its bytes is outside the safe API contract.
 
+## Selecting a graph and logical partition
+
+The Rust D3 client can configure a fixed `routing::directory::GraphDirectory`
+with 1–32 entries. Each entry associates a nonzero, operator-assigned `GraphId`
+with its own metadata resolver, independent data groups and a
+`VertexPartitionsV1` layout. The directory rejects duplicate graph IDs and any
+metadata or data group ID shared across graphs. Replica IDs, logical partition
+IDs and vertex IDs may repeat across graphs. The host must keep the same graph
+identity and layout when reconstructing this in-memory configuration.
+
+For a graph populated under v1 with a fixed count of 1–1024 logical partitions,
+`read_view_for_vertex(graph, vertex, timeout)` selects partition
+`1 + (vertex % count)` using unsigned 64-bit arithmetic. It invokes the normal
+D3 resolver for a fresh quorum-verified placement and opens the pinned data
+view under the caller's deadline. An unknown graph or unregistered target
+partition is an error. Colocated partitions retain independent graph key
+prefixes. Graph operations on the returned D3 view select its logical partition.
+A raw D1 range scan addresses its shard.
+A scan cursor resumes on its original view or a clone. Another graph's view
+rejects it. A view's sequence identifies one shard snapshot.
+
+Existing callers can keep supplying their explicit partition IDs. Opting an
+existing dataset into this directory requires verifying offline that every
+vertex already uses the selected layout, or importing it into a matching
+layout. Changing the partition count would remap vertex IDs, so the count stays
+fixed for the lifetime of the dataset. This slice covers library reads. Public HTTP/gRPC graph
+selection, durable directory generations, graph-bound write retry and
+checkpoint identities, and placement migration require separate work.
+
 ## Linearizable reads and registration
 
 `snapshot` and `lookup` perform a fresh metadata leader quorum barrier using the
