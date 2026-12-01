@@ -263,9 +263,7 @@ pub struct TcpNode {
 
 impl TcpNode {
     pub async fn start(config: TcpNodeConfig) -> anyhow::Result<Self> {
-        let mut incarnation = [0; 16];
-        getrandom::fill(&mut incarnation).map_err(|e| anyhow::anyhow!("node incarnation: {e}"))?;
-        anyhow::ensure!(incarnation != [0; 16], "empty node incarnation");
+        let incarnation = crate::node::new_incarnation()?;
         let raft_listener = TcpListener::bind(&config.raft_addr).await?;
         let control_listener = TcpListener::bind(&config.control_addr).await?;
         let raft_addr = raft_listener.local_addr()?.to_string();

@@ -26,6 +26,8 @@ use wire::managed_service_server::{ManagedService, ManagedServiceServer};
 
 #[derive(Clone)]
 pub(super) struct Transport {
+    #[cfg(feature = "test-hooks")]
+    pub(super) dispatched: Arc<AtomicU64>,
     channel: Channel,
 }
 impl Transport {
@@ -37,7 +39,11 @@ impl Transport {
             .concurrency_limit(CONCURRENCY)
             .buffer_size(CONCURRENCY)
             .connect_lazy();
-        Ok(Self { channel })
+        Ok(Self {
+            channel,
+            #[cfg(feature = "test-hooks")]
+            dispatched: Arc::new(AtomicU64::new(0)),
+        })
     }
     pub(super) fn call(
         &self,
@@ -70,6 +76,8 @@ impl Transport {
             let mut client = ManagedServiceClient::new(self.channel.clone())
                 .max_decoding_message_size(MAX_FRAME_BYTES)
                 .max_encoding_message_size(MAX_FRAME_BYTES);
+            #[cfg(feature = "test-hooks")]
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
             let reply = client
                 .call(request)
                 .await

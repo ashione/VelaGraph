@@ -35,6 +35,8 @@ use tokio::task::JoinHandle;
 /// Typed, versioned internal gRPC transport. No public administration methods.
 pub mod grpc;
 pub(crate) mod grpc_codec;
+mod read_hint;
+pub use read_hint::{LeaderGeneration, ReadEligibility, ReadObservation};
 
 /// Protobuf message limit, enforced before allocation and encoding.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -371,7 +373,7 @@ enum Value {
     Request(RequestLookup),
     Journal(Journal),
     Unit,
-    Visibility(VisibilityInfo),
+    Visibility(VisibilityInfo, Option<LeaderGeneration>),
     Status(Status),
     Prefix(u64),
     Summary(CoordinatorSummary),
@@ -643,6 +645,15 @@ impl Client {
             _active: active,
             _admitted: admitted,
         })
+    }
+    /// Count outgoing gRPC dispatches on this transport for isolated validation.
+    #[cfg(feature = "test-hooks")]
+    pub fn dispatched_calls(&self) -> u64 {
+        self.transport.dispatched.load(Ordering::Relaxed)
+    }
+    /// Configured transport address, including for lazy connections.
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
     pub fn identity(&self) -> &Identity {
         &self.identity
@@ -1092,13 +1103,20 @@ impl NodeRef<'_> {
         }
     }
     pub async fn visibility(self, target: &Target) -> Result<VisibilityInfo, Error> {
+        self.observed_visibility(target).await.map(|(info, _)| info)
+    }
+
+    async fn observed_visibility(
+        self,
+        target: &Target,
+    ) -> Result<(VisibilityInfo, Option<LeaderGeneration>), Error> {
         match self
             .call(|| Operation::Visibility {
                 target: target.clone(),
             })
             .await?
         {
-            Value::Visibility(v) => {
+            Value::Visibility(v, generation) => {
                 let cohort = v.cohort.as_ref().ok_or(Error::Identity)?;
                 if v.baseline_sequence != 0
                     || v.applied_prefix > cohort.profile.max_transactions() as u64
@@ -1113,7 +1131,7 @@ impl NodeRef<'_> {
                 {
                     return Err(Error::Identity);
                 }
-                Ok(v)
+                Ok((v, generation))
             }
             _ => Err(Error::Protocol),
         }
@@ -2080,21 +2098,29 @@ async fn dispatch_operation(
     op: Operation,
     deadline: tokio::time::Instant,
 ) -> Result<Value, Error> {
+    let incarnation = node.incarnation;
     let node = WorkNode {
         raft: node.raft.clone(),
         state_machine: node.state_machine.clone(),
     };
     bounded_cpu(deadline, async move {
-        execute(&node, pinned.as_ref(), op, deadline).await
+        execute(&node, incarnation, pinned.as_ref(), op, deadline).await
     })
     .await
 }
 async fn execute(
     node: &WorkNode,
+    incarnation: [u8; 16],
     pinned: Option<&Identity>,
     op: Operation,
     deadline: tokio::time::Instant,
 ) -> Result<Value, Error> {
+    let before = match (&op, pinned) {
+        (Operation::Visibility { .. }, Some(id)) => {
+            read_hint::leader_generation(&node.raft, id.node, incarnation)
+        }
+        _ => None,
+    };
     leader_barrier(node, deadline).await?;
     match op {
         Operation::ConfirmCapacity { .. } => Err(Error::Identity),
@@ -2408,7 +2434,13 @@ async fn execute(
             }
         }
         Operation::Visibility { target } => {
-            Ok(Value::Visibility(visibility(node, &target, pinned).await?))
+            let info = visibility(node, &target, pinned).await?;
+            let generation = before.filter(|seen| {
+                pinned.is_some_and(|id| {
+                    read_hint::leader_generation(&node.raft, id.node, incarnation) == Some(*seen)
+                })
+            });
+            Ok(Value::Visibility(info, generation))
         }
         Operation::PrepareRetained(prepare) => {
             let target = Target {
@@ -3510,6 +3542,37 @@ mod tests {
         };
         id
     }
+    #[tokio::test]
+    async fn read_hint_rejects_unready_and_treats_legacy_visibility_as_unknown() {
+        let _resources = test_resource_guard().await;
+        let id = participant_identity();
+        let info = VisibilityInfo {
+            authority: id.authority.clone(),
+            baseline_sequence: 0,
+            cohort: Some(id.cohort.clone()),
+            applied_prefix: 1,
+        };
+        let (legacy, peer) = fake_value(id.clone(), Value::Visibility(info, None)).await;
+        let sample = legacy.observe_read_visibility().await.unwrap();
+        assert_eq!(
+            legacy.read_eligibility(Some(&sample), 1, None),
+            ReadEligibility::Unknown
+        );
+        peer.await.unwrap();
+        let (recovering, peer) = typed_peer(id, Duration::from_secs(2), 1, |request| {
+            Box::pin(
+                async move { wire_reply(request, Err(Error::Application(D1Error::NotActivated))) },
+            )
+        })
+        .await;
+        let sample = recovering.observe_read_visibility().await.unwrap();
+        assert_eq!(
+            recovering.read_eligibility(Some(&sample), 0, None),
+            ReadEligibility::Ineligible
+        );
+        peer.await.unwrap();
+    }
+
     #[test]
     fn history_visibility_rejects_nonzero_baseline_and_missing_cohort() {
         let id = participant_identity();
@@ -3741,7 +3804,8 @@ mod tests {
             cohort: Some(identity().cohort),
             applied_prefix: 1,
         };
-        let (client, peer) = fake_value(participant_id.clone(), Value::Visibility(info)).await;
+        let (client, peer) =
+            fake_value(participant_id.clone(), Value::Visibility(info, None)).await;
         assert!(matches!(
             NodeRef::Remote(&client).visibility(&target).await,
             Err(Error::Identity)
@@ -3856,12 +3920,15 @@ mod tests {
         let (participant, participant_calls) = sequence(
             member.clone(),
             vec![
-                Value::Visibility(VisibilityInfo {
-                    authority: identity().authority,
-                    baseline_sequence: 0,
-                    cohort: Some(identity().cohort),
-                    applied_prefix: 128,
-                }),
+                Value::Visibility(
+                    VisibilityInfo {
+                        authority: identity().authority,
+                        baseline_sequence: 0,
+                        cohort: Some(identity().cohort),
+                        applied_prefix: 128,
+                    },
+                    None,
+                ),
                 Value::Snapshot(
                     Snapshot {
                         shard: 7,

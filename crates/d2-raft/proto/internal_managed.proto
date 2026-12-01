@@ -103,7 +103,7 @@ message RecoveredRequest { RequestRecord record = 1; Transaction transaction = 2
 message RequestLookup { Authority authority = 1; Cohort cohort = 2; uint64 resolved_prefix = 3; bytes id = 4; RecoveredRequest record = 5; }
 message HistoryStatus { HistoryCursor cursor = 1; uint64 applied_prefix = 2; }
 message CoordinatorSummary { Authority authority = 1; Cohort cohort = 2; uint64 resolved_prefix = 3; }
-message VisibilityInfo { Authority authority = 1; uint64 baseline_sequence = 2; Cohort cohort = 3; uint64 applied_prefix = 4; }
+message VisibilityInfo { Authority authority = 1; uint64 baseline_sequence = 2; Cohort cohort = 3; uint64 applied_prefix = 4; optional uint64 leader_term = 5; optional bytes leader_incarnation = 6; }
 message CapacityGrantStatus { Authority authority = 1; Cohort cohort = 2; MemberCapacityGrant grant = 3; }
 message CohortCapacity { Authority authority = 1; Cohort cohort = 2; repeated MemberCapacityGrant grants = 3; }
 message Status { oneof kind { Empty unknown = 1; Empty prepared = 2; uint64 committed_sequence = 3; Empty aborted = 4; } }

@@ -836,26 +836,39 @@ impl TryFrom<pb::CoordinatorSummary> for CoordinatorSummary {
         Ok(result)
     }
 }
-impl From<VisibilityInfo> for pb::VisibilityInfo {
-    fn from(v: VisibilityInfo) -> Self {
+impl From<(VisibilityInfo, Option<LeaderGeneration>)> for pb::VisibilityInfo {
+    fn from((v, generation): (VisibilityInfo, Option<LeaderGeneration>)) -> Self {
         Self {
             authority: Some(v.authority.into()),
             baseline_sequence: v.baseline_sequence,
             cohort: v.cohort.map(Into::into),
             applied_prefix: v.applied_prefix,
+            leader_term: generation.map(|g| g.term),
+            leader_incarnation: generation.map(|g| g.incarnation.to_vec()),
         }
     }
 }
-impl TryFrom<pb::VisibilityInfo> for VisibilityInfo {
+impl TryFrom<pb::VisibilityInfo> for (VisibilityInfo, Option<LeaderGeneration>) {
     type Error = Error;
     fn try_from(v: pb::VisibilityInfo) -> Result<Self, Error> {
-        let result = Self {
+        let generation = match (v.leader_term, v.leader_incarnation) {
+            (None, None) => None,
+            (Some(term), Some(bytes)) if term > 0 => {
+                let incarnation = array(bytes)?;
+                if incarnation == [0; 16] {
+                    return Err(Error::Protocol);
+                }
+                Some(LeaderGeneration { term, incarnation })
+            }
+            _ => return Err(Error::Protocol),
+        };
+        let result = VisibilityInfo {
             authority: required(v.authority)?.try_into()?,
             baseline_sequence: v.baseline_sequence,
             cohort: v.cohort.map(TryInto::try_into).transpose()?,
             applied_prefix: v.applied_prefix,
         };
-        Ok(result)
+        Ok((result, generation))
     }
 }
 impl From<CapacityGrantStatus> for pb::CapacityGrantStatus {
@@ -1340,7 +1353,7 @@ impl From<Value> for pb::Value {
                 Value::HistorySynced(v) => Kind::HistorySynced(v.into()),
                 Value::Request(v) => Kind::Request(v.into()),
                 Value::Journal(v) => Kind::Journal(v.into()),
-                Value::Visibility(v) => Kind::Visibility(v.into()),
+                Value::Visibility(v, generation) => Kind::Visibility((v, generation).into()),
                 Value::Status(v) => Kind::Status(v.into()),
                 Value::Summary(v) => Kind::Summary(v.into()),
                 Value::Evidence(v) => Kind::Evidence(v.into()),
@@ -1368,7 +1381,10 @@ impl TryFrom<pb::Value> for Value {
             Kind::HistorySynced(v) => Value::HistorySynced(v.try_into()?),
             Kind::Request(v) => Value::Request(v.try_into()?),
             Kind::Journal(v) => Value::Journal(v.try_into()?),
-            Kind::Visibility(v) => Value::Visibility(v.try_into()?),
+            Kind::Visibility(v) => {
+                let (info, generation) = v.try_into()?;
+                Value::Visibility(info, generation)
+            }
             Kind::Status(v) => Value::Status(v.try_into()?),
             Kind::Summary(v) => Value::Summary(v.try_into()?),
             Kind::Evidence(v) => Value::Evidence(v.try_into()?),
@@ -1666,6 +1682,37 @@ mod tests {
         }
     }
     #[test]
+    fn read_hint_wire_generation_is_optional_and_validated_as_a_pair() {
+        let id = identity(&journal());
+        let info = VisibilityInfo {
+            authority: id.authority,
+            cohort: Some(id.cohort),
+            baseline_sequence: 0,
+            applied_prefix: 0,
+        };
+        let leader = LeaderGeneration {
+            term: u64::MAX,
+            incarnation: [9; 16],
+        };
+        assert_reply(Value::Visibility(info.clone(), Some(leader)));
+        for (term, incarnation) in [
+            (None, Some(vec![9; 16])),
+            (Some(1), None),
+            (Some(0), Some(vec![9; 16])),
+            (Some(1), Some(vec![9; 15])),
+            (Some(1), Some(vec![0; 16])),
+        ] {
+            let mut wire: pb::VisibilityInfo = (info.clone(), None).into();
+            wire.leader_term = term;
+            wire.leader_incarnation = incarnation;
+            assert!(matches!(
+                <(VisibilityInfo, Option<LeaderGeneration>)>::try_from(wire),
+                Err(Error::Protocol)
+            ));
+        }
+    }
+
+    #[test]
     fn all_value_variants_and_command_variants_roundtrip() {
         let j = journal();
         let i = identity(&j);
@@ -1712,12 +1759,15 @@ mod tests {
             }),
             Value::Journal(j.clone()),
             Value::Unit,
-            Value::Visibility(VisibilityInfo {
-                authority: authority.clone(),
-                baseline_sequence: 0,
-                cohort: Some(cohort.clone()),
-                applied_prefix: version,
-            }),
+            Value::Visibility(
+                VisibilityInfo {
+                    authority: authority.clone(),
+                    baseline_sequence: 0,
+                    cohort: Some(cohort.clone()),
+                    applied_prefix: version,
+                },
+                None,
+            ),
             Value::Status(Status::Committed { sequence: u64::MAX }),
             Value::Prefix(version),
             Value::Summary(CoordinatorSummary {

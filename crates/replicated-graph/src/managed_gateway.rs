@@ -54,6 +54,8 @@ mod lifecycle;
 mod pages;
 #[path = "managed_gateway_query.rs"]
 mod query;
+#[path = "managed_gateway_read_selection.rs"]
+mod read_selection;
 pub use crate::remote::distributed::fixed::LocalReadProfile;
 pub use local::{LocalGraphRoute, LocalSession};
 pub use pages::{PageCursor, QueryPage, MAX_PAGE_SIZE};
@@ -640,6 +642,7 @@ impl OwnedNode {
     }
 }
 struct OwnedConfig {
+    alternate_read: Option<read_selection::Alternate>,
     coordinator: OwnedNode,
     binding: Binding,
     members: Vec<OwnedNode>,
@@ -651,6 +654,7 @@ struct OwnedConfig {
 impl From<Config> for OwnedConfig {
     fn from(config: Config) -> Self {
         Self {
+            alternate_read: None,
             local_routes: None,
             local_grpc: None,
             local_query_parallelism: 3,
@@ -664,6 +668,7 @@ impl From<Config> for OwnedConfig {
 impl From<RemoteConfig> for OwnedConfig {
     fn from(config: RemoteConfig) -> Self {
         Self {
+            alternate_read: None,
             local_routes: None,
             local_grpc: None,
             local_query_parallelism: 3,
@@ -801,6 +806,7 @@ impl State {
         &self,
         version: Option<u64>,
         ttl: Duration,
+        end: Instant,
         work: Arc<OwnedSemaphorePermit>,
     ) -> Result<Arc<Retained>> {
         self.expire();
@@ -810,21 +816,11 @@ impl State {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
         let expires = Instant::now() + ttl;
-        let captured = cohort_reads::acquire_endpoints(
-            self.config.coordinator.reference(),
-            self.config.binding.authority.clone(),
-            self.config.binding.cohort.coordinator_epoch,
-            self.config.endpoints(),
-            version,
-            ReadLimit {
-                rows: 10000,
-                bytes: SNAPSHOT_CHARGE / 2,
-                operations: 100000,
-            },
-            ttl,
-        )
-        .await
-        .map_err(managed_graph::Error::from)?;
+        let captured = self
+            .config
+            .capture_at(version, expires, end)
+            .await
+            .map_err(managed_graph::Error::from)?;
         if captured.cohort().map_err(managed_graph::Error::from)? != &self.config.binding.cohort {
             return Err(Error::Identity);
         }
@@ -884,7 +880,7 @@ impl State {
                         None => {
                             before_deadline(end)?;
                             let snapshot_span = trace.span(Phase::Snapshot);
-                            let snapshot = self.capture(None, MAX_TTL, work.clone()).await?;
+                            let snapshot = self.capture(None, MAX_TTL, end, work.clone()).await?;
                             before_deadline(end)?;
                             drop(snapshot_span);
                             let validation = trace.span(Phase::Validation);
@@ -961,7 +957,7 @@ impl State {
                 if ttl.is_zero() || ttl > MAX_TTL {
                     return Err(Error::Protocol);
                 }
-                let session = self.capture(version, ttl, work).await?;
+                let session = self.capture(version, ttl, end, work).await?;
                 before_deadline(end)?;
                 let descriptor = session.descriptor.clone();
                 let mut sessions = self.sessions.lock().unwrap();

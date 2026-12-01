@@ -85,3 +85,80 @@ process alive. The committed write status remains accessible but both probes
 must fail. This is local multi-process evidence, not multi-host deployment or
 partition-tolerance certification. Cancellation and cleanup checks are separate
 lower-level tests; CI results must be recorded for the exact tested revision.
+
+## Managed participant routing observations
+
+A trusted router can poll a configured participant with
+`managed_rpc::Client::observe_read_visibility` and call `read_eligibility`
+for the requested graph version at selection time. The existing Visibility RPC
+binds the endpoint to its group, node, shard, epoch, mode, authority and complete
+cohort. It reads the participant's applied decision prefix without fetching
+graph rows. A leader reports its term and startup incarnation only when it
+observes the same leadership generation before the quorum barrier and after
+reading the prefix.
+
+A sample expires one second after the caller starts the poll, including queue
+and transport time. A candidate must match the configured address and identity,
+any supplied leadership generation, and have applied at least the requested
+version. Missing, expired and older-peer observations yield `Unknown`.
+Unactivated participants and participants with visibility disabled or behind
+the requested version cannot be selected. Discard a sample on poll failure.
+The caller controls polling and backoff; the client performs one request.
+
+## Explicit-version session failover
+
+`Gateway::bind_remote_with_read_alternate` accepts one additional approved
+managed endpoint for one data member. Startup validates the primary routes.
+Once the gateway is running, a new materialized `OpenSession(Some(V))` tries
+the configured primary first. An unavailable or timed-out capture, or a member
+behind V, permits one more complete capture with that member's alternate. The
+alternate must have a distinct address and node ID and match the primary's
+group, shard, epoch, mode, authority and complete cohort.
+
+Both attempts use the requested V and the original acquisition, request and
+session time bounds. A healthy primary can use the full acquisition window,
+including time spent reading the other required shard. A retryable failure
+(such as an individual RPC timeout) starts the alternate only while time
+remains. If the session TTL expires during either attempt, the open returns
+`SessionUnavailable`. Each attempt may repeat admission and capture work up
+to the existing per-capture limits. The gateway publishes a
+session only after it verifies every required member. A retained session reads
+its original materialized data. Writes, latest-version opens and data-local
+query sessions continue to use their configured endpoints.
+
+The gateway performs this fallback on demand. A test-only comparison polls the
+alternate's bound Visibility RPC once per explicit open and tries it first if
+it can serve V. The test runs two public gRPC gateways against the same
+three-voter data group, second data shard and coordinator on loopback. It
+measures from stopping the elected Raft node to the first successful V2 open.
+Each driver retries failed opens after 20 ms and checks a distinct vertex in
+each shard. It also checks future-version rejection and quorum loss with a
+previously opened session still in use. Outside the measured intervals it
+pauses the other required shard for one second during a healthy 1.5-second
+open, then holds that shard past a 500 ms TTL during a post-failover retry.
+It checks both shards' rows in the first case and the public expiry error
+and released session reservation in the second. All listeners are already
+bound before the measured failure. The fixture keeps the third voter from campaigning so
+both policies encounter the same eligible successor.
+
+Run the paired regression with
+`cargo test --locked -p replicated-graph --lib explicit_version_read_selection_after_leader_loss -- --nocapture`.
+The output includes elapsed microseconds, failed public opens, failed internal
+capture attempts and extra gRPC probes dispatched. Each invocation starts a
+fresh cluster.
+
+Ten paired runs on one Apple Silicon host (Rust 1.100.0, debug profile) all
+returned V2 and the expected rows from both shards. Latencies are medians;
+failure and probe counts are totals across ten rounds.
+
+| Phase | Selection | Time to complete open | Failed opens | Failed captures | Extra probe RPCs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Healthy | Primary first | 4.76 ms | 0 | 0 | 0 |
+| Healthy | Probe alternate | 5.25 ms | 0 | 0 | 10 |
+| Leader loss | Primary first | 1136.23 ms | 440 | 890 | 0 |
+| Leader loss | Probe alternate | 1135.84 ms | 440 | 880 | 450 |
+
+Both policies had 440 failed opens across ten recoveries. Primary-first saved
+450 probe RPCs during recovery. The two recovery medians were within 0.4 ms
+of each other in these loopback runs. Cached background observations and
+multi-host recovery timing remain separate experiments.
