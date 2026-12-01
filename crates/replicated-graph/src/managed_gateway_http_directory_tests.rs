@@ -74,10 +74,11 @@ async fn http_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow::
             if graph_id == 1 {
                 let mut large = Vertex::new(5);
                 // Fits the graph record, exceeds the response cap after JSON escaping.
-                large.properties.insert(
-                    "text".into(),
-                    Value::Text("\0".repeat(MAX_RESPONSE_BYTES / 5)),
-                );
+                for n in 0..1024 {
+                    large
+                        .properties
+                        .insert(format!("key{n}"), Value::Text("\0".repeat(200)));
+                }
                 let write = writer.read_view(2, BUDGET)?.prepare_create_vertex(&large)?;
                 writer.commit_prepared(&write, BUDGET)?;
             }

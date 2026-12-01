@@ -533,15 +533,32 @@ pub(super) fn decode(path: &str, input: &[u8]) -> Result<Operation> {
         _ => return Err(Error::Protocol),
     })
 }
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ScalarRef<'a> {
+    Null,
+    Integer { value: String },
+    Real { value: f64 },
+    Text { value: &'a str },
+    Boolean { value: bool },
+}
+impl<'a> TryFrom<&'a Value> for ScalarRef<'a> {
+    type Error = Error;
+    fn try_from(value: &'a Value) -> Result<Self> {
+        Ok(match value {
+            Value::Null => Self::Null,
+            Value::Integer(v) => Self::Integer {
+                value: v.to_string(),
+            },
+            Value::Real(v) if v.is_finite() => Self::Real { value: *v },
+            Value::Real(_) => return Err(Error::Protocol),
+            Value::Text(v) => Self::Text { value: v },
+            Value::Boolean(v) => Self::Boolean { value: *v },
+        })
+    }
+}
 fn scalar(v: &Value) -> Result<Json> {
-    Ok(match v {
-        Value::Null => json!({"type":"null"}),
-        Value::Integer(v) => json!({"type":"integer","value":v.to_string()}),
-        Value::Real(v) if v.is_finite() => json!({"type":"real","value":v}),
-        Value::Real(_) => return Err(Error::Protocol),
-        Value::Text(v) => json!({"type":"text","value":v}),
-        Value::Boolean(v) => json!({"type":"boolean","value":v}),
-    })
+    serde_json::to_value(ScalarRef::try_from(v)?).map_err(|_| Error::Protocol)
 }
 fn element(e: &crate::remote::query::QualifiedElement) -> Json {
     use crate::remote::query::QualifiedElement::*;
@@ -704,7 +721,7 @@ pub(super) fn encode(result: &Result<Reply>) -> Result<(u16, Vec<u8>)> {
     encode_json(status, value)
 }
 
-fn encode_json(status: u16, value: Json) -> Result<(u16, Vec<u8>)> {
+fn encode_json(status: u16, value: impl Serialize) -> Result<(u16, Vec<u8>)> {
     struct Bounded(Vec<u8>);
     impl std::io::Write for Bounded {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -719,7 +736,13 @@ fn encode_json(status: u16, value: Json) -> Result<(u16, Vec<u8>)> {
         }
     }
     let mut out = Bounded(Vec::new());
-    serde_json::to_writer(&mut out, &value).map_err(|_| Error::Capacity)?;
+    serde_json::to_writer(&mut out, &value).map_err(|e| {
+        if e.is_io() {
+            Error::Capacity
+        } else {
+            Error::Protocol
+        }
+    })?;
     Ok((status, out.0))
 }
 
@@ -772,23 +795,91 @@ pub(super) fn directory_vertex(
             )
         }
     };
-    let vertex = vertex
-        .map(|v| -> Result<Json> {
-            let properties = v
-                .properties
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), scalar(value)?)))
-                .collect::<Result<serde_json::Map<_, _>>>()?;
-            Ok(json!({"id":v.id.to_string(),"labels":v.labels,"properties":properties}))
-        })
-        .transpose()?;
+    encode_directory_vertex(&point.graph_id, &point.vertex_id, sequence, vertex.as_ref())
+}
+
+fn encode_directory_vertex(
+    graph_id: &str,
+    vertex_id: &str,
+    sequence: u64,
+    vertex: Option<&velagraph::Vertex>,
+) -> Result<(u16, Vec<u8>)> {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        api: &'static str,
+        result: Point<'a>,
+    }
+    #[derive(Serialize)]
+    struct Point<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        graph_id: &'a str,
+        vertex_id: &'a str,
+        shard_sequence: String,
+        vertex: Option<Record<'a>>,
+    }
+    #[derive(Serialize)]
+    struct Record<'a> {
+        id: String,
+        labels: &'a [String],
+        #[serde(serialize_with = "write_properties")]
+        properties: &'a BTreeMap<String, Value>,
+    }
+    fn write_properties<S: serde::Serializer>(
+        properties: &BTreeMap<String, Value>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(properties.len()))?;
+        for (key, value) in properties {
+            map.serialize_entry(
+                key,
+                &ScalarRef::try_from(value).map_err(serde::ser::Error::custom)?,
+            )?;
+        }
+        map.end()
+    }
     encode_json(
         200,
-        json!({"api":"velagraph.http.preview1","result":{
-            "type":"d3_vertex","graph_id":point.graph_id, "vertex_id":point.vertex_id,
-            "shard_sequence":sequence.to_string(),"vertex":vertex
-        }}),
+        Envelope {
+            api: "velagraph.http.preview1",
+            result: Point {
+                kind: "d3_vertex",
+                graph_id,
+                vertex_id,
+                shard_sequence: sequence.to_string(),
+                vertex: vertex.map(|v| Record {
+                    id: v.id.to_string(),
+                    labels: &v.labels,
+                    properties: &v.properties,
+                }),
+            },
+        },
     )
+}
+
+#[cfg(test)]
+#[test]
+fn directory_response_stops_visiting_properties_at_the_byte_limit() {
+    let mut vertex = velagraph::Vertex::new(3);
+    vertex.properties.insert(
+        "first".into(),
+        Value::Text("\0".repeat(MAX_RESPONSE_BYTES / 5)),
+    );
+    // A deliberately invalid tail distinguishes stopping on the writer error
+    // from walking the whole record before enforcing the byte cap.
+    vertex
+        .properties
+        .insert("last".into(), Value::Real(f64::NAN));
+    assert_eq!(
+        encode_directory_vertex("1", "3", 1, Some(&vertex)),
+        Err(Error::Capacity)
+    );
+    vertex.properties.remove("first");
+    assert_eq!(
+        encode_directory_vertex("1", "3", 1, Some(&vertex)),
+        Err(Error::Protocol)
+    );
 }
 
 #[cfg(test)]
