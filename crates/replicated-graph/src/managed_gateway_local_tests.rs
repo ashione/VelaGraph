@@ -2617,3 +2617,6 @@ async fn explicit_profile_captures_large_values_and_paginates_supported_paths() 
     drop(config);
     f.stop().await;
 }
+
+#[path = "managed_gateway_http_directory_tests.rs"]
+mod http_directory;

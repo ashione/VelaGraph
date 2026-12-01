@@ -49,6 +49,12 @@ impl Drop for HttpService {
     }
 }
 
+#[derive(Clone)]
+struct HttpGateway {
+    state: Arc<State>,
+    directory: Option<Arc<crate::routing::directory::GraphDirectory>>,
+}
+
 type Delivery = Arc<Mutex<Option<invocation::Invocation>>>;
 
 pub(super) async fn bind(
@@ -57,6 +63,7 @@ pub(super) async fn bind(
     bind: SocketAddr,
     deadline: Duration,
     allow_non_loopback: bool,
+    directory: Option<Arc<crate::routing::directory::GraphDirectory>>,
 ) -> Result<HttpService> {
     if (!allow_non_loopback && !bind.ip().is_loopback()) || *gateway_stop.borrow() {
         return Err(Error::Rejected);
@@ -67,6 +74,7 @@ pub(super) async fn bind(
     let (stop, mut stopped) = watch::channel(false);
     let drain = Arc::new(Drain::default());
     let draining = drain.clone();
+    let gateway = HttpGateway { state, directory };
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -79,10 +87,10 @@ pub(super) async fn bind(
             let Ok((socket, _)) = accepted else {
                 break;
             };
-            let Ok(permit) = state.connections.clone().try_acquire_owned() else {
+            let Ok(permit) = gateway.state.connections.clone().try_acquire_owned() else {
                 continue;
             };
-            let state = state.clone();
+            let gateway = gateway.clone();
             let request_drain = draining.clone();
             let end = Instant::now() + deadline;
             connections.spawn(async move {
@@ -93,7 +101,7 @@ pub(super) async fn bind(
                 let service = service_fn(move |request| {
                     handle(
                         request,
-                        state.clone(),
+                        gateway.clone(),
                         work.clone(),
                         end,
                         response_delivery.clone(),
@@ -160,13 +168,14 @@ where
 
 async fn handle(
     request: HttpRequest<hyper::body::Incoming>,
-    state: Arc<State>,
+    gateway: HttpGateway,
     work: Arc<OwnedSemaphorePermit>,
     end: Instant,
     delivery: Delivery,
     budget: watch::Sender<Instant>,
     drain: Arc<Drain>,
 ) -> std::result::Result<HttpResponse<Body>, Infallible> {
+    let HttpGateway { state, directory } = gateway;
     // Admission was acquired before HTTP header/body parsing, and the entire
     // connection has a deadline. HTTP cannot allocate an independent queue.
     if !drain.admitting()
@@ -223,6 +232,22 @@ async fn handle(
             .await
             .map_err(|_| Error::Capacity)?;
         before_deadline(end)?;
+        if path == "/preview1/d3/vertices:get" {
+            let directory = directory.ok_or(Error::Protocol)?;
+            let (status, payload) = crate::run_blocking(move || {
+                // Cancellation can detach a blocking read. Keep its admission slot until it exits.
+                let _admitted = work;
+                http_codec::directory_vertex(&directory, &bytes, end)
+            })
+            .await
+            .map_err(|_| Error::Unknown)??;
+            before_deadline(end)?;
+            return Ok(HttpResponse::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap());
+        }
         if path == "/preview1/readiness" {
             // Empty JSON object only: no query, client-specified route or lease.
             #[derive(Deserialize)]

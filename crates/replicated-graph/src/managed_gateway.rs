@@ -1371,6 +1371,25 @@ impl Service {
             bind,
             deadline,
             false,
+            None,
+        )
+        .await
+    }
+    /// Add graph-qualified D3 point reads to this loopback HTTP listener.
+    /// The supplied static directory is independent of the managed cohort.
+    pub async fn bind_http_with_graph_directory(
+        &self,
+        bind: SocketAddr,
+        deadline: Duration,
+        directory: Arc<crate::routing::directory::GraphDirectory>,
+    ) -> Result<HttpService> {
+        http::bind(
+            self.state.clone(),
+            self.stop.subscribe(),
+            bind,
+            deadline,
+            false,
+            Some(directory),
         )
         .await
     }
@@ -1388,6 +1407,7 @@ impl Service {
             bind,
             deadline,
             true,
+            None,
         )
         .await
     }

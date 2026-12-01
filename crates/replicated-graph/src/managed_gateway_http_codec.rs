@@ -701,6 +701,10 @@ pub(super) fn encode(result: &Result<Reply>) -> Result<(u16, Vec<u8>)> {
             )
         }
     };
+    encode_json(status, value)
+}
+
+fn encode_json(status: u16, value: Json) -> Result<(u16, Vec<u8>)> {
     struct Bounded(Vec<u8>);
     impl std::io::Write for Bounded {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -717,6 +721,74 @@ pub(super) fn encode(result: &Result<Reply>) -> Result<(u16, Vec<u8>)> {
     let mut out = Bounded(Vec::new());
     serde_json::to_writer(&mut out, &value).map_err(|_| Error::Capacity)?;
     Ok((status, out.0))
+}
+
+pub(super) fn directory_vertex(
+    directory: &crate::routing::directory::GraphDirectory,
+    bytes: &[u8],
+    end: Instant,
+) -> Result<(u16, Vec<u8>)> {
+    use crate::routing::{directory::GraphId, RouteError};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Point {
+        graph_id: String,
+        vertex_id: String,
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(Error::Protocol);
+    }
+    let point: Point = serde_json::from_slice(bytes).map_err(|_| Error::Protocol)?;
+    let graph = GraphId(
+        uint(&point.graph_id)?
+            .try_into()
+            .map_err(|_| Error::Protocol)?,
+    );
+    let id = uint(&point.vertex_id)?;
+    before_deadline(end)?;
+    let remaining = end.saturating_duration_since(Instant::now());
+    let read = directory
+        .read_view_for_vertex(graph, id, remaining)
+        .and_then(|view| Ok((view.sequence(), view.get_vertex(id)?)));
+    let (sequence, vertex) = match read {
+        Ok(point) => point,
+        Err(RouteError::UnknownGraph(_)) => {
+            return encode_json(
+                404,
+                json!({
+                    "api":"velagraph.http.preview1", "error":{"code":"unknown_graph"}
+                }),
+            )
+        }
+        Err(RouteError::Storage(velagraph::StorageNodeError::ResourceExhausted(_))) => {
+            return Err(Error::Capacity)
+        }
+        Err(_) => {
+            return encode_json(
+                503,
+                json!({
+                    "api":"velagraph.http.preview1", "error":{"code":"d3_read_unavailable"}
+                }),
+            )
+        }
+    };
+    let vertex = vertex
+        .map(|v| -> Result<Json> {
+            let properties = v
+                .properties
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), scalar(value)?)))
+                .collect::<Result<serde_json::Map<_, _>>>()?;
+            Ok(json!({"id":v.id.to_string(),"labels":v.labels,"properties":properties}))
+        })
+        .transpose()?;
+    encode_json(
+        200,
+        json!({"api":"velagraph.http.preview1","result":{
+            "type":"d3_vertex","graph_id":point.graph_id, "vertex_id":point.vertex_id,
+            "shard_sequence":sequence.to_string(),"vertex":vertex
+        }}),
+    )
 }
 
 #[cfg(test)]
