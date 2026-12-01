@@ -459,3 +459,51 @@ func (s *ProjectionStore) Point(ctx context.Context, pair uint64, view Projectio
 	err = json.Unmarshal(buf, &result)
 	return result, err
 }
+
+// ScanRowIDs examines at most limit distinct candidates, returning existing row IDs in ascending order.
+func (s *ProjectionStore) ScanRowIDs(ctx context.Context, pair uint64, view ProjectionView, version *uint64, cursor *ProjectionRowCursor, limit uint32) (ProjectionRowPage, error) {
+	var result ProjectionRowPage
+	if limit == 0 || limit > 4096 {
+		return result, &Error{Code: CodeInvalidArgument, Message: "invalid projection page limit"}
+	}
+	err := s.readRows(ctx, uint32(C.VG_PROJECTION_SCAN_ROW_IDS), struct {
+		Pair    uint64               `json:"pair"`
+		View    ProjectionView       `json:"view"`
+		Version *uint64              `json:"version"`
+		Cursor  *ProjectionRowCursor `json:"cursor"`
+		Limit   uint32               `json:"limit"`
+	}{pair, view, version, cursor, limit}, &result)
+	return result, err
+}
+
+// ContainsRows returns one membership bit for each supplied ID, in input order.
+func (s *ProjectionStore) ContainsRows(ctx context.Context, pair uint64, view ProjectionView, version *uint64, ids []uint64) (ProjectionMembership, error) {
+	var result ProjectionMembership
+	if len(ids) > 4096 {
+		return result, &Error{Code: CodeLimit, Message: "projection membership count"}
+	}
+	if ids == nil {
+		ids = []uint64{}
+	}
+	err := s.readRows(ctx, uint32(C.VG_PROJECTION_CONTAINS_ROWS), struct {
+		Pair    uint64         `json:"pair"`
+		View    ProjectionView `json:"view"`
+		Version *uint64        `json:"version"`
+		IDs     []uint64       `json:"ids"`
+	}{pair, view, version, ids}, &result)
+	return result, err
+}
+func (s *ProjectionStore) readRows(ctx context.Context, op uint32, request, result any) error {
+	if s == nil {
+		return ErrClosed
+	}
+	id, err := s.store.handle()
+	if err != nil {
+		return err
+	}
+	_, buf, err := invoke(ctx, op, id, request, 0, 128<<10)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(buf, result)
+}

@@ -30,3 +30,20 @@ type ProjectionPoint struct {
 	Version uint64   `json:"version"`
 	IDs     []uint64 `json:"ids"`
 }
+
+// ProjectionRowCursor pins the scope and publication across ScanRowIDs calls.
+type ProjectionRowCursor struct {
+	Pair    uint64         `json:"pair"`
+	View    ProjectionView `json:"view"`
+	Version uint64         `json:"version"`
+	After   uint64         `json:"after"`
+}
+type ProjectionRowPage struct {
+	Version uint64               `json:"version"`
+	IDs     []uint64             `json:"ids"`
+	Next    *ProjectionRowCursor `json:"next"`
+}
+type ProjectionMembership struct {
+	Version uint64 `json:"version"`
+	Present []bool `json:"present"`
+}

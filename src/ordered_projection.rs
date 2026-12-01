@@ -1,6 +1,8 @@
 //! Durable pairs of independently published, ordered adjacency projections.
 //! See `docs/ORDERED_PROJECTIONS.md` for the local format and retention contract.
 mod codec;
+mod row_reads;
+pub use row_reads::{RowCursor, RowMembership, RowPage, MAX_ROW_READS};
 
 use crate::{Error, ExecutionControl, Result};
 use rocksdb::{Options, Snapshot, WriteBatch, WriteOptions, DB};
@@ -13,7 +15,7 @@ const MAX_BATCH_ENTRIES: usize = 16_384;
 const MAX_ROW_ENTRIES: usize = 4096;
 
 /// The two independent version sequences within a pair.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
     First,

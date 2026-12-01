@@ -358,3 +358,34 @@ func TestProjectionMembershipAndOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectionRowReads(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenOrderedProjections(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err = s.Publish(ctx, 0, FirstView, 0, []ProjectionChange{{ID: 0, Entries: []ProjectionEntry{}}, {ID: ^uint64(0), Entries: []ProjectionEntry{}}}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.ScanRowIDs(ctx, 0, FirstView, nil, nil, 1)
+	if err != nil || len(p.IDs) != 1 || p.IDs[0] != 0 || p.Next == nil {
+		t.Fatalf("first page: %+v, %v", p, err)
+	}
+	if _, err = s.Publish(ctx, 0, FirstView, 1, []ProjectionChange{{ID: ^uint64(0)}}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.ScanRowIDs(ctx, 0, FirstView, nil, p.Next, 1)
+	if err != nil || p.Version != 1 || p.Next != nil || len(p.IDs) != 1 || p.IDs[0] != ^uint64(0) {
+		t.Fatalf("pinned page: %+v, %v", p, err)
+	}
+	m, err := s.ContainsRows(ctx, 0, FirstView, nil, []uint64{1, 0, 0, ^uint64(0)})
+	if err != nil || m.Version != 2 || len(m.Present) != 4 || m.Present[0] || !m.Present[1] || !m.Present[2] || m.Present[3] {
+		t.Fatalf("membership: %+v, %v", m, err)
+	}
+	m, err = s.ContainsRows(ctx, 0, FirstView, nil, nil)
+	if err != nil || m.Present == nil || len(m.Present) != 0 {
+		t.Fatalf("empty membership: %+v, %v", m, err)
+	}
+}

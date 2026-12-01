@@ -161,10 +161,10 @@ pub unsafe extern "C" fn vg_call(
     let out = unsafe { &mut *out };
     let may_write = std::cell::Cell::new(matches!(op, 2 | 5 | 9));
     boundary(out, &may_write, || {
-        if !(1..=10).contains(&op) {
+        if !(1..=12).contains(&op) {
             return Err(status::unsupported("unknown native operation"));
         }
-        if (8..=10).contains(&op) && len > 2 << 20 {
+        if (8..=12).contains(&op) && len > 2 << 20 {
             return Err(status::limit("projection request exceeds 2 MiB"));
         }
         if len > bounds::MAX_INPUT as u64 || len > isize::MAX as u64 {
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn vg_call(
         };
         match op {
             8 => projection::open(store, data, &c, &may_write),
-            9 | 10 => projection::call(op, store, data, &c, max_output),
+            9..=12 => projection::call(op, store, data, &c, max_output),
             1 => {
                 if store != 0 {
                     return Err(status::invalid("open requires zero store handle"));
