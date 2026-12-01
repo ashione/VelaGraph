@@ -123,23 +123,20 @@ impl OwnedConfig {
             d2_raft::managed_rpc::ReadEligibility::Unknown => candidates,
         };
         // Both attempts use the same V, complete cohort, absolute TTL and request deadline.
-        // Reserve time for the other replica if the first transport stalls.
+        // A slow required shard can use the full budget on either route.
         for (i, candidate) in candidates.iter().copied().enumerate() {
-            let now = Instant::now();
-            if now >= end {
-                return Err(cohort_reads::Error::Unavailable);
+            if Instant::now() >= end {
+                break;
             }
-            let attempt_end = if i + 1 < candidates.len() {
-                now + (end - now) / 2
-            } else {
-                end
+            let attempt =
+                tokio::time::timeout_at(end.into(), self.acquire_read(candidate, Some(v), expires))
+                    .await;
+            // A ready inner RPC can win the timer poll at the deadline.
+            let outcome = match attempt {
+                Ok(result) if Instant::now() < end => result,
+                _ if Instant::now() >= expires => Err(cohort_reads::Error::Expired),
+                _ => Err(cohort_reads::Error::Unavailable),
             };
-            let outcome = tokio::time::timeout_at(
-                attempt_end.into(),
-                self.acquire_read(candidate, Some(v), expires),
-            )
-            .await
-            .unwrap_or(Err(cohort_reads::Error::Unavailable));
             #[cfg(test)]
             if outcome.is_err() {
                 alt.counts
@@ -154,7 +151,11 @@ impl OwnedConfig {
                 result => return result,
             }
         }
-        unreachable!("fixed roster has two entries")
+        Err(if Instant::now() >= expires {
+            cohort_reads::Error::Expired
+        } else {
+            cohort_reads::Error::Unavailable
+        })
     }
 }
 

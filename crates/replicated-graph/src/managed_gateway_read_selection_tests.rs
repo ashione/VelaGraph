@@ -73,6 +73,54 @@ async fn first_complete(g: &Gateway, start: Instant) -> (u64, u64, u64, u64) {
     )
 }
 
+// Hold the other required shard past the old half-deadline with a healthy primary.
+async fn slow_required_shard(g: &Gateway, other: &NodeHandle, alternate: &Client) {
+    let paused = other.state_machine.pause_state().await;
+    let before = alternate.dispatched_calls();
+    let open = request(
+        g.local_addr(),
+        bound(),
+        Operation::OpenSession {
+            version: Some(2),
+            ttl_millis: 5000,
+        },
+        Duration::from_millis(1500),
+    );
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        drop(paused);
+    };
+    let (reply, ()) = tokio::join!(open, release);
+    let Reply::OpenSession(session) = reply.unwrap() else {
+        panic!("expected a complete session");
+    };
+    assert_eq!(alternate.dispatched_calls(), before);
+    assert_eq!(session.version, 2);
+    assert_eq!(read(g, &session, query(7, "g.V(11)")).await, vec![v(7, 11)]);
+    assert_eq!(read(g, &session, query(8, "g.V(22)")).await, vec![v(8, 22)]);
+    close(g, session).await;
+}
+
+// After failover only the alternate can pass visibility on shard 7. Shard 8
+// stays paused until the shorter session TTL expires during that second capture.
+async fn ttl_during_retry(g: &Gateway, other: &NodeHandle, alternate: &Client) {
+    let paused = other.state_machine.pause_state().await;
+    let before = alternate.dispatched_calls();
+    let retained = g.retained_payload_charge();
+    let result = call(
+        g,
+        Operation::OpenSession {
+            version: Some(2),
+            ttl_millis: 500,
+        },
+    )
+    .await;
+    drop(paused);
+    assert!(alternate.dispatched_calls() > before);
+    assert_eq!(result, Err(Error::SessionUnavailable));
+    assert_eq!(g.retained_payload_charge(), retained);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explicit_version_read_selection_after_leader_loss() {
     let _gate = TEST_GATE.lock().await;
@@ -141,9 +189,11 @@ async fn explicit_version_read_selection_after_leader_loss() {
         Gateway::bind_remote_with_read_alternate(config(), client(&primary), bind, deadline).await,
         Err(Error::Identity)
     ));
-    let plain = Gateway::bind_remote_with_read_alternate(config(), client(&alt), bind, deadline)
-        .await
-        .unwrap();
+    let alternate = client(&alt);
+    let plain =
+        Gateway::bind_remote_with_read_alternate(config(), alternate.clone(), bind, deadline)
+            .await
+            .unwrap();
     let hinted = Gateway::bind_remote_with_read_alternate(config(), client(&alt), bind, deadline)
         .await
         .unwrap();
@@ -177,6 +227,7 @@ async fn explicit_version_read_selection_after_leader_loss() {
             Err(Error::Rejected)
         ));
     }
+    slow_required_shard(&plain, &f.nodes[2], &alternate).await;
     let pinned = open(&hinted, Some(2)).await;
     let loss = Instant::now();
     group.shutdown(&two).await;
@@ -191,6 +242,7 @@ async fn explicit_version_read_selection_after_leader_loss() {
     assert!(a.2 >= 1);
     assert_eq!(a.3, 0);
     assert!(b.3 >= 1);
+    ttl_during_retry(&plain, &f.nodes[2], &alternate).await;
     group.shutdown(&three).await;
     for g in [&plain, &hinted] {
         assert!(matches!(
