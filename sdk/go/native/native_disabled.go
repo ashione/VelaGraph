@@ -32,3 +32,9 @@ func (*ProjectionStore) Publish(context.Context, uint64, ProjectionView, uint64,
 func (*ProjectionStore) Point(context.Context, uint64, ProjectionView, *uint64, int64, uint64) (ProjectionPoint, error) {
 	return ProjectionPoint{}, ErrUnavailable
 }
+func (*ProjectionStore) ScanRowIDs(context.Context, uint64, ProjectionView, *uint64, *ProjectionRowCursor, uint32) (ProjectionRowPage, error) {
+	return ProjectionRowPage{}, ErrUnavailable
+}
+func (*ProjectionStore) ContainsRows(context.Context, uint64, ProjectionView, *uint64, []uint64) (ProjectionMembership, error) {
+	return ProjectionMembership{}, ErrUnavailable
+}
