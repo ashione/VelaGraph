@@ -785,3 +785,118 @@ async fn routed_transaction_shares_session_capacity_and_preserves_unknown_outcom
     f.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graph_directory_isolates_overlapping_ids_and_cursors() -> anyhow::Result<()> {
+    use replicated_graph::routing::directory::{GraphDirectory, GraphId, VertexPartitionsV1};
+
+    let root = Cluster::new();
+    let a_meta = Group::start(&root, 10).await?;
+    let b_meta = Group::start(&root, 11).await?;
+    let a_data = Group::start(&root, 20).await?;
+    let b_data = Group::start(&root, 21).await?;
+    async fn route(meta: &Group, data: &Group) -> anyhow::Result<RouteResolver> {
+        let catalog = Catalog::new(
+            &meta.nodes[leader(&meta.nodes, None).await?],
+            meta.placement.clone(),
+            BUDGET,
+        )?;
+        let placement = data.placement.clone();
+        run_blocking(move || {
+            for partition in [1, 2] {
+                let registration = catalog.prepare_registration(
+                    [partition as u8; 16],
+                    partition,
+                    placement.clone(),
+                )?;
+                catalog.commit_registration(&registration)?;
+            }
+            Ok::<_, replicated_graph::catalog::CatalogError>(())
+        })
+        .await??;
+        Ok(RouteResolver::new(
+            meta.placement.clone(),
+            &meta.nodes,
+            &data.nodes,
+        )?)
+    }
+    let a = route(&a_meta, &a_data).await?;
+    let b = route(&b_meta, &b_data).await?;
+    let ga = GraphId(1.try_into()?);
+    let gb = GraphId(2.try_into()?);
+    let layout = VertexPartitionsV1::new(2)?;
+    assert_eq!(layout.partition(0), 1);
+    assert_eq!(layout.partition(u64::MAX), 2);
+    assert!(VertexPartitionsV1::new(0).is_err());
+    assert!(VertexPartitionsV1::new(1025).is_err());
+    let shared_data = RouteResolver::new(b_meta.placement.clone(), &b_meta.nodes, &a_data.nodes)?;
+    assert!(matches!(
+        GraphDirectory::new(vec![(ga, layout, a.clone()), (gb, layout, shared_data)]),
+        Err(RouteError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        GraphDirectory::new(vec![(ga, layout, a.clone()), (ga, layout, b.clone())]),
+        Err(RouteError::InvalidArgument(_))
+    ));
+    assert!(GraphDirectory::new(vec![]).is_err());
+    assert!(GraphDirectory::new(vec![
+        (ga, layout, a.clone());
+        GraphDirectory::MAX_GRAPHS + 1
+    ])
+    .is_err());
+    let incomplete = GraphDirectory::new(vec![(ga, VertexPartitionsV1::new(3)?, a.clone())])?;
+    let directory = GraphDirectory::new(vec![(ga, layout, a.clone()), (gb, layout, b.clone())])?;
+    for (resolver, label) in [(&a, "graph_a"), (&b, "graph_b")] {
+        for (partition, id) in [(1, 8), (2, 7)] {
+            let mutation = prepare(resolver, partition, id, label).await?;
+            commit(resolver, &mutation, BUDGET).await?;
+        }
+    }
+    let (old, cursor) = run_blocking(move || -> anyhow::Result<_> {
+        assert!(matches!(
+            directory.read_view_for_vertex(GraphId(3.try_into()?), 7, BUDGET),
+            Err(RouteError::UnknownGraph(_))
+        ));
+        assert!(matches!(
+            incomplete.read_view_for_vertex(ga, 8, BUDGET),
+            Err(RouteError::MissingPartition(3))
+        ));
+        for (graph, label) in [(ga, "graph_a"), (gb, "graph_b")] {
+            for (id, colocated) in [(7, 8), (8, 7)] {
+                let v = directory.read_view_for_vertex(graph, id, BUDGET)?;
+                assert_eq!(v.get_vertex(id)?.unwrap().labels, [label]);
+                assert!(v.get_vertex(colocated)?.is_none()); // colocated, different logical partition
+            }
+        }
+        let old = directory.read_view_for_vertex(ga, 7, BUDGET)?;
+        let other = directory.read_view_for_vertex(gb, 7, BUDGET)?;
+        let limit = ScanLimit::new(1, 4096)?;
+        let cursor = old
+            .scan_page(KeyRange::all(), limit, None)?
+            .next_cursor
+            .unwrap();
+        assert!(matches!(
+            other.scan_page(KeyRange::all(), limit, Some(&cursor)),
+            Err(RouteError::Storage(StorageNodeError::InvalidArgument(_)))
+        ));
+        Ok((old, cursor))
+    })
+    .await??;
+    let later = prepare(&a, 2, 9, "later").await?;
+    commit(&a, &later, BUDGET).await?;
+    run_blocking(move || -> anyhow::Result<()> {
+        let last = old.scan_page(KeyRange::all(), ScanLimit::new(1, 4096)?, Some(&cursor))?;
+        assert_eq!(last.rows.len(), 1);
+        assert!(last.next_cursor.is_none());
+        assert!(old.get_vertex(9)?.is_none());
+        Ok(())
+    })
+    .await??;
+    assert!(run_blocking(move || a.read_view(2, BUDGET)?.get_vertex(9))
+        .await??
+        .is_some());
+    for g in [&a_meta, &b_meta, &a_data, &b_data] {
+        g.stop().await;
+    }
+    Ok(())
+}
