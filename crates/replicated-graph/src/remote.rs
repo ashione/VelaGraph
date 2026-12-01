@@ -271,6 +271,13 @@ pub(crate) struct FixedReadWork {
 
 impl GraphService {
     #[cfg(test)]
+    pub(crate) fn metadata_requests(&self) -> u64 {
+        self.shared
+            .sessions
+            .metadata_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
     pub(crate) fn fixed_read_work(&self) -> FixedReadWork {
         *self.shared.query_sessions.fixed_work.lock().unwrap()
     }
@@ -523,7 +530,12 @@ async fn execute(
         }
         Operation::Metadata { shard: requested } => {
             #[cfg(test)]
-            metadata_benchmark::record(identity.group);
+            {
+                sessions
+                    .metadata_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                metadata_benchmark::record(identity.group);
+            }
             if requested != shard {
                 return Err(RemoteError::InvalidArgument);
             }

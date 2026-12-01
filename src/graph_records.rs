@@ -84,6 +84,28 @@ impl PreparedGraphMutation {
     }
 }
 
+/// Read and decode a graph/v1 vertex using the caller's point lookup.
+///
+/// The lookup is called once with the partition-qualified key. For a retained
+/// storage view, use the originating adapter's checked `get` to enforce fencing.
+pub fn read_vertex_record(
+    partition: u32,
+    id: u64,
+    lookup: impl FnOnce(&[u8]) -> std::result::Result<Option<Vec<u8>>, StorageNodeError>,
+) -> Result<Option<Vertex>> {
+    let Some(bytes) = lookup(&vertex_key(partition, id))? else {
+        return Ok(None);
+    };
+    let vertex = codec::decode_vertex(&bytes)?;
+    if vertex.id != id {
+        return Err(Error::CorruptData(format!(
+            "vertex key {id} contains vertex {}",
+            vertex.id
+        )));
+    }
+    Ok(Some(vertex))
+}
+
 /// A graph-record view over one D1 shard.
 ///
 /// The store writes the same `graph/v1/p/<partition>/...` keys as
@@ -384,17 +406,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
     }
 
     fn get_vertex_in(&self, view: &ReadView, id: u64) -> Result<Option<Vertex>> {
-        let Some(bytes) = self.node.get(&vertex_key(self.partition, id), view)? else {
-            return Ok(None);
-        };
-        let vertex = codec::decode_vertex(&bytes)?;
-        if vertex.id != id {
-            return Err(Error::CorruptData(format!(
-                "vertex key {id} contains vertex {}",
-                vertex.id
-            )));
-        }
-        Ok(Some(vertex))
+        read_vertex_record(self.partition, id, |key| self.node.get(key, view))
     }
 
     fn get_edge_in(&self, view: &ReadView, id: u64) -> Result<Option<Edge>> {

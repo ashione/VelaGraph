@@ -345,14 +345,18 @@ async fn failover_keeps_retained_pages_and_queries_historical_then_fences_epoch(
             .await?;
         assert_eq!(result.data.d1.unwrap(), Ok(D1Result::Epoch { epoch: 2 }));
         f.a.converge().await?;
-        let result = run_blocking(move || retained.get_vertex(1)).await?;
-        assert!(matches!(
-            result,
-            Err(RouteError::Storage(StorageNodeError::Fenced {
-                current: 2,
-                ..
-            }))
-        ));
+        run_blocking(move || {
+            for id in [1, 99] {
+                assert!(matches!(
+                    retained.get_vertex(id),
+                    Err(RouteError::Storage(StorageNodeError::Fenced {
+                        current: 2,
+                        ..
+                    }))
+                ));
+            }
+        })
+        .await?;
         assert!(matches!(
             read(&f.resolver, 1).await,
             Err(RouteError::Storage(StorageNodeError::Fenced {
