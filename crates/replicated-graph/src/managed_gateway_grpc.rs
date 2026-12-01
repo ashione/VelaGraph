@@ -781,7 +781,6 @@ impl DirectoryService for DirectoryHandler {
         let budget = Duration::from_millis(input.timeout_millis);
         check_deadline(budget).map_err(codec::error)?;
         let end = call.end.min(call.started + budget);
-        call.budget.send_replace(end);
         let directory = self.0.clone();
         let work = call.work.clone();
         let timeout = || codec::error(Error::Query(QueryFailure::Timeout));
@@ -794,6 +793,9 @@ impl DirectoryService for DirectoryHandler {
                 directory.get_vertex(graph, id, remaining).map_err(|e| {
                     codec::error(match e {
                         RouteError::UnknownGraph(_) => Error::UnknownGraph,
+                        RouteError::Storage(velagraph::StorageNodeError::Timeout { .. }) => {
+                            Error::Query(QueryFailure::Timeout)
+                        }
                         RouteError::Storage(velagraph::StorageNodeError::ResourceExhausted(_)) => {
                             Error::Capacity
                         }
@@ -825,6 +827,9 @@ impl DirectoryService for DirectoryHandler {
         if Instant::now() >= end {
             return Err(timeout());
         }
+        // A timed-out read needs the remaining transport budget to deliver its
+        // typed error. Successful bodies still obey the shorter read deadline.
+        call.budget.send_replace(end);
         let mut response = tonic::Response::new(message);
         response.extensions_mut().insert(ResponseEnd(end));
         Ok(response)

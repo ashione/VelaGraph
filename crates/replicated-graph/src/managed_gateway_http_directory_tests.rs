@@ -4,7 +4,7 @@ use crate::{
     catalog::{Catalog, Placement},
     routing::{
         directory::{GraphDirectory, GraphId, VertexPartitionsV1},
-        RouteResolver,
+        RemoteReplica, RouteResolver,
     },
     run_blocking,
 };
@@ -47,6 +47,32 @@ async fn activated(cluster: &Cluster, group: u64) -> anyhow::Result<(NodeHandle,
     Ok((node, placement))
 }
 
+async fn populate_partition(
+    cluster: &Cluster,
+    graph_id: u64,
+    partition: u32,
+    vertices: Vec<Vertex>,
+) -> anyhow::Result<(NodeHandle, NodeHandle, RouteResolver)> {
+    let (meta, mp) = activated(cluster, 100 + graph_id).await?;
+    let (data, dp) = activated(cluster, 200 + graph_id).await?;
+    let catalog = Catalog::new(&meta, mp.clone(), BUDGET)?;
+    let route = RouteResolver::new(mp, std::slice::from_ref(&meta), std::slice::from_ref(&data))?;
+    let writer = route.clone();
+    run_blocking(move || -> anyhow::Result<()> {
+        let registration = catalog.prepare_registration([1; 16], partition, dp)?;
+        catalog.commit_registration(&registration)?;
+        for vertex in vertices {
+            let write = writer
+                .read_view(partition, BUDGET)?
+                .prepare_create_vertex(&vertex)?;
+            writer.commit_prepared(&write, BUDGET)?;
+        }
+        Ok(())
+    })
+    .await??;
+    Ok((meta, data, route))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow::Result<()> {
     let _gate = TEST_GATE.lock().await;
@@ -56,47 +82,28 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
     let mut nodes = Vec::new();
     let id = u64::MAX;
     for (graph_id, label) in [(1u64, "first"), (2, "second")] {
-        let (meta, mp) = activated(&f.cluster, 100 + graph_id).await?;
-        let (data, dp) = activated(&f.cluster, 200 + graph_id).await?;
-        let catalog = Catalog::new(&meta, mp.clone(), BUDGET)?;
-        let route =
-            RouteResolver::new(mp, std::slice::from_ref(&meta), std::slice::from_ref(&data))?;
-        let writer = route.clone();
-        run_blocking(move || -> anyhow::Result<()> {
-            // Both graphs intentionally contain only logical partition 2 of the two-partition layout.
-            let registration = catalog.prepare_registration([1; 16], 2, dp)?;
-            catalog.commit_registration(&registration)?;
-            let mut vertex = Vertex::new(id);
-            vertex.labels.push(label.into());
-            vertex
-                .properties
-                .insert("n".into(), Value::Integer(i64::MIN));
-            let write = writer
-                .read_view(2, BUDGET)?
-                .prepare_create_vertex(&vertex)?;
-            writer.commit_prepared(&write, BUDGET)?;
-            if graph_id == 1 {
-                let mut large = Vertex::new(5);
-                // Fits the graph record, exceeds the response cap after JSON escaping.
-                for n in 0..1024 {
-                    large
-                        .properties
-                        .insert(format!("key{n}"), Value::Text("\0".repeat(200)));
-                }
-                let write = writer.read_view(2, BUDGET)?.prepare_create_vertex(&large)?;
-                writer.commit_prepared(&write, BUDGET)?;
-                let mut oversized = Vertex::new(7);
-                oversized
+        let mut vertex = Vertex::new(id);
+        vertex.labels.push(label.into());
+        vertex
+            .properties
+            .insert("n".into(), Value::Integer(i64::MIN));
+        let mut vertices = vec![vertex];
+        if graph_id == 1 {
+            let mut large = Vertex::new(5);
+            // Fits the graph record, exceeds the response cap after JSON escaping.
+            for n in 0..1024 {
+                large
                     .properties
-                    .insert("text".into(), Value::Text("x".repeat(MAX_RESPONSE_BYTES)));
-                let write = writer
-                    .read_view(2, BUDGET)?
-                    .prepare_create_vertex(&oversized)?;
-                writer.commit_prepared(&write, BUDGET)?;
+                    .insert(format!("key{n}"), Value::Text("\0".repeat(200)));
             }
-            Ok(())
-        })
-        .await??;
+            let mut oversized = Vertex::new(7);
+            oversized
+                .properties
+                .insert("text".into(), Value::Text("x".repeat(MAX_RESPONSE_BYTES)));
+            vertices.extend([large, oversized]);
+        }
+        // Both graphs contain only logical partition 2 of the two-partition layout.
+        let (meta, data, route) = populate_partition(&f.cluster, graph_id, 2, vertices).await?;
         nodes.extend([meta, data]);
         entries.push((
             GraphId(graph_id.try_into()?),
@@ -281,5 +288,131 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
         f.cluster.in_group(node.group_id()).shutdown(&node).await;
     }
     f.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_reports_storage_and_request_deadlines_to_the_client() -> anyhow::Result<()> {
+    let _gate = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let gateway = f.gateway().await;
+    let (meta, data, _) = populate_partition(&f.cluster, 1, 1, vec![Vertex::new(0)]).await?;
+    let bind = "127.0.0.1:0".parse()?;
+    let metadata_group = meta.group_id();
+    let data_group = data.group_id();
+    let meta_service = crate::remote::GraphService::start_managed(
+        &meta,
+        bind,
+        metadata_group,
+        metadata_group,
+        Duration::from_millis(250),
+    )
+    .await?;
+    let data_service =
+        crate::remote::GraphService::start_managed(&data, bind, data_group, data_group, BUDGET)
+            .await?;
+    let route = RouteResolver::new_remote(
+        Placement {
+            group: metadata_group,
+            shard: metadata_group,
+            epoch: 1,
+            replicas: vec![1],
+        },
+        &[RemoteReplica {
+            group: metadata_group,
+            node: 1,
+            endpoint: meta_service.local_addr(),
+        }],
+        &[RemoteReplica {
+            group: data_group,
+            node: 1,
+            endpoint: data_service.local_addr(),
+        }],
+    )?;
+    let directory = GraphDirectory::new(vec![(
+        GraphId(1.try_into()?),
+        VertexPartitionsV1::new(1)?,
+        route,
+    )])?;
+    let grpc = gateway
+        .bind_grpc_with_graph_directory(bind, BUDGET, Arc::new(directory))
+        .await?;
+    let mut client =
+        DirectoryServiceClient::connect(format!("http://{}", grpc.local_addr())).await?;
+    let request = |timeout_millis| DirectoryVertexRequest {
+        graph_id: 1,
+        vertex_id: Some(0),
+        timeout_millis,
+    };
+    assert!(client
+        .get_vertex(request(4000))
+        .await?
+        .into_inner()
+        .vertex
+        .is_some());
+    // Holding the metadata state prevents the snapshot read from completing.
+    // First the storage node's own budget expires, then the caller's shorter one.
+    let paused = meta.state_machine.pause_state().await;
+    for budget in [4000, 40] {
+        // The 4 s request must receive the storage error before its own timer fires.
+        let error =
+            tokio::time::timeout(Duration::from_secs(2), client.get_vertex(request(budget)))
+                .await?
+                .unwrap_err();
+        assert_eq!(
+            (error.code(), decode_grpc_error_detail(&error)?.reason),
+            (Code::DeadlineExceeded, Reason::QueryDeadline as i32)
+        );
+    }
+    drop(paused);
+    assert!(client
+        .get_vertex(request(4000))
+        .await?
+        .into_inner()
+        .vertex
+        .is_some());
+    grpc.shutdown().await;
+    data_service.shutdown().await;
+    meta_service.shutdown().await;
+    gateway.shutdown().await;
+    for node in [meta, data] {
+        f.cluster.in_group(node.group_id()).shutdown(&node).await;
+    }
+    f.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires VELAGRAPH_GO_INTEROP_BIN; mandatory in Go interoperability CI"]
+async fn go_client_against_directory_service() -> anyhow::Result<()> {
+    let binary = std::env::var("VELAGRAPH_GO_INTEROP_BIN")?;
+    let _gate = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let gateway = f.gateway().await;
+    let mut zero = Vertex::new(0);
+    zero.labels.push("GoDirectory".into());
+    let (meta, data, route) = populate_partition(&f.cluster, 1, 1, vec![zero]).await?;
+    let directory = GraphDirectory::new(vec![(
+        GraphId(1.try_into()?),
+        VertexPartitionsV1::new(1)?,
+        route,
+    )])?;
+    let grpc = gateway
+        .bind_grpc_with_graph_directory("127.0.0.1:0".parse()?, BUDGET, Arc::new(directory))
+        .await?;
+    let endpoint = grpc.local_addr().to_string();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(binary)
+            .args(["-directory-endpoint", &endpoint])
+            .status()
+    })
+    .await??;
+    grpc.shutdown().await;
+    gateway.shutdown().await;
+    for node in [meta, data] {
+        f.cluster.in_group(node.group_id()).shutdown(&node).await;
+    }
+    f.stop().await;
+    anyhow::ensure!(status.success(), "Go directory client exited with {status}");
     Ok(())
 }

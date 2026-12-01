@@ -30,7 +30,9 @@ and typed properties. The sequence is local to that shard.
 
 HTTP and gRPC use the same static graph directory and pinned D3 read. Unknown
 graphs return `NOT_FOUND / UNKNOWN_GRAPH`. Missing placements and unavailable
-replicas return `UNAVAILABLE / QUERY_UNAVAILABLE`. The caller must handle these
+replicas return `UNAVAILABLE / QUERY_UNAVAILABLE`. Expiration of the storage read
+or request budget returns `DEADLINE_EXCEEDED / QUERY_DEADLINE` while the transport
+can still deliver a reply. The caller must handle these
 errors separately from an absent vertex. Responses exceeding the 1 MiB wire
 limit return `RESOURCE_EXHAUSTED`. Each listener uses its own response encoding,
 so a vertex with heavily escaped text can fit in protobuf and exceed the JSON cap.
