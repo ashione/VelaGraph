@@ -36,6 +36,32 @@ used, not a custom HTTP parser. Axum, Hyper and hyper-util are existing locked
 MIT dependencies; they are now direct dependencies for this adapter. No new
 crate package or version was introduced.
 
+## Graph-qualified D3 point reads
+
+An embedding application can call `Gateway::bind_http_with_graph_directory`
+with a loopback address, a deadline and an explicitly configured
+[`GraphDirectory`](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition).
+This listener accepts `POST /preview1/d3/vertices:get`. Send
+`Content-Type: application/json` and an object such as
+`{"graph_id":"1","vertex_id":"7"}`. Both IDs are canonical unsigned decimal
+strings and graph IDs start at one. The listener selects exactly the named
+graph and computes its logical partition. After a fresh D3 placement and
+data read, the response includes the selected graph and shard sequence.
+
+```json
+{"api":"velagraph.http.preview1","result":{"type":"d3_vertex","graph_id":"1","vertex_id":"7","shard_sequence":"5","vertex":{"id":"7","labels":["person"],"properties":{"age":{"type":"integer","value":"34"}}}}}
+```
+
+The shard sequence belongs to that one D3 snapshot. A successful read of a
+missing vertex returns `vertex: null`. An unknown graph returns HTTP 404
+(`unknown_graph`), and a missing placement or unavailable replica returns HTTP
+503 (`d3_read_unavailable`). A directory read shares the listener's admission,
+deadline and response byte limit. A blocking read retains its admission slot
+through completion even if the client disconnects. This first HTTP operation
+covers point reads. Managed operations continue to use the gateway's configured
+cohort. The plain HTTP binding rejects the D3 operation, and public gRPC graph
+selection is a separate step.
+
 ## Preview wire contract
 
 POST requires `Content-Type: application/json`. Request bodies are capped at

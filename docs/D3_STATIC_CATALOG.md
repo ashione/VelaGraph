@@ -58,9 +58,10 @@ Existing callers can keep supplying their explicit partition IDs. Opting an
 existing dataset into this directory requires verifying offline that every
 vertex already uses the selected layout, or importing it into a matching
 layout. Changing the partition count would remap vertex IDs, so the count stays
-fixed for the lifetime of the dataset. This slice covers library reads. Public HTTP/gRPC graph
-selection, durable directory generations, graph-bound write retry and
-checkpoint identities, and placement migration require separate work.
+fixed for the lifetime of the dataset. The opt-in loopback HTTP listener uses
+this directory for [graph-qualified D3 point reads](PUBLIC_HTTP_PREVIEW.md#graph-qualified-d3-point-reads).
+Public gRPC graph selection, durable directory generations, graph-bound write
+retry and checkpoint identities, and placement migration require separate work.
 
 ## Linearizable reads and registration
 
