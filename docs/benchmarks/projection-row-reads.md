@@ -23,7 +23,9 @@ then updates eight hot IDs round-robin in 256 further publications.
   presence. Each method receives one warm-up trial per measurement.
 * Trial order alternates. Both methods must equal the independently generated
   expected results on every trial. Measurements cover the local Rust API on
-  one thread. Seed publication P50 and closed WAL+SST sizes are fixture costs
+  one thread. Seed publication P50 measures exactly 128 batches of 16 initial
+  row sets per fixture. Deletions and subsequent history updates are excluded
+  from this timing. Seed latency and closed WAL+SST sizes are fixture costs
   shared by both read methods. Read-only changes add no index or publication
   writes.
 
@@ -35,8 +37,8 @@ values cover the whole enumeration and batch values cover all 128 IDs.
 
 | Fixture | Scan P50 Point / page | Batch P50 Point / contains | Batch P99 Point / contains | Seed publish P50 | WAL+SST bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| narrow_dense | 5165.0 / 324.2 | 322.5 / 88.0 | 378.4 / 111.5 | 51.1 | 263,278 |
-| wide_dense | 8367.8 / 786.8 | 442.4 / 81.9 | 526.8 / 121.7 | 160.2 | 25,239,876 |
-| wide_sparse_history | 5091.1 / 1622.6 | 322.0 / 82.3 | 397.5 / 118.0 | 159.4 | 28,462,386 |
+| narrow_dense | 5182.2 / 319.7 | 312.8 / 85.0 | 465.0 / 146.4 | 64.8 | 263,278 |
+| wide_dense | 8477.9 / 862.1 | 439.2 / 82.4 | 1117.6 / 191.9 | 211.7 | 25,239,876 |
+| wide_sparse_history | 5316.3 / 1727.9 | 318.3 / 83.2 | 705.1 / 200.0 | 206.1 | 28,462,386 |
 
 The sparse fixture examines deleted candidates as well as live rows. Cache state, compaction and hardware affect absolute timing. Speed ratios are descriptive; correctness checks are the portable pass/fail criteria.

@@ -63,13 +63,7 @@ fn run(name: &str, width: usize, keep: u64, history: usize) -> Result<()> {
     let store = ProjectionStore::open(dir.path(), false)?;
     let c = control()?;
     let mut version = 0;
-    let mut writes = Vec::new();
-    let mut publish = |changes: &[RowChange]| -> Result<()> {
-        let (v, ns) = timed(|| Ok(store.publish(0, View::First, version, changes, &c)?))?;
-        version = v;
-        writes.push(ns);
-        Ok(())
-    };
+    let mut seed_writes = Vec::new();
     for base in (0..ROWS).step_by(16) {
         let changes: Vec<_> = (base..base + 16)
             .map(|id| RowChange::Set {
@@ -77,18 +71,24 @@ fn run(name: &str, width: usize, keep: u64, history: usize) -> Result<()> {
                 entries: entries(id, width),
             })
             .collect();
-        publish(&changes)?;
+        let (next, ns) = timed(|| Ok(store.publish(0, View::First, version, &changes, &c)?))?;
+        version = next;
+        seed_writes.push(ns);
     }
     for chunk in (0..ROWS)
         .filter(|id| id % keep != 0)
         .collect::<Vec<_>>()
         .chunks(256)
     {
-        publish(
+        version = store.publish(
+            0,
+            View::First,
+            version,
             &chunk
                 .iter()
                 .map(|&id| RowChange::Remove { id })
                 .collect::<Vec<_>>(),
+            &c,
         )?;
     }
     let pinned = version;
@@ -182,7 +182,7 @@ fn run(name: &str, width: usize, keep: u64, history: usize) -> Result<()> {
             &mut batch_new,
         )?;
     }
-    println!("{name} scan_point_p50_us={:.1} scan_page_p50_us={:.1} batch_point_p50_us={:.1} batch_contains_p50_us={:.1} batch_point_p99_us={:.1} batch_contains_p99_us={:.1} seed_publish_p50_us={:.1} wal_sst_bytes={file_bytes}",percentile(scan_old,50),percentile(scan_new,50),percentile(batch_old.clone(),50),percentile(batch_new.clone(),50),percentile(batch_old,99),percentile(batch_new,99),percentile(writes,50));
+    println!("{name} scan_point_p50_us={:.1} scan_page_p50_us={:.1} batch_point_p50_us={:.1} batch_contains_p50_us={:.1} batch_point_p99_us={:.1} batch_contains_p99_us={:.1} seed_publish_p50_us={:.1} wal_sst_bytes={file_bytes}",percentile(scan_old,50),percentile(scan_new,50),percentile(batch_old.clone(),50),percentile(batch_new.clone(),50),percentile(batch_old,99),percentile(batch_new,99),percentile(seed_writes,50));
     Ok(())
 }
 fn main() -> Result<()> {

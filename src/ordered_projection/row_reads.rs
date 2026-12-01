@@ -124,6 +124,7 @@ impl ProjectionStore {
         }
         let snap = self.db.snapshot();
         let version = selected_version(&snap, pair, view, resume.map(|c| c.version).or(version))?;
+        control.check()?;
         let mut page = RowPage {
             version,
             ids: Vec::new(),

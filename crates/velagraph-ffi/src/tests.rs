@@ -648,3 +648,24 @@ fn paired_projections_keep_point_membership_and_order_across_reopen() {
     assert_eq!(points(store, "second", 88, 1), Value::Null);
     assert_eq!(vg_release(store), status::OK);
 }
+
+#[test]
+fn projection_membership_decode_preserves_limit_and_type_errors() {
+    use velagraph::ordered_projection::MAX_ROW_READS;
+    let _serial = SERIAL.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (status, store) = call(8, 0, json!({"path": dir.path()}));
+    assert_eq!(status, status::OK);
+    let read = |ids: Value| call(12, store.value, json!({"pair":0,"view":"first","ids":ids}));
+    let (status, reply) = read(json!(vec![u64::MAX; MAX_ROW_READS]));
+    assert_eq!(status, status::OK);
+    assert_eq!(
+        output(reply.buffer)["present"],
+        json!(vec![false; MAX_ROW_READS])
+    );
+    let (status, reply) = read(json!(vec![0; MAX_ROW_READS + 1]));
+    assert_eq!((status, reply.buffer), (status::LIMIT, 0));
+    let (status, reply) = read(json!([true]));
+    assert_eq!((status, reply.buffer), (status::INVALID, 0));
+    assert_eq!(vg_release(store.value), status::OK);
+}
