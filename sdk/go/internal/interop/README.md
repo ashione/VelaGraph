@@ -26,6 +26,22 @@ Runtime dependencies are pinned in go.mod; go.sum locks their checksums.
 CI regenerates bindings before building and runs the Rust fixture with
 `VELAGRAPH_GO_INTEROP_BIN` set to the absolute binary path.
 
+## Graph-qualified point reads
+
+The Go interoperability job also starts a Rust gateway with an explicit D3
+graph directory. Its generated Go client reads vertex zero, verifies a miss
+in the same shard snapshot, and checks the status and typed error detail for
+an unknown graph and for an omitted vertex ID.
+
+To run that fixture from the repository root with the binary built above:
+
+```sh
+VELAGRAPH_GO_INTEROP_BIN="$PWD/sdk/go/interop" \
+  cargo test --locked -p replicated-graph --lib \
+  managed_gateway::tests::local_tests::http_directory::go_client_against_directory_service \
+  -- --ignored --exact --nocapture
+```
+
 ## Chainable Graph API coverage
 
 The real-process fixture creates two parallel cross-shard edges and compares

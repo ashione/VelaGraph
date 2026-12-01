@@ -59,8 +59,8 @@ missing vertex returns `vertex: null`. An unknown graph returns HTTP 404
 deadline and response byte limit. A blocking read retains its admission slot
 through completion even if the client disconnects. This first HTTP operation
 covers point reads. Managed operations continue to use the gateway's configured
-cohort. The plain HTTP binding rejects the D3 operation, and public gRPC graph
-selection is a separate step.
+cohort. The plain HTTP binding rejects the D3 operation, and the opt-in gRPC listener
+exposes the same lookup through [DirectoryService.GetVertex](PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads).
 
 ## Preview wire contract
 

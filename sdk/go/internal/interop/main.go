@@ -218,12 +218,44 @@ func (c *client) pages(partition uint32, first uint64) {
 	_, err = c.query.Fetch(c.ctx, fetch)
 	expectError(err, codes.FailedPrecondition, pb.ErrorDetail_SESSION_UNAVAILABLE)
 }
+func checkDirectory(endpoint string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(1<<20), grpc.MaxCallSendMsgSize(64<<10)))
+	check(err == nil, "directory client: %v", err)
+	defer conn.Close()
+	client := pb.NewDirectoryServiceClient(conn)
+	get := func(graph uint64, id *uint64) (*pb.DirectoryVertexResponse, error) {
+		return client.GetVertex(ctx, &pb.DirectoryVertexRequest{GraphId: graph, VertexId: id, TimeoutMillis: 5000})
+	}
+	zero, missing := uint64(0), uint64(1)
+	hit, err := get(1, &zero)
+	check(err == nil, "GetVertex(0): %v", err)
+	want := &pb.DirectoryVertexResponse{GraphId: 1, VertexId: zero, ShardSequence: 1, Vertex: &pb.Vertex{Id: zero, Labels: []string{"GoDirectory"}}}
+	check(proto.Equal(hit, want), "wrong hit: got %v want %v", hit, want)
+	miss, err := get(1, &missing)
+	check(err == nil, "GetVertex(missing): %v", err)
+	want = &pb.DirectoryVertexResponse{GraphId: 1, VertexId: missing, ShardSequence: 1}
+	check(proto.Equal(miss, want), "wrong miss: got %v want %v", miss, want)
+	_, err = get(2, &zero)
+	expectError(err, codes.NotFound, pb.ErrorDetail_UNKNOWN_GRAPH)
+	_, err = get(1, nil)
+	expectError(err, codes.InvalidArgument, pb.ErrorDetail_INVALID_ARGUMENT)
+	fmt.Println("PASS: DirectoryService.GetVertex zero-ID hit, missing vertex, unknown graph and omitted vertex ID")
+}
+
 func run() {
 	endpoint := flag.String("endpoint", "", "loopback Rust public gRPC address")
 	bindingPath := flag.String("binding-proto", "", "protobuf binary Binding from Rust fixture")
 	partition := flag.Uint("partition", 7, "fixture partition")
 	first := flag.Uint64("first-id", 9007199254740993, "first fresh vertex ID (reserves four consecutive IDs)")
+	directoryEndpoint := flag.String("directory-endpoint", "", "run the graph-qualified point-read fixture at this address")
 	flag.Parse()
+	if *directoryEndpoint != "" {
+		checkDirectory(*directoryEndpoint)
+		return
+	}
 	check(*endpoint != "" && *bindingPath != "", "endpoint and binding-proto are required")
 	check(*partition <= uint(^uint32(0)) && *first > 0 && *first <= 9223372036854775804, "invalid IDs")
 	data, err := os.ReadFile(*bindingPath)

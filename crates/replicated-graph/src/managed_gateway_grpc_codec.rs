@@ -269,17 +269,46 @@ pub(super) fn close(r: pb::CloseRequest) -> Result<Operation> {
     })
 }
 pub(super) fn out_scalar(s: &Value) -> Result<pb::Scalar> {
+    owned_scalar(s.clone())
+}
+fn owned_scalar(value: Value) -> Result<pb::Scalar> {
     use pb::scalar::Kind;
     Ok(pb::Scalar {
-        kind: Some(match s {
+        kind: Some(match value {
             Value::Null => Kind::Null(pb::Empty {}),
-            Value::Integer(x) => Kind::Integer(*x),
-            Value::Real(x) if x.is_finite() => Kind::Real(*x),
+            Value::Integer(x) => Kind::Integer(x),
+            Value::Real(x) if x.is_finite() => Kind::Real(x),
             Value::Real(_) => return Err(Error::Protocol),
-            Value::Text(x) => Kind::Text(x.clone()),
-            Value::Boolean(x) => Kind::Boolean(*x),
+            Value::Text(x) => Kind::Text(x),
+            Value::Boolean(x) => Kind::Boolean(x),
         }),
     })
+}
+/// Assemble a D3 reply from owned record fields. Stop extending the repeated
+/// property list as soon as the vertex itself exceeds the transport budget.
+pub(super) fn directory_record(record: velagraph::Vertex) -> Result<pb::Vertex> {
+    let mut vertex = pb::Vertex {
+        id: record.id,
+        labels: record.labels,
+        properties: Vec::new(),
+    };
+    let mut bytes = vertex.encoded_len();
+    if bytes > MAX_RESPONSE_BYTES {
+        return Err(Error::Capacity);
+    }
+    for (key, value) in record.properties {
+        let property = pb::Property {
+            key,
+            value: Some(owned_scalar(value)?),
+        };
+        let len = property.encoded_len();
+        bytes += 1 + prost::length_delimiter_len(len) + len;
+        if bytes > MAX_RESPONSE_BYTES {
+            return Err(Error::Capacity);
+        }
+        vertex.properties.push(property);
+    }
+    Ok(vertex)
 }
 fn out_element(e: &crate::remote::query::QualifiedElement) -> pb::QualifiedElement {
     use crate::remote::query::QualifiedElement as Q;
@@ -488,6 +517,7 @@ fn error_parts(e: Error) -> (tonic::Code, pb::error_detail::Reason) {
     use pb::error_detail::Reason as R;
     use tonic::Code as C;
     match e {
+        Error::UnknownGraph => (C::NotFound, R::UnknownGraph),
         Error::Protocol => (C::InvalidArgument, R::InvalidArgument),
         Error::Identity => (C::FailedPrecondition, R::IdentityMismatch),
         Error::Capacity => (C::ResourceExhausted, R::ResourceExhausted),
@@ -514,6 +544,7 @@ pub(super) fn error(e: Error) -> tonic::Status {
 fn error_from_reason(reason: i32) -> Result<Error> {
     use pb::error_detail::Reason as R;
     Ok(match R::try_from(reason).map_err(|_| Error::Protocol)? {
+        R::UnknownGraph => Error::UnknownGraph,
         R::InvalidArgument => Error::Protocol,
         R::IdentityMismatch => Error::Identity,
         R::ResourceExhausted => Error::Capacity,
@@ -1176,9 +1207,10 @@ pub(super) fn out_job(j: &JobHandle) -> pb::JobHandle {
         token: j.token.to_vec(),
     }
 }
-fn out_job_failure(e: &Error) -> pb::JobFailure {
+fn out_job_failure(e: &Error) -> Result<i32> {
     use pb::JobFailure as F;
-    match e {
+    let failure = match e {
+        Error::UnknownGraph => return Err(Error::Protocol),
         Error::Protocol => F::Protocol,
         Error::JobBusy => F::Busy,
         Error::Identity => F::Identity,
@@ -1197,7 +1229,8 @@ fn out_job_failure(e: &Error) -> pb::JobFailure {
             QueryFailure::IncompleteOrCorrupt => F::QueryIncompleteOrCorrupt,
             QueryFailure::Unavailable => F::QueryUnavailable,
         },
-    }
+    };
+    Ok(failure as i32)
 }
 fn out_job_status(s: &JobStatus) -> Result<pb::JobStatus> {
     if !jobs::valid_status(s) {
@@ -1216,7 +1249,7 @@ fn out_job_status(s: &JobStatus) -> Result<pb::JobStatus> {
         } as i32,
         version: s.version,
         total: s.total,
-        failure: s.failure.as_ref().map(|e| out_job_failure(e) as i32),
+        failure: s.failure.as_ref().map(out_job_failure).transpose()?,
     })
 }
 pub(super) fn encode_job_start(r: &Reply) -> Result<pb::JobStartResponse> {

@@ -682,6 +682,7 @@ fn reply(r: &Reply) -> Result<Json> {
 }
 pub(super) fn error_code(e: &Error) -> (u16, &'static str) {
     match e {
+        Error::UnknownGraph => (404, "unknown_graph"),
         Error::Protocol => (400, "invalid_argument"),
         Error::Identity => (409, "identity_mismatch"),
         Error::Capacity => (429, "resource_exhausted"),
@@ -770,19 +771,10 @@ pub(super) fn directory_vertex(
     let id = uint(&point.vertex_id)?;
     before_deadline(end)?;
     let remaining = end.saturating_duration_since(Instant::now());
-    let read = directory
-        .read_view_for_vertex(graph, id, remaining)
-        .and_then(|view| Ok((view.sequence(), view.get_vertex(id)?)));
+    let read = directory.get_vertex(graph, id, remaining);
     let (sequence, vertex) = match read {
         Ok(point) => point,
-        Err(RouteError::UnknownGraph(_)) => {
-            return encode_json(
-                404,
-                json!({
-                    "api":"velagraph.http.preview1", "error":{"code":"unknown_graph"}
-                }),
-            )
-        }
+        Err(RouteError::UnknownGraph(_)) => return Err(Error::UnknownGraph),
         Err(RouteError::Storage(velagraph::StorageNodeError::ResourceExhausted(_))) => {
             return Err(Error::Capacity)
         }

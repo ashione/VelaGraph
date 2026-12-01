@@ -86,6 +86,15 @@ jobs:
             go_client_against_real_managed_service -- --ignored --exact --nocapture \
             2>&1 | tee go-interop-evidence/process.log
           grep -q 'test result: ok. 1 passed;' go-interop-evidence/process.log
+      - name: Verify generated Go directory client against the opt-in Rust listener
+        env:
+          VELAGRAPH_GO_INTEROP_BIN: ${{ runner.temp }}/velagraph-go-interop
+        run: |
+          set -o pipefail
+          cargo test --locked -p replicated-graph --lib \
+            managed_gateway::tests::local_tests::http_directory::go_client_against_directory_service \
+            -- --ignored --exact --nocapture 2>&1 | tee go-interop-evidence/directory.log
+          grep -q 'test result: ok. 1 passed;' go-interop-evidence/directory.log
       - name: Verify Go source formatting
         if: ${{ !cancelled() }}
         run: |

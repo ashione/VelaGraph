@@ -111,6 +111,7 @@ message ErrorDetail {
     QUERY_INCOMPLETE_OR_CORRUPT = 14;
     QUERY_UNAVAILABLE = 15;
     QUERY_UNSUPPORTED_SCOPE = 16;
+    UNKNOWN_GRAPH = 17;
   }
   Reason reason = 1;
   CallIdentity identity = 2;
@@ -195,3 +196,19 @@ message GraphTraversal {
 }
 message GraphExecuteRequest { Context context = 1; ReadSelector read = 2; GraphTraversal traversal = 3; }
 message GraphExecuteResponse { uint64 version = 1; QueryData data = 2; CallIdentity identity = 31; }
+
+// Opt-in D3 point reads. The shard sequence belongs to one graph and shard.
+service DirectoryService {
+  rpc GetVertex(DirectoryVertexRequest) returns (DirectoryVertexResponse);
+}
+message DirectoryVertexRequest {
+  uint64 graph_id = 1;
+  optional uint64 vertex_id = 2;
+  uint64 timeout_millis = 3;
+}
+message DirectoryVertexResponse {
+  uint64 graph_id = 1;
+  uint64 vertex_id = 2;
+  uint64 shard_sequence = 3;
+  Vertex vertex = 4; // Absent only on a successfully verified miss.
+}
