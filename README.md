@@ -278,6 +278,11 @@ at the requested version. See the
 [physical checkpoint](docs/PHYSICAL_CHECKPOINT.md) and
 [object-store API](docs/OBJECT_STORE_CHECKPOINT_API.md) contracts.
 
+For local ordered projections, one builder can export a frozen input and its
+source positions as a physical checkpoint. Replicas restore their own writable
+copies and resume reads after catching up with the retained log. See the
+[projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md).
+
 ## What is next?
 
 The [roadmap](docs/ROADMAP.md) and linked GitHub issues track acceptance criteria,

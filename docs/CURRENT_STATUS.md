@@ -298,6 +298,14 @@ budgets precede validation and bulk compaction. Checkpoint publication serialize
 through a directory file lock and rejects stale/conflicting target versions.
 Existing disk, temporal and managed APIs remain distinct; memory publication is not durable ACK.
 
+## Local ordered projection recovery
+
+[Projection checkpoint and replay](PROJECTION_CHECKPOINT_REPLAY.md) covers one
+physical database. A builder seals a complete partition roster. Each replica
+restores an independent copy and checks its durable positions against source
+watermarks before opening point reads and ordered scans. Multi-database sets
+are tracked in [#432](https://github.com/ashione/VelaGraph/issues/432).
+
 ## Local temporal revision reuse
 
 The local `TemporalStore` now uses [bounded revision-prefix blocks](TEMPORAL_REVISION_CACHE.md)

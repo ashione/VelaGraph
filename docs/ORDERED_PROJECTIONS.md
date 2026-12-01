@@ -96,3 +96,10 @@ inline/shared comparison. Each run uses a fresh directory, checks 4,096 point
 responses and publishes 128 replacements after seeding. It prints local point
 timings and the lengths of WAL and SST files after close. Results depend on
 row overlap, cache state, compaction and hardware.
+
+## Bootstrapping a serving replica
+
+A builder can distribute a full projection through a native RocksDB checkpoint.
+The serving replica restores the checkpoint and tails the retained source log
+from its recorded partition offsets. See [projection checkpoint replay](PROJECTION_CHECKPOINT_REPLAY.md)
+for the source contract, startup gate and recovery procedure.

@@ -320,3 +320,62 @@ async fn pending_get_body_is_cancelled_at_operation_deadline() {
 async fn healthy_split_get_streams_verify_and_publish() {
     read_faults(Fault::Healthy).await;
 }
+
+#[tokio::test]
+async fn projection_replica_can_verify_and_restore_with_get_only() {
+    use checkpoint_object_store::{ProjectionCheckpointReader, ProjectionCheckpointStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    std::fs::create_dir(&db).unwrap();
+    std::fs::write(db.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    let backend = Arc::new(memory::InMemory::new());
+    let writer = ProjectionCheckpointStore::new(
+        backend.clone(),
+        "shared".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap();
+    let receipt = writer.upload(dir.path(), "baseline").await.unwrap();
+    // Both layouts use the same id. Only the projection manifest qualifies.
+    let raft_source = dir.path().join("raft");
+    common::fixture(&raft_source, b"unrelated");
+    let raft = CheckpointStore::new(
+        backend.clone(),
+        "shared".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap();
+    let raft_receipt = raft.upload(&raft_source, "baseline").await.unwrap();
+    let get_only = Arc::new(ReadFaultStore {
+        inner: backend,
+        target: "shared/projections/baseline/checkpoint.json".into(),
+        maximum: Limits::default().manifest_bytes,
+        fault: Fault::Healthy,
+        gets: Mutex::new(Vec::new()),
+        yielded: Default::default(),
+        dropped: Default::default(),
+    });
+    let reader =
+        ProjectionCheckpointReader::new(get_only.clone(), "shared".into(), Limits::default())
+            .unwrap();
+    assert!(matches!(
+        reader.verify(&raft_receipt).await,
+        Err(Error::Integrity(_))
+    ));
+    assert_eq!(reader.verify(&receipt).await.unwrap().files, 1);
+    let destination = dir.path().join("replica");
+    reader.download(&receipt, &destination).await.unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("ready/db/CURRENT")).unwrap(),
+        b"MANIFEST-000001\n"
+    );
+    assert!(get_only
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|key| { key == &get_only.target || key.as_ref().starts_with("shared/blobs/") }));
+}

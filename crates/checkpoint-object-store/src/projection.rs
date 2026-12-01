@@ -1,0 +1,123 @@
+//! Transport for a completed native checkpoint of a single projection database.
+use super::*;
+
+/// Uses the same immutable chunks, size limits and verified publication protocol as
+/// the backup transport. Projection manifests have a separate namespace and format.
+pub struct ProjectionCheckpointStore {
+    reader: ProjectionCheckpointReader,
+}
+
+/// Verifies and restores projection bytes using only object GETs.
+#[derive(Clone)]
+pub struct ProjectionCheckpointReader {
+    inner: CheckpointStore,
+}
+
+impl ProjectionCheckpointReader {
+    pub fn new(store: Arc<dyn ObjectStore>, prefix: String, limits: Limits) -> Result<Self> {
+        Ok(Self {
+            inner: CheckpointStore::from_backend(store, prefix, limits, Layout::Projection)?,
+        })
+    }
+
+    pub async fn verify(&self, receipt: &Receipt) -> Result<Verification> {
+        self.inner.verify(receipt).await
+    }
+
+    /// Download to a fresh directory and publish verified files at `ready/db`.
+    pub async fn download(&self, receipt: &Receipt, destination: &Path) -> Result<()> {
+        tokio::time::timeout(self.inner.limits.timeout, async {
+            let remote = self
+                .inner
+                .read_manifest(receipt, &mut InventoryBudget::new(&self.inner.limits))
+                .await?;
+            tokio::fs::create_dir(destination).await?;
+            let pending = destination.join(".pending");
+            self.inner.write_download(remote, &pending).await?;
+            tokio::fs::rename(pending, destination.join("ready")).await?;
+            tokio::fs::File::open(destination).await?.sync_all().await?;
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            tokio::fs::File::open(parent).await?.sync_all().await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Deadline)?
+    }
+}
+
+impl ProjectionCheckpointStore {
+    pub fn new(
+        store: Arc<dyn ObjectStore>,
+        prefix: String,
+        limits: Limits,
+        _: CreateCapability,
+    ) -> Result<Self> {
+        let reader = ProjectionCheckpointReader::new(store, prefix, limits)?;
+        Ok(Self { reader })
+    }
+
+    /// Upload root/db, an immutable directory created by RocksDB Checkpoint.
+    /// Keep exclusive ownership of the staging root throughout this operation.
+    pub async fn upload(&self, root: &Path, id: &str) -> Result<Receipt> {
+        safe_id(id)?;
+        let store = &self.reader.inner;
+        tokio::time::timeout(store.limits.timeout, async {
+            let dir = root.join("db");
+            require_directory(root).await?;
+            require_directory(&dir).await?;
+            let limits = &store.limits;
+            let mut budget = InventoryBudget::new(limits);
+            let mut files = Vec::new();
+            let mut entries = tokio::fs::read_dir(&dir).await?;
+            let mut metadata_size = 0usize;
+            while let Some(entry) = entries.next_entry().await? {
+                let filename = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| Error::Invalid("non-UTF8 database filename".into()))?;
+                safe_path(&filename)?;
+                let name = format!("db/{filename}");
+                metadata_size = metadata_size
+                    .checked_add(name.len() + 100)
+                    .ok_or(Error::Limit)?;
+                if metadata_size > limits.manifest_bytes {
+                    return Err(Error::Limit);
+                }
+                let path = entry.path();
+                require_file(&path).await?;
+                let size = tokio::fs::metadata(&path).await?.len();
+                budget.charge(std::iter::once(size))?;
+                files.push(PhysicalFile {
+                    name,
+                    size,
+                    sha256: String::new(),
+                });
+            }
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            if !files.iter().any(|file| file.name == "db/CURRENT") {
+                return Err(Error::Invalid("missing RocksDB CURRENT".into()));
+            }
+            let physical = PhysicalManifest {
+                format: Layout::Projection.format(),
+                files,
+            };
+            store.upload_inventory(root, id, physical, None).await
+        })
+        .await
+        .map_err(|_| Error::Deadline)?
+    }
+
+    pub async fn verify(&self, receipt: &Receipt) -> Result<Verification> {
+        self.reader.verify(receipt).await
+    }
+
+    /// Restore to a new, caller-owned directory. Its ready/db path is published by
+    /// a single rename after all files pass integrity checks and are synced.
+    /// Use a fresh destination to retry an interrupted restore.
+    pub async fn download(&self, receipt: &Receipt, destination: &Path) -> Result<()> {
+        self.reader.download(receipt, destination).await
+    }
+}

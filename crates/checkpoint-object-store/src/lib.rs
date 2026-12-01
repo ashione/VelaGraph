@@ -3,6 +3,8 @@
 //! one conditional manifest PUT; neither LIST nor HEAD+PUT is used as a lock.
 #[cfg(feature = "d2-cohort")]
 pub mod cohort;
+mod projection;
+pub use projection::{ProjectionCheckpointReader, ProjectionCheckpointStore};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -84,6 +86,7 @@ pub enum CreateCapability {
 }
 #[derive(Clone)]
 pub struct CheckpointStore {
+    layout: Layout,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     limits: Limits,
@@ -97,7 +100,7 @@ pub struct CheckpointReader {
 impl CheckpointReader {
     pub fn new(store: Arc<dyn ObjectStore>, prefix: String, limits: Limits) -> Result<Self> {
         Ok(Self {
-            inner: CheckpointStore::from_backend(store, prefix, limits)?,
+            inner: CheckpointStore::from_backend(store, prefix, limits, Layout::Raft)?,
         })
     }
     pub async fn verify(&self, receipt: &Receipt) -> Result<Verification> {
@@ -125,12 +128,12 @@ struct RemoteManifest {
     physical_manifest: String,
     files: Vec<RemoteFile>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct PhysicalManifest {
     format: u32,
     files: Vec<PhysicalFile>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PhysicalFile {
     name: String,
@@ -187,7 +190,29 @@ fn valid_hash(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Raft,
+    Projection,
+}
+
+impl Layout {
+    fn directories(self) -> &'static [&'static str] {
+        match self {
+            Self::Raft => &["raft.db", "state.db"],
+            Self::Projection => &["db"],
+        }
+    }
+    fn format(self) -> u32 {
+        match self {
+            Self::Raft => 1,
+            Self::Projection => 2,
+        }
+    }
+}
+
 fn validate_physical(
+    layout: Layout,
     bytes: &[u8],
     limits: &Limits,
     budget: &mut InventoryBudget,
@@ -196,7 +221,7 @@ fn validate_physical(
         return Err(Error::Limit);
     }
     let manifest: PhysicalManifest = serde_json::from_slice(bytes)?;
-    if manifest.format != 1 || manifest.files.is_empty() {
+    if manifest.format != layout.format() || manifest.files.is_empty() {
         return Err(Error::Invalid(
             "unsupported or empty physical manifest".into(),
         ));
@@ -207,12 +232,15 @@ fn validate_physical(
         safe_path(&f.name)?;
         let parts: Vec<_> = f.name.split('/').collect();
         if parts.len() != 2
-            || !["raft.db", "state.db"].contains(&parts[0])
+            || !layout.directories().contains(&parts[0])
             || !valid_hash(&f.sha256)
             || !names.insert(&f.name)
         {
             return Err(Error::Invalid("invalid or duplicate physical file".into()));
         }
+    }
+    if layout == Layout::Projection && !manifest.files.iter().any(|f| f.name == "db/CURRENT") {
+        return Err(Error::Invalid("missing RocksDB CURRENT".into()));
     }
     Ok(manifest)
 }
@@ -223,9 +251,14 @@ impl CheckpointStore {
         limits: Limits,
         _: CreateCapability,
     ) -> Result<Self> {
-        Self::from_backend(store, prefix, limits)
+        Self::from_backend(store, prefix, limits, Layout::Raft)
     }
-    fn from_backend(store: Arc<dyn ObjectStore>, prefix: String, limits: Limits) -> Result<Self> {
+    fn from_backend(
+        store: Arc<dyn ObjectStore>,
+        prefix: String,
+        limits: Limits,
+        layout: Layout,
+    ) -> Result<Self> {
         safe_path(&prefix)?;
         if limits.chunk_bytes == 0
             || limits.chunk_bytes > 16 * 1024 * 1024
@@ -236,13 +269,18 @@ impl CheckpointStore {
             return Err(Error::Limit);
         }
         Ok(Self {
+            layout,
             store,
             prefix,
             limits,
         })
     }
     fn manifest_key(&self, id: &str) -> ObjectPath {
-        ObjectPath::from(format!("{}/checkpoints/{id}/checkpoint.json", self.prefix))
+        let namespace = match self.layout {
+            Layout::Raft => "checkpoints",
+            Layout::Projection => "projections",
+        };
+        ObjectPath::from(format!("{}/{namespace}/{id}/checkpoint.json", self.prefix))
     }
     fn chunk_key(&self, digest: &str) -> ObjectPath {
         ObjectPath::from(format!("{}/blobs/{digest}", self.prefix))
@@ -322,17 +360,28 @@ impl CheckpointStore {
         {
             return Err(Error::Integrity("local physical manifest".into()));
         }
-        let physical = validate_physical(&original, &self.limits, budget)?;
-        for directory in ["raft.db", "state.db"] {
+        let physical = validate_physical(self.layout, &original, &self.limits, budget)?;
+        self.upload_inventory(root, id, physical, Some(original))
+            .await
+    }
+
+    async fn upload_inventory(
+        &self,
+        root: &Path,
+        id: &str,
+        mut physical: PhysicalManifest,
+        original: Option<Vec<u8>>,
+    ) -> Result<Receipt> {
+        for directory in self.layout.directories() {
             require_directory(&root.join(directory)).await?;
         }
         let mut files = Vec::new();
-        let mut metadata_budget = original.len();
-        for expected in physical.files {
+        let mut metadata_budget = original.as_ref().map_or(0, Vec::len);
+        for expected in &mut physical.files {
             let path = root.join(&expected.name);
             require_file(&path).await?;
             if tokio::fs::metadata(&path).await?.len() != expected.size {
-                return Err(Error::Integrity(expected.name));
+                return Err(Error::Integrity(expected.name.clone()));
             }
             let mut file = tokio::fs::File::open(&path).await?;
             let mut hasher = Sha256::new();
@@ -354,7 +403,7 @@ impl CheckpointStore {
                 data.truncate(filled);
                 total = total.checked_add(filled as u64).ok_or(Error::Limit)?;
                 if total > expected.size {
-                    return Err(Error::Integrity(expected.name));
+                    return Err(Error::Integrity(expected.name.clone()));
                 }
                 hasher.update(&data);
                 let digest = hash(&data);
@@ -371,8 +420,9 @@ impl CheckpointStore {
                     return Err(Error::Limit);
                 }
             }
-            if total != expected.size || format!("{:x}", hasher.finalize()) != expected.sha256 {
-                return Err(Error::Integrity(expected.name));
+            let digest = format!("{:x}", hasher.finalize());
+            if total != expected.size || (original.is_some() && digest != expected.sha256) {
+                return Err(Error::Integrity(expected.name.clone()));
             }
             metadata_budget = metadata_budget
                 .checked_add(expected.name.len() + 160)
@@ -380,13 +430,18 @@ impl CheckpointStore {
             if metadata_budget > self.limits.manifest_bytes {
                 return Err(Error::Limit);
             }
+            expected.sha256.clone_from(&digest);
             files.push(RemoteFile {
-                name: expected.name,
+                name: expected.name.clone(),
                 size: total,
-                sha256: expected.sha256,
+                sha256: digest,
                 chunks,
             });
         }
+        let original = match original {
+            Some(bytes) => bytes,
+            None => serde_json::to_vec(&physical)?,
+        };
         let manifest = RemoteManifest {
             format: 1,
             physical_manifest: String::from_utf8(original)
@@ -466,8 +521,12 @@ impl CheckpointStore {
         if remote.format != 1 {
             return Err(Error::Invalid("remote manifest format".into()));
         }
-        let physical =
-            validate_physical(remote.physical_manifest.as_bytes(), &self.limits, budget)?;
+        let physical = validate_physical(
+            self.layout,
+            remote.physical_manifest.as_bytes(),
+            &self.limits,
+            budget,
+        )?;
         if remote.files.len() != physical.files.len() {
             return Err(Error::Invalid("remote inventory".into()));
         }
@@ -525,8 +584,10 @@ impl CheckpointStore {
     }
     async fn write_download(&self, remote: RemoteManifest, destination: &Path) -> Result<()> {
         tokio::fs::create_dir(destination).await?;
-        guard_offline_directory(destination).await?;
-        for dir in ["raft.db", "state.db"] {
+        if self.layout == Layout::Raft {
+            guard_offline_directory(destination).await?;
+        }
+        for dir in self.layout.directories() {
             tokio::fs::create_dir(destination.join(dir)).await?;
         }
         for f in remote.files {
@@ -538,7 +599,7 @@ impl CheckpointStore {
             self.verify_file(&f, Some(&mut output)).await?;
             output.sync_all().await?;
         }
-        for dir in ["raft.db", "state.db"] {
+        for dir in self.layout.directories() {
             tokio::fs::File::open(destination.join(dir))
                 .await?
                 .sync_all()
