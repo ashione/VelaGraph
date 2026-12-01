@@ -1320,6 +1320,7 @@ mod tests {
             stopped,
             "127.0.0.1:0".parse().unwrap(),
             Duration::from_secs(15),
+            None,
         )
         .await
         .unwrap();

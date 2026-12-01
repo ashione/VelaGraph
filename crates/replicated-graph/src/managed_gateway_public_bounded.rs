@@ -89,6 +89,8 @@ pub enum Schema {
     GraphTraversal,
     GraphStep,
     GraphHop,
+    DirectoryVertexRequest,
+    DirectoryVertexResponse,
     ReadinessRequest,
     ReadinessResponse,
     CallIdentity,
@@ -185,7 +187,7 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::RpcStatus, 2) | (S::RpcAny, 1) => (K::Bytes, false, false),
         (S::RpcStatus, 3) => (K::Message(S::RpcAny), false, false),
         (S::RpcAny, 2) => (K::Message(S::ErrorDetail), false, false),
-        (S::ErrorDetail, 1) => (K::Var(16), false, false),
+        (S::ErrorDetail, 1) => (K::Var(17), false, false),
         (S::ErrorDetail, 2) => (K::Message(S::CallIdentity), false, false),
         (S::GraphExecuteRequest, 1) => (K::Message(S::Context), false, false),
         (S::GraphExecuteRequest, 2) => (K::Message(S::ReadSelector), false, false),
@@ -199,6 +201,10 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::GraphStep, 1 | 2) => (K::Message(S::GraphHop), false, true),
         (S::GraphStep, 3 | 4) => (K::Message(S::Empty), false, true),
         (S::GraphHop, 1) => (K::Bytes, false, false),
+        (S::DirectoryVertexRequest | S::DirectoryVertexResponse, 1..=3) => {
+            (K::Var(u64::MAX), false, false)
+        }
+        (S::DirectoryVertexResponse, 4) => (K::Message(S::Vertex), false, false),
         (S::ReadinessRequest, 1) => (K::Message(S::Context), false, false),
         (S::ReadinessResponse, 1) => (K::Var(u64::MAX), false, false),
         (S::ReadinessResponse, 2) => (K::Message(S::CallIdentity), false, false),
@@ -614,6 +620,8 @@ message!(FixedPageResponse, false);
 message!(FixedCloseResponse, false);
 message!(GraphExecuteRequest, true);
 message!(GraphExecuteResponse, false);
+message!(DirectoryVertexRequest, true);
+message!(DirectoryVertexResponse, false);
 message!(ReadinessRequest, true);
 message!(ReadinessResponse, false);
 message!(JobStartRequest, true);
@@ -674,6 +682,15 @@ mod tests {
             let error =
                 decode_checked::<pb::GraphExecuteRequest, _>(&mut bytes.as_slice()).unwrap_err();
             assert_eq!(error.code(), expected);
+            assert_eq!(DECODES.with(|n| n.get()), before);
+        }
+    }
+    #[test]
+    fn directory_request_rejects_ambiguous_ids_before_decode() {
+        for mut bytes in [&[0x08, 1, 0x08, 2][..], &[0x10, 0, 0x10, 1], &[0x20, 1]] {
+            let before = DECODES.with(|n| n.get());
+            let error = decode_checked::<pb::DirectoryVertexRequest, _>(&mut bytes).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert_eq!(DECODES.with(|n| n.get()), before);
         }
     }

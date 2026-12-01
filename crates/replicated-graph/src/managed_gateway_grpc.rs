@@ -2,6 +2,10 @@
 //! and HTTP; loopback-only, not an authenticated production service.
 use super::*;
 use super::{grpc_codec as codec, public_proto as wire};
+use crate::routing::{
+    directory::{GraphDirectory, GraphId},
+    RouteError,
+};
 use prost::Message;
 use std::{
     future::Future,
@@ -16,6 +20,7 @@ use tonic::{
     Status,
 };
 use wire::{
+    directory_service_server::{DirectoryService, DirectoryServiceServer},
     fixed_session_service_server::{FixedSessionService, FixedSessionServiceServer},
     graph_service_server::{GraphService, GraphServiceServer},
     managed_query_job_service_server::{ManagedQueryJobService, ManagedQueryJobServiceServer},
@@ -550,6 +555,7 @@ pub(super) async fn bind(
     mut gateway_stop: watch::Receiver<bool>,
     bind: SocketAddr,
     deadline: Duration,
+    directory: Option<Arc<GraphDirectory>>,
 ) -> Result<GrpcService> {
     if !bind.ip().is_loopback() || *gateway_stop.borrow() {
         return Err(Error::Rejected);
@@ -608,6 +614,14 @@ pub(super) async fn bind(
         let graph = GraphServiceServer::new(handler.clone())
             .max_decoding_message_size(MAX_REQUEST_BYTES)
             .max_encoding_message_size(MAX_RESPONSE_BYTES);
+        let directory = directory.map(|directory| Admitted {
+            inner: DirectoryServiceServer::new(DirectoryHandler(directory))
+                .max_decoding_message_size(MAX_REQUEST_BYTES)
+                .max_encoding_message_size(MAX_RESPONSE_BYTES),
+            drain: draining.clone(),
+            state: state.clone(),
+            deadline,
+        });
         let queries = QueryServiceServer::new(handler)
             .max_decoding_message_size(MAX_REQUEST_BYTES)
             .max_encoding_message_size(MAX_RESPONSE_BYTES);
@@ -663,6 +677,7 @@ pub(super) async fn bind(
                 state: state.clone(),
                 deadline,
             })
+            .add_optional_service(directory)
             .add_service(Admitted {
                 drain: draining.clone(),
                 inner: queries,
@@ -740,6 +755,79 @@ impl ManagedQueryJobService for Handler {
             .map_err(|e| codec::identified_error(e, identity.clone()))?;
         self.run(call, operation, budget, identity, codec::encode_job_status)
             .await
+    }
+}
+
+#[derive(Clone)]
+struct DirectoryHandler(Arc<GraphDirectory>);
+
+#[tonic::async_trait]
+impl DirectoryService for DirectoryHandler {
+    async fn get_vertex(
+        &self,
+        request: tonic::Request<wire::DirectoryVertexRequest>,
+    ) -> std::result::Result<tonic::Response<wire::DirectoryVertexResponse>, Status> {
+        let call = admitted(&request)?;
+        let input = request.into_inner();
+        let graph = GraphId(
+            input
+                .graph_id
+                .try_into()
+                .map_err(|_| codec::error(Error::Protocol))?,
+        );
+        let id = input
+            .vertex_id
+            .ok_or_else(|| codec::error(Error::Protocol))?;
+        let budget = Duration::from_millis(input.timeout_millis);
+        check_deadline(budget).map_err(codec::error)?;
+        let end = call.end.min(call.started + budget);
+        call.budget.send_replace(end);
+        let directory = self.0.clone();
+        let work = call.work.clone();
+        let timeout = || codec::error(Error::Query(QueryFailure::Timeout));
+        let result = crate::run_blocking(move || {
+            let _permit = work;
+            let remaining = end
+                .checked_duration_since(Instant::now())
+                .ok_or_else(timeout)?;
+            let (shard_sequence, vertex) =
+                directory.get_vertex(graph, id, remaining).map_err(|e| {
+                    codec::error(match e {
+                        RouteError::UnknownGraph(_) => Error::UnknownGraph,
+                        RouteError::Storage(velagraph::StorageNodeError::ResourceExhausted(_)) => {
+                            Error::Capacity
+                        }
+                        _ => Error::Query(QueryFailure::Unavailable),
+                    })
+                })?;
+            let vertex = vertex
+                .map(codec::directory_record)
+                .transpose()
+                .map_err(codec::error)?;
+            let message = wire::DirectoryVertexResponse {
+                graph_id: input.graph_id,
+                vertex_id: id,
+                shard_sequence,
+                vertex,
+            };
+            if message.encoded_len() > MAX_RESPONSE_BYTES {
+                return Err(codec::error(Error::Capacity));
+            }
+            codec::bounded::validate_bytes::<wire::DirectoryVertexResponse>(
+                &message.encode_to_vec(),
+            )?;
+            Ok(message)
+        });
+        let message = tokio::time::timeout_at(end.into(), result)
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|_| codec::error(Error::Query(QueryFailure::Unavailable)))??;
+        if Instant::now() >= end {
+            return Err(timeout());
+        }
+        let mut response = tonic::Response::new(message);
+        response.extensions_mut().insert(ResponseEnd(end));
+        Ok(response)
     }
 }
 

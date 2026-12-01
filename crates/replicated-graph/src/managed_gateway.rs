@@ -138,6 +138,8 @@ pub enum Error {
     Unknown,
     #[error("session closed, expired, or from another gateway incarnation")]
     SessionUnavailable,
+    #[error("unknown graph")]
+    UnknownGraph,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl From<managed_graph::Error> for Error {
@@ -1414,7 +1416,30 @@ impl Service {
     /// Bind the typed public gRPC adapter to the same live managed state.
     /// Only loopback listeners are accepted; no restore or authentication bypass.
     pub async fn bind_grpc(&self, bind: SocketAddr, deadline: Duration) -> Result<GrpcService> {
-        grpc::bind(self.state.clone(), self.stop.subscribe(), bind, deadline).await
+        grpc::bind(
+            self.state.clone(),
+            self.stop.subscribe(),
+            bind,
+            deadline,
+            None,
+        )
+        .await
+    }
+    /// Bind a loopback gRPC adapter with graph-qualified D3 point reads.
+    pub async fn bind_grpc_with_graph_directory(
+        &self,
+        bind: SocketAddr,
+        deadline: Duration,
+        directory: Arc<crate::routing::directory::GraphDirectory>,
+    ) -> Result<GrpcService> {
+        grpc::bind(
+            self.state.clone(),
+            self.stop.subscribe(),
+            bind,
+            deadline,
+            Some(directory),
+        )
+        .await
     }
     /// Conservative logical reservation for snapshots, bounded result/cursor
     /// storage, scratch copies and active captures; not an allocator/RSS bound.

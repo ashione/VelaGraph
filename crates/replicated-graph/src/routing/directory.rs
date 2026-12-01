@@ -60,6 +60,17 @@ impl GraphDirectory {
         Ok(Self { graphs: routes })
     }
 
+    /// Return the selected shard's sequence and point result from the same pinned view.
+    pub fn get_vertex(
+        &self,
+        graph: GraphId,
+        vertex: u64,
+        timeout: Duration,
+    ) -> Result<(u64, Option<velagraph::Vertex>)> {
+        let view = self.read_view_for_vertex(graph, vertex, timeout)?;
+        Ok((view.sequence(), view.get_vertex(vertex)?))
+    }
+
     /// Open the pinned D3 partition view that owns this vertex. Run via `run_blocking`.
     /// Lookup of an unknown graph or a missing partition fails without a default route.
     pub fn read_view_for_vertex(

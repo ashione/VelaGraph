@@ -16,6 +16,26 @@ The startup path cannot activate arbitrary nodes, install a checkpoint, remove a
 offline restore guard or override graph readiness. No public Raft, participant,
 raw Plan/KV, membership or administration service is registered.
 
+## Graph-qualified D3 point reads
+
+An embedding application can attach `Gateway::bind_grpc_with_graph_directory`
+to expose `DirectoryService.GetVertex` on a loopback listener. The ordinary
+`bind_grpc` listener returns `UNIMPLEMENTED` for this service.
+
+Supply a nonzero `graph_id`, a present `vertex_id` (zero is valid), and
+`timeout_millis` from 1 to 60000. Listener and transport deadlines can shorten
+this budget. The response echoes both IDs and returns the selected shard's
+snapshot sequence. A successful miss omits the vertex. A hit carries its labels
+and typed properties. The sequence is local to that shard.
+
+HTTP and gRPC use the same static graph directory and pinned D3 read. Unknown
+graphs return `NOT_FOUND / UNKNOWN_GRAPH`. Missing placements and unavailable
+replicas return `UNAVAILABLE / QUERY_UNAVAILABLE`. The caller must handle these
+errors separately from an absent vertex. Responses exceeding the 1 MiB wire
+limit return `RESOURCE_EXHAUSTED`. Each listener uses its own response encoding,
+so a vertex with heavily escaped text can fit in protobuf and exceed the JSON cap.
+See the [D3 directory contract](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition).
+
 ## Shared behavior, distinct wire formats
 
 Both public adapters and the typed library Gateway use the same
@@ -34,7 +54,7 @@ protobuf bytes and HTTP lowercase hex does not change their identity. A final
 stable HTTP/protobuf-JSON contract and migration/removal of the preview schema
 remain separate work; do not preserve two permanent business implementations.
 
-Clients must supply `Context { version: 1, timeout_millis: ... }`, with a finite
+Managed operations must supply `Context { version: 1, timeout_millis: ... }`, with a finite
 positive budget at most 60000 ms. A gRPC timeout header may only shorten the
 configured/context/method budget. Omitted or unsupported context is an error.
 For generated clients, set request and response message caps explicitly to
