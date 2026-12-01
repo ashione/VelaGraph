@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::Deserialize;
 use velagraph::{
-    ordered_projection::{ProjectionStore, RowChange, View},
+    ordered_projection::{ProjectionStore, RowChange, RowCursor, View},
     ExecutionControl,
 };
 
@@ -34,6 +34,24 @@ struct Point {
     version: Option<u64>,
     valid_time: i64,
     id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scan {
+    pair: u64,
+    view: View,
+    version: Option<u64>,
+    cursor: Option<RowCursor>,
+    limit: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contains {
+    pair: u64,
+    view: View,
+    version: Option<u64>,
+    ids: Vec<u64>,
 }
 
 pub fn open(
@@ -72,7 +90,7 @@ pub fn call(
     };
     if op == 9 {
         let req: Publish = serde_json::from_slice(data)?;
-        Ok((
+        return Ok((
             store.publish(
                 req.pair,
                 req.view,
@@ -81,18 +99,37 @@ pub fn call(
                 control,
             )?,
             0,
-        ))
-    } else {
-        let req: Point = serde_json::from_slice(data)?;
-        let output = Output::reserve(super::output_limit(max_output)?)?;
-        let point = store.point(
-            req.pair,
-            req.view,
-            req.version,
-            req.valid_time,
-            req.id,
-            control,
-        )?;
-        Ok((0, output.encode(&point, control)?))
+        ));
     }
+    let output = Output::reserve(super::output_limit(max_output)?)?;
+    let buffer = match op {
+        10 => {
+            let req: Point = serde_json::from_slice(data)?;
+            let point = store.point(
+                req.pair,
+                req.view,
+                req.version,
+                req.valid_time,
+                req.id,
+                control,
+            )?;
+            output.encode(&point, control)?
+        }
+        11 => {
+            let q: Scan = serde_json::from_slice(data)?;
+            output.encode(
+                &store.scan_row_ids(q.pair, q.view, q.version, q.cursor, q.limit, control)?,
+                control,
+            )?
+        }
+        12 => {
+            let q: Contains = serde_json::from_slice(data)?;
+            output.encode(
+                &store.contains_rows(q.pair, q.view, q.version, &q.ids, control)?,
+                control,
+            )?
+        }
+        _ => return Err(status::unsupported("unknown projection operation")),
+    };
+    Ok((0, buffer))
 }

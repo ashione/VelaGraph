@@ -158,3 +158,94 @@ fn open_does_not_adopt_an_unmarked_rocksdb() {
         rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), root.path(), false).unwrap();
     assert!(db.iterator(rocksdb::IteratorMode::Start).next().is_none());
 }
+
+#[test]
+fn bounded_pages_pin_membership_across_publication_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = control();
+    let db = ProjectionStore::open(dir.path(), true).unwrap();
+    db.publish(
+        0,
+        First,
+        0,
+        &[
+            row(0, &[]),
+            row(1, &[11]),
+            row(3, &[3]),
+            row(u64::MAX, &[4]),
+        ],
+        &c,
+    )
+    .unwrap();
+    db.publish(0, First, 1, &[RowChange::Remove { id: 1 }], &c)
+        .unwrap();
+    let first = db.scan_row_ids(0, First, None, None, 1, &c).unwrap();
+    assert_eq!(first.ids, [0]);
+    let resume = first.next.unwrap();
+    assert_eq!(first.version, 2);
+    db.publish(
+        0,
+        First,
+        2,
+        &[row(1, &[]), row(2, &[2]), RowChange::Remove { id: 3 }],
+        &c,
+    )
+    .unwrap();
+    drop(db);
+    let db = ProjectionStore::open(dir.path(), true).unwrap();
+    assert!(db
+        .scan_row_ids(1, First, None, Some(resume), 1, &c)
+        .is_err());
+    assert!(db
+        .scan_row_ids(0, Second, None, Some(resume), 1, &c)
+        .is_err());
+    assert!(db
+        .scan_row_ids(0, First, Some(3), Some(resume), 1, &c)
+        .is_err());
+    let mut next = Some(resume);
+    for expected in [&[][..], &[][..], &[3][..], &[u64::MAX][..]] {
+        let page = db.scan_row_ids(0, First, None, next, 1, &c).unwrap();
+        assert_eq!(page.version, 2);
+        assert_eq!(page.ids, expected);
+        next = page.next;
+    }
+    assert!(next.is_none());
+    let ids = [u64::MAX, 1, 0, 2, 1, 3];
+    for version in 0..=3 {
+        let mask = db.contains_rows(0, First, Some(version), &ids, &c).unwrap();
+        assert_eq!(mask.version, version);
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                db.point(0, First, Some(version), 100, id, &c)
+                    .unwrap()
+                    .ids
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(mask.present, expected);
+    }
+    assert!(db
+        .contains_rows(0, First, None, &[], &c)
+        .unwrap()
+        .present
+        .is_empty());
+    assert!(db.contains_rows(0, First, Some(4), &[], &c).is_err());
+    assert!(db
+        .scan_row_ids(0, First, Some(0), None, 1, &c)
+        .unwrap()
+        .ids
+        .is_empty());
+    assert!(db.scan_row_ids(0, First, None, None, 0, &c).is_err());
+    assert!(db.scan_row_ids(0, First, None, None, 4097, &c).is_err());
+    assert!(db
+        .contains_rows(0, First, None, &vec![0; 4097], &c)
+        .is_err());
+    let token = CancellationToken::default();
+    let cancelled = ExecutionControl::new(token.clone(), Duration::from_secs(10)).unwrap();
+    token.cancel();
+    assert!(db
+        .scan_row_ids(0, First, None, None, 1, &cancelled)
+        .is_err());
+    assert!(db.contains_rows(0, First, None, &[0], &cancelled).is_err());
+}

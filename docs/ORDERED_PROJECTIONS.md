@@ -9,7 +9,7 @@ the ordering of entries, and their half-open signed time intervals. Duplicate ID
 remain distinct occurrences.
 
 Rust exposes `ordered_projection::ProjectionStore`. The Go binding exposes
-`native.OpenOrderedProjections`, `Publish`, `Point` and `Close`. A successful
+`native.OpenOrderedProjections`, `Publish`, `Point`, `ScanRowIDs`, `ContainsRows` and `Close`. A successful
 publication checks the expected view head and syncs one RocksDB WriteBatch
 containing all row changes and the next head. A stale expected version conflicts.
 Each read pins one RocksDB snapshot. Requesting a future version conflicts.
@@ -18,9 +18,9 @@ null. Present rows return an array, possibly empty after interval filtering.
 
 ## Native ABI1
 
-The three additive operations use `vg_call` and its existing control, status,
+The additive operations use `vg_call` and its existing control, status,
 buffer and release conventions. The dedicated projection handle accepts the
-publish and point operations. Older libraries return `VG_UNSUPPORTED` for
+publish and read operations. Older libraries return `VG_UNSUPPORTED` for
 these operation numbers. Each request accepts up to 2 MiB of JSON input.
 
 | Operation | Request example | Result |
@@ -28,6 +28,8 @@ these operation numbers. Each request accepts up to 2 MiB of JSON input.
 | 8, open | `{"path":"example.db","reuse_peer":true}` | Handle in `value` |
 | 9, publish | `{"pair":3,"view":"first","expected_version":0,"changes":[{"op":"set","id":8,"entries":[{"id":2,"from":0,"to":10}]}]}` | New version in `value` |
 | 10, point | `{"pair":3,"view":"first","id":8,"valid_time":5,"version":1}` | JSON buffer with `{"version":1,"ids":[2]}` |
+| 11, scan row IDs | `{"pair":3,"view":"first","limit":128}` | JSON buffer with `version`, ascending `ids`, and `next` (cursor or null) |
+| 12, contains rows | `{"pair":3,"view":"first","ids":[8,4,8]}` | JSON buffer with `version` and input-aligned `present` booleans |
 
 Open takes a zero input handle. Views are `first` and `second`. Omit the point
 version to select the current head. To remove a row publish
@@ -36,6 +38,30 @@ are 256 distinct row changes, 4,096 entries per row and 16,384 input entries per
 publication. The current writer lock serializes publications in the same view
 lane across pairs. Opposite lanes may publish concurrently. An uncertain sync
 outcome requires inspecting the durable head before retrying.
+
+## Row membership
+
+Both operations read one RocksDB snapshot per call. They report which rows
+exist at a publication version. Empty rows and rows whose entries all fall
+outside a given valid time are still present. Membership reads inspect the
+row record envelope; reading adjacency additionally validates entries and any
+referenced peer anchor.
+
+For a scan, pass a candidate limit of 1–4096. Pass the returned `next` as
+`cursor` on the next request with the same pair and view. The cursor carries
+the selected version and last examined ID; an explicit version must agree.
+A page containing only removed rows or rows created after that version can be
+empty and still have a cursor. Stop at `next == null`. All uint64 IDs,
+including zero and the maximum, are supported. Reads after concurrent publishes
+still see membership at the selected version. Later writes can affect the
+number of candidate pages examined.
+
+Contains accepts 0–4096 IDs in any order, including duplicates. It uses one
+iterator for the batch and returns one boolean per input position. Both
+operations use the existing immutable row keys and require no migration.
+
+See [the synthetic row-read benchmark](benchmarks/projection-row-reads.md)
+for the fixtures, acceptance checks, and measured costs.
 
 ## Local format 1
 

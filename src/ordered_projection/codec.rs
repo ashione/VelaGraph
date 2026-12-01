@@ -8,6 +8,35 @@ const HEADER: usize = 13;
 pub(super) const MAX_PAYLOAD: usize = 1 + WIDTH * MAX_ROW_ENTRIES;
 pub(super) const MIN_SHARED_ENTRIES: usize = 4;
 
+// Membership examines the record envelope. Entry contents and peer anchors are
+// validated when reading adjacency, without fetching them just to test existence.
+pub(super) fn membership(bytes: &[u8]) -> Result<bool> {
+    if bytes.len() > MAX_PAYLOAD {
+        return Err(corrupt());
+    }
+    match bytes {
+        [ABSENT] => Ok(false),
+        [RAW, rest @ ..]
+            if rest.len().is_multiple_of(WIDTH) && rest.len() / WIDTH <= MAX_ROW_ENTRIES =>
+        {
+            Ok(true)
+        }
+        [SPLICE, ..] if bytes.len() >= HEADER => {
+            let literals = bytes.len() - HEADER;
+            let prefix = u16::from_be_bytes(bytes[9..11].try_into().unwrap()) as usize;
+            let suffix = u16::from_be_bytes(bytes[11..13].try_into().unwrap()) as usize;
+            if bytes[1..9] == [0; 8]
+                || !literals.is_multiple_of(WIDTH)
+                || prefix + suffix + literals / WIDTH > MAX_ROW_ENTRIES
+            {
+                return Err(corrupt());
+            }
+            Ok(true)
+        }
+        _ => Err(corrupt()),
+    }
+}
+
 fn append(out: &mut Vec<u8>, entries: &[Entry]) {
     for e in entries {
         out.extend(e.id.to_be_bytes());
@@ -100,6 +129,18 @@ pub(super) fn decode<B: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_checks_record_envelope() {
+        assert!(!membership(&[ABSENT]).unwrap());
+        assert!(membership(&[RAW]).unwrap());
+        let shared = encode(&[e(8); 8], Some((1, encode(&[e(8); 8], None).unwrap()))).unwrap();
+        assert_eq!(shared[0], SPLICE);
+        assert!(membership(&shared).unwrap());
+        for invalid in [&[][..], &[ABSENT, 0], &[RAW, 0], &[SPLICE], &[99]] {
+            assert!(membership(invalid).is_err());
+        }
+    }
+
     fn e(id: u64) -> Entry {
         Entry {
             id,
