@@ -95,8 +95,11 @@ Each preparation or commit uses its own bounded deadline. To recover an
 uncertain outcome, retry the original preparation while D1 retains the request.
 
 HTTP and gRPC expose point reads only through this directory. Durable directory
-generations, a persistent retry journal, graph-bound checkpoints and placement
-migration require separate work.
+generations, a persistent retry journal and placement migration require separate
+work. The fixed-cohort D2 backup transport supports
+[graph-qualified offline restore](OBJECT_STORE_CHECKPOINT_API.md#selecting-a-graph-and-dataset-generation)
+when the host supplies the same graph and generation assignment at publication
+and selects the intended target at restore.
 
 ## Linearizable reads and registration
 

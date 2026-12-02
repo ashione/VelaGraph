@@ -86,6 +86,8 @@ pub enum CreateCapability {
 }
 #[derive(Clone)]
 pub struct CheckpointStore {
+    #[cfg(feature = "d2-cohort")]
+    graph_prefix: Option<cohort::GraphPrefixScope>,
     layout: Layout,
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -269,6 +271,8 @@ impl CheckpointStore {
             return Err(Error::Limit);
         }
         Ok(Self {
+            #[cfg(feature = "d2-cohort")]
+            graph_prefix: None,
             layout,
             store,
             prefix,

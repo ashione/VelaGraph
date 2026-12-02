@@ -1,7 +1,7 @@
 use super::*;
 use checkpoint_object_store::{
-    cohort::PrefixReceipt, CheckpointReader, CheckpointStore, CreateCapability,
-    Error as StoreError, Limits,
+    cohort::{GraphPrefixScope, PrefixReceipt, StagedPrefix},
+    CheckpointReader, CheckpointStore, CreateCapability, Error as StoreError, Limits,
 };
 use d2_raft::cohort_inputs::generation;
 use futures::stream::BoxStream;
@@ -566,5 +566,162 @@ async fn scenario(store: Arc<dyn ObjectStore>, local_backend: Option<&Path>) -> 
     read.verify_prefix(first, &auth, &cohort, SELECTED_VERSION, scratch.path())
         .await?;
     assert_eq!(fs::read_dir(scratch.path())?.count(), 0);
+    Ok(())
+}
+
+pub(super) async fn stage_vertex_prefix<'a>(
+    writer: &'a CheckpointStore,
+    sources: &Path,
+) -> anyhow::Result<StagedPrefix<'a>> {
+    let cluster = Cluster::new();
+    let durable = |shard: u64| {
+        let group = cluster.in_group(shard);
+        let path = sources.join(shard.to_string());
+        async move { initialize(group.start_durable(1, path).await.unwrap(), shard).await }
+    };
+    let c = durable(9).await;
+    let a = durable(7).await;
+    let b = durable(8).await;
+    let graph = graph(&c, &a, &b);
+    let write = snapshot(&graph)
+        .await
+        .prepare_vertex(7, &Vertex::new(1))
+        .unwrap();
+    assert!(matches!(
+        graph.execute(&write).await.unwrap(),
+        Outcome::Committed { visible: true, .. }
+    ));
+    let root = sources.join("capture");
+    let prep = generation::prepare(&root, &authority(), &binding(), 1, &c, &[&a, &b]).await?;
+    prep.publish().await?;
+    for node in [&c, &a, &b] {
+        node.raft.shutdown().await?;
+    }
+    Ok(writer
+        .stage_prefix(&root, prep.digest(), &authority(), &binding(), 1)
+        .await?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graph_prefix_restore_requires_the_published_graph_and_generation() -> anyhow::Result<()> {
+    let sources = tempfile::tempdir()?;
+    let scratch = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    let objects = Arc::new(memory::InMemory::new());
+    let writer = CheckpointStore::new(
+        objects.clone(),
+        "backup".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )?;
+    let reader = CheckpointReader::new(objects.clone(), "backup".into(), Limits::default())?;
+    let a = GraphPrefixScope {
+        graph_id: 1.try_into()?,
+        generation: 7.try_into()?,
+    };
+    let b = GraphPrefixScope {
+        graph_id: 2.try_into()?,
+        ..a
+    };
+    let later = GraphPrefixScope {
+        generation: 8.try_into()?,
+        ..a
+    };
+    let legacy = stage_vertex_prefix(&writer, sources.path()).await?;
+    legacy.publish(scratch.path()).await?;
+    let digest = legacy.receipt().local_sha256;
+    let capture = sources.path().join("capture");
+    let auth = authority();
+    let cohort = binding();
+    let destination = output.path().join("restored");
+    let mut receipts = Vec::new();
+    // Identical input, cohort, cut and storage prefix. Only the dataset identity differs.
+    for scope in [a, b, later] {
+        let writer = writer.clone().with_graph_prefix(scope);
+        let staged = writer
+            .stage_prefix(&capture, digest, &auth, &cohort, 1)
+            .await?;
+        staged.publish(scratch.path()).await?;
+        receipts.push(staged.receipt().clone());
+    }
+    let prior_b = output.path().join("existing-b");
+    reader
+        .clone()
+        .with_graph_prefix(b)
+        .restore_prefix(&receipts[1], &auth, &cohort, 1, scratch.path(), &prior_b)
+        .await?;
+    let receipt_a = &receipts[0];
+    for (other_scope, other_receipt) in [(b, &receipts[1]), (later, &receipts[2])] {
+        assert_eq!(receipt_a.local_sha256, other_receipt.local_sha256);
+        assert_ne!(receipt_a.envelope_sha256, other_receipt.envelope_sha256);
+        let other_reader = reader.clone().with_graph_prefix(other_scope);
+        assert!(matches!(
+            other_reader
+                .restore_prefix(receipt_a, &auth, &cohort, 1, scratch.path(), &destination)
+                .await,
+            Err(StoreError::Integrity(_))
+        ));
+        assert!(!destination.exists());
+    }
+    let reader_a = reader.clone().with_graph_prefix(a);
+    assert!(reader_a
+        .verify_prefix(legacy.receipt(), &auth, &cohort, 1, scratch.path())
+        .await
+        .is_err());
+    assert!(reader
+        .verify_prefix(receipt_a, &auth, &cohort, 1, scratch.path())
+        .await
+        .is_err());
+
+    // Copy A's authentic envelope to each other lookup path. Digest and physical
+    // contents now match A's receipt, so the embedded identity must reject it.
+    let key = |scope: GraphPrefixScope| {
+        Key::from(format!(
+            "backup/graph-d2-prefixes/{}/{}/{:x}/generation.json",
+            scope.graph_id,
+            scope.generation,
+            sha2::digest::Output::<Sha256>::from(digest)
+        ))
+    };
+    let bytes = objects.get(&key(a)).await?.bytes().await?;
+    for scope in [b, later] {
+        objects.put(&key(scope), bytes.clone().into()).await?;
+        let other_reader = reader.clone().with_graph_prefix(scope);
+        let result = other_reader
+            .restore_prefix(receipt_a, &auth, &cohort, 1, scratch.path(), &destination)
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Invalid(ref why))
+            if why == "D2 prefix graph or generation mismatch"),
+            "{result:?}"
+        );
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(scratch.path())?.count(), 0);
+    }
+    reader_a
+        .restore_prefix(receipt_a, &auth, &cohort, 1, scratch.path(), &destination)
+        .await?;
+    // Reopen both offline snapshots after the refused restores.
+    for restored in [&prior_b, &destination] {
+        let snapshot = generation::read_snapshot(
+            restored,
+            digest,
+            &auth,
+            &cohort,
+            1,
+            limit(),
+            Duration::from_secs(60),
+        )
+        .await?;
+        let graph = GraphSnapshot::from_session(snapshot)?;
+        assert_eq!(graph.version()?, 1);
+        assert_eq!(
+            graph.vertex(VertexRef {
+                partition: 7,
+                id: 1
+            })?,
+            Some(Vertex::new(1))
+        );
+    }
     Ok(())
 }
