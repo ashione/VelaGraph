@@ -790,6 +790,32 @@ async fn routed_transaction_shares_session_capacity_and_preserves_unknown_outcom
     Ok(())
 }
 
+async fn two_partition_resolver(meta: &Group, data: &Group) -> anyhow::Result<RouteResolver> {
+    let catalog = Catalog::new(
+        &meta.nodes[leader(&meta.nodes, None).await?],
+        meta.placement.clone(),
+        BUDGET,
+    )?;
+    let placement = data.placement.clone();
+    run_blocking(move || {
+        for partition in [1, 2] {
+            let registration = catalog.prepare_registration(
+                [partition as u8; 16],
+                partition,
+                placement.clone(),
+            )?;
+            catalog.commit_registration(&registration)?;
+        }
+        Ok::<_, replicated_graph::catalog::CatalogError>(())
+    })
+    .await??;
+    Ok(RouteResolver::new(
+        meta.placement.clone(),
+        &meta.nodes,
+        &data.nodes,
+    )?)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graph_directory_isolates_overlapping_ids_retries_and_cursors() -> anyhow::Result<()> {
     use replicated_graph::routing::directory::{GraphDirectory, GraphId, VertexPartitionsV1};
@@ -799,33 +825,8 @@ async fn graph_directory_isolates_overlapping_ids_retries_and_cursors() -> anyho
     let b_meta = Group::start(&root, 11).await?;
     let a_data = Group::start(&root, 20).await?;
     let b_data = Group::start(&root, 21).await?;
-    async fn route(meta: &Group, data: &Group) -> anyhow::Result<RouteResolver> {
-        let catalog = Catalog::new(
-            &meta.nodes[leader(&meta.nodes, None).await?],
-            meta.placement.clone(),
-            BUDGET,
-        )?;
-        let placement = data.placement.clone();
-        run_blocking(move || {
-            for partition in [1, 2] {
-                let registration = catalog.prepare_registration(
-                    [partition as u8; 16],
-                    partition,
-                    placement.clone(),
-                )?;
-                catalog.commit_registration(&registration)?;
-            }
-            Ok::<_, replicated_graph::catalog::CatalogError>(())
-        })
-        .await??;
-        Ok(RouteResolver::new(
-            meta.placement.clone(),
-            &meta.nodes,
-            &data.nodes,
-        )?)
-    }
-    let a = route(&a_meta, &a_data).await?;
-    let b = route(&b_meta, &b_data).await?;
+    let a = two_partition_resolver(&a_meta, &a_data).await?;
+    let b = two_partition_resolver(&b_meta, &b_data).await?;
     let ga = GraphId(1.try_into()?);
     let gb = GraphId(2.try_into()?);
     let layout = VertexPartitionsV1::new(2)?;
@@ -936,6 +937,123 @@ async fn graph_directory_isolates_overlapping_ids_retries_and_cursors() -> anyho
         .is_some());
     for g in [&a_meta, &b_meta, &a_data, &b_data] {
         g.stop().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacing_one_graph_generation_preserves_the_other_graph() -> anyhow::Result<()> {
+    use replicated_graph::routing::directory::{
+        GraphDirectory, GraphGeneration, GraphId, GraphRoute, VertexPartitionsV1,
+    };
+
+    let root = Cluster::new();
+    let meta_a = Group::start(&root, 10).await?;
+    let data_a = Group::start(&root, 20).await?;
+    let meta_b = Group::start(&root, 11).await?;
+    let data_b = Group::start(&root, 21).await?;
+    let meta_shadow = Group::start(&root, 12).await?;
+    let data_shadow = Group::start(&root, 22).await?;
+    let a = two_partition_resolver(&meta_a, &data_a).await?;
+    let b = two_partition_resolver(&meta_b, &data_b).await?;
+    let shadow = two_partition_resolver(&meta_shadow, &data_shadow).await?;
+
+    run_blocking(move || -> anyhow::Result<()> {
+        let graph_a = GraphId(1.try_into()?);
+        let graph_b = GraphId(2.try_into()?);
+        let layout = VertexPartitionsV1::new(2)?;
+        let old = GraphDirectory::new(vec![
+            (graph_a, layout, a.clone()),
+            (graph_b, layout, b.clone()),
+        ])?;
+        let next = GraphGeneration(2.try_into()?);
+        let replacement = |resolver| {
+            GraphDirectory::with_generations(vec![
+                (
+                    graph_a,
+                    GraphRoute {
+                        generation: next,
+                        layout,
+                        resolver,
+                    },
+                ),
+                (
+                    graph_b,
+                    GraphRoute {
+                        generation: GraphGeneration::INITIAL,
+                        layout,
+                        resolver: b.clone(),
+                    },
+                ),
+            ])
+        };
+
+        let mut original = Vertex::new(7);
+        original.labels.push("original".into());
+        let request_id = [7; 16];
+        let retry_a = old.prepare_create_vertex(graph_a, &original, request_id, BUDGET)?;
+        let retry_b = old.prepare_create_vertex(graph_b, &original, request_id, BUDGET)?;
+        old.commit_create_vertex(graph_a, &retry_a, BUDGET)?;
+        old.commit_create_vertex(graph_b, &retry_b, BUDGET)?;
+        let pinned_a = old.read_view_for_vertex(graph_a, original.id, BUDGET)?;
+        let pinned_b = old.read_view_for_vertex(graph_b, original.id, BUDGET)?;
+        let pending_vertex = Vertex::new(9);
+        let pending = old.prepare_create_vertex(graph_a, &pending_vertex, [9; 16], BUDGET)?;
+        drop(old);
+
+        // Generation is independently checked even when physical groups, layout,
+        // original request bytes and shard epoch would all accept a duplicate.
+        let same_groups = replacement(a)?;
+        assert!(matches!(
+            same_groups.commit_create_vertex(graph_a, &retry_a, BUDGET),
+            Err(RouteError::PlacementMismatch)
+        ));
+
+        assert!(matches!(
+            same_groups.commit_create_vertex(graph_a, &pending, BUDGET),
+            Err(RouteError::PlacementMismatch)
+        ));
+        assert_eq!(
+            same_groups.get_vertex(graph_a, pending_vertex.id, BUDGET)?,
+            (pinned_a.sequence(), None)
+        );
+
+        let active = replacement(shadow)?;
+        let empty = active.get_vertex(graph_a, original.id, BUDGET)?;
+        assert!(empty.1.is_none());
+        assert!(matches!(
+            active.commit_create_vertex(graph_a, &retry_a, BUDGET),
+            Err(RouteError::PlacementMismatch)
+        ));
+        assert_eq!(active.get_vertex(graph_a, original.id, BUDGET)?, empty);
+        let mut rebuilt = Vertex::new(original.id);
+        rebuilt.labels.push("rebuilt".into());
+        let create = active.prepare_create_vertex(graph_a, &rebuilt, request_id, BUDGET)?;
+        active.commit_create_vertex(graph_a, &create, BUDGET)?;
+        assert_eq!(
+            active.get_vertex(graph_a, original.id, BUDGET)?,
+            (empty.0 + 1, Some(rebuilt))
+        );
+
+        active.commit_create_vertex(graph_b, &retry_b, BUDGET)?;
+        assert_eq!(
+            active.get_vertex(graph_b, original.id, BUDGET)?,
+            (pinned_b.sequence(), Some(original.clone()))
+        );
+        assert_eq!(pinned_a.get_vertex(original.id)?, Some(original.clone()));
+        assert_eq!(pinned_b.get_vertex(original.id)?, Some(original));
+        Ok(())
+    })
+    .await??;
+    for group in [
+        &meta_a,
+        &data_a,
+        &meta_b,
+        &data_b,
+        &meta_shadow,
+        &data_shadow,
+    ] {
+        group.stop().await;
     }
     Ok(())
 }
