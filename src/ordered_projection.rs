@@ -1,6 +1,7 @@
 //! Durable pairs of independently published, ordered adjacency projections.
 //! See `docs/ORDERED_PROJECTIONS.md` for the local format and retention contract.
 mod codec;
+pub mod replay;
 mod row_reads;
 pub use row_reads::{RowCursor, RowMembership, RowPage, MAX_ROW_READS};
 
@@ -45,7 +46,7 @@ pub struct Entry {
     pub to: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RowChange {
     Set { id: u64, entries: Vec<Entry> },
@@ -120,7 +121,10 @@ fn latest_row(
 impl ProjectionStore {
     /// Enable peer reuse for new rows when the saved bytes justify an extra point read.
     pub fn open(path: impl AsRef<Path>, reuse_peer: bool) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_format(path.as_ref(), reuse_peer, 1, true)
+    }
+
+    fn open_format(path: &Path, reuse_peer: bool, format: u8, allow_create: bool) -> Result<Self> {
         let inspect_error = |err: std::io::Error| {
             crate::StorageNodeError::Storage(format!("inspect projection directory: {err}"))
         };
@@ -129,6 +133,9 @@ impl ProjectionStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => return Err(inspect_error(err).into()),
         };
+        if fresh && !allow_create {
+            return Err(corrupt());
+        }
         let mut options = Options::default();
         options.create_if_missing(fresh);
         options.set_error_if_exists(fresh);
@@ -138,7 +145,7 @@ impl ProjectionStore {
                 return Err(corrupt());
             }
             let existing = DB::open_for_read_only(&options, path, false)?;
-            if existing.get(FORMAT)?.as_deref() != Some(&[1]) {
+            if existing.get(FORMAT)?.as_deref() != Some(&[format][..]) {
                 return Err(corrupt());
             }
         }
@@ -146,8 +153,8 @@ impl ProjectionStore {
         if fresh {
             let mut sync = WriteOptions::default();
             sync.set_sync(true);
-            db.put_opt(FORMAT, [1], &sync)?;
-        } else if db.get(FORMAT)?.as_deref() != Some(&[1]) {
+            db.put_opt(FORMAT, [format], &sync)?;
+        } else if db.get(FORMAT)?.as_deref() != Some(&[format][..]) {
             return Err(corrupt());
         }
         Ok(Self {
@@ -164,6 +171,18 @@ impl ProjectionStore {
         view: View,
         expected: u64,
         changes: &[RowChange],
+        control: &ExecutionControl,
+    ) -> Result<u64> {
+        self.publish_with_cursor(pair, view, expected, changes, None, control)
+    }
+
+    fn publish_with_cursor(
+        &self,
+        pair: u64,
+        view: View,
+        expected: u64,
+        changes: &[RowChange],
+        cursor: Option<([u8; 10], u64)>,
         control: &ExecutionControl,
     ) -> Result<u64> {
         control.check()?;
@@ -225,6 +244,9 @@ impl ProjectionStore {
             batch.put(row_key(pair, view, id, next), value);
         }
         batch.put(head_key(pair, view), next.to_be_bytes());
+        if let Some((key, offset)) = cursor {
+            batch.put(key, offset.to_be_bytes());
+        }
         let mut sync = WriteOptions::default();
         sync.set_sync(true);
         control.check()?;

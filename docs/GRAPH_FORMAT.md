@@ -137,3 +137,5 @@ index, bounds, old-format refusal and recovery exceptions.
 
 [Paired ordered projections](ORDERED_PROJECTIONS.md) use a separate versioned
 directory for application-supplied rows, membership and immutable peer anchors.
+[Replay-managed projections](PROJECTION_CHECKPOINT_REPLAY.md#storage-and-validation)
+use format 2 in a fresh directory and persist the source catalog and cursors alongside the rows.
