@@ -45,7 +45,10 @@ source errors, and use bounded I/O. Both calls run synchronously on the
 caller's worker. Follow the adapter's retry/backoff policy while catching up.
 
 Call `catch_up` with a positive per-partition batch limit and an execution
-deadline. Each round polls fairly and returns a read handle only when every
+deadline. Startup polls only partitions below their sampled targets and stops
+polling each partition at its target or batch limit. After interruption, the
+next round resumes the rotation at the following partition. This scheduling
+position is local to the open replica. Each round returns a read handle only when every
 durable position covers the sampled watermark. An empty poll alone cannot
 open the gate. Use the admitted handle for point reads, membership and paged
 ordered scans. Continue calling `poll` on the same source for live changes.

@@ -1,6 +1,7 @@
 //! Build an immutable source cut, then resume the same partitioned log for catch-up and live reads.
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const FORMAT_VERSION: u8 = 2;
@@ -136,6 +137,7 @@ pub struct ReplayReplica {
     cuts: Catalog,
     // Indexed in the immutable catalog's key order, bounded by MAX_PARTITIONS.
     observed: Mutex<Arc<[u64]>>,
+    next_partition: AtomicUsize,
 }
 
 impl ReplayReplica {
@@ -152,6 +154,7 @@ impl ReplayReplica {
             store,
             cuts,
             observed,
+            next_partition: AtomicUsize::new(0),
         })
     }
 
@@ -211,12 +214,22 @@ impl ReplayReplica {
     ) -> Result<bool> {
         control.check()?;
         let current = self.position(part)?;
+        self.poll_after(current, source, control)
+    }
+
+    fn poll_after(
+        &self,
+        current: Position,
+        source: &mut impl ReplaySource,
+        control: &ExecutionControl,
+    ) -> Result<bool> {
+        control.check()?;
         let next = source.next_after(current)?;
         control.check()?;
         let Some(event) = next else {
             return Ok(false);
         };
-        if event.position.partition != part || event.previous != current.offset {
+        if event.position.partition != current.partition || event.previous != current.offset {
             return Err(invalid("source returned a discontinuous replay event"));
         }
         self.apply(&event, control)?;
@@ -235,9 +248,24 @@ impl ReplayReplica {
         if let Some(ready) = self.admit(source, control)? {
             return Ok(Some(ready));
         }
-        for cut in self.cuts.values() {
+        let targets = self.observed.lock().map_err(|_| corrupt())?.clone();
+        let count = targets.len();
+        let start = self.next_partition.load(Ordering::Relaxed);
+        let partitions = self.cuts.values().zip(targets.iter()).enumerate();
+        for (index, (cut, &target)) in partitions.cycle().skip(start).take(count) {
+            control.check()?;
+            // Advance before source I/O so interruption yields to the next partition.
+            // An overlapping call may have already advanced this scheduling hint.
+            let _ = self.next_partition.compare_exchange(
+                index,
+                (index + 1) % count,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
             for _ in 0..per_partition.get() {
-                if !self.poll(cut.partition, source, control)? {
+                control.check()?;
+                let current = self.position(cut.partition)?;
+                if current.offset >= target || !self.poll_after(current, source, control)? {
                     break;
                 }
             }
