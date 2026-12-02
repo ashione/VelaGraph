@@ -102,6 +102,8 @@ jobs:
           cache-on-failure: false
       - name: Real DB in-memory transport test and compile S3 variant
         run: cargo test --locked -p d2-raft --test physical_checkpoint_s3
+      - name: Check D2 checkpoint envelope wire formats
+        run: cargo test --locked -p checkpoint-object-store --features d2-cohort --lib
       - name: Real S3 single-replica restore and two-shard generation verification
         run: |
           scripts/seaweedfs-ci.sh bash -euo pipefail -c '
