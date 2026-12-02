@@ -65,8 +65,20 @@ layout. Changing the partition count would remap vertex IDs, so the count stays
 fixed for the lifetime of the dataset. The opt-in loopback HTTP listener uses
 this directory for [graph-qualified D3 point reads](PUBLIC_HTTP_PREVIEW.md#graph-qualified-d3-point-reads).
 The [opt-in gRPC listener](PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads) shares the same lookup.
-Durable directory generations, graph-bound write
-retry and checkpoint identities, and placement migration require separate work.
+The in-process directory also supports vertex creation. Call
+`prepare_create_vertex(graph, vertex, request_id, timeout)` and retain its
+opaque result. Call `commit_create_vertex(graph, &prepared, timeout)` for the
+first submission and each exact retry. The directory checks the graph ID and
+layout, then the resolver rechecks the original metadata identity and placement.
+Each graph owns independent D1 dedup state, so two graphs can create the same
+vertex with the same request ID and different payloads. Within a data shard,
+reuse of an ID with different request bytes is an idempotency conflict.
+Each preparation or commit uses its own bounded deadline. To recover an
+uncertain outcome, retry the original preparation while D1 retains the request.
+
+HTTP and gRPC expose point reads only through this directory. Durable directory
+generations, a persistent retry journal, graph-bound checkpoints and placement
+migration require separate work.
 
 ## Linearizable reads and registration
 

@@ -791,7 +791,7 @@ async fn routed_transaction_shares_session_capacity_and_preserves_unknown_outcom
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graph_directory_isolates_overlapping_ids_and_cursors() -> anyhow::Result<()> {
+async fn graph_directory_isolates_overlapping_ids_retries_and_cursors() -> anyhow::Result<()> {
     use replicated_graph::routing::directory::{GraphDirectory, GraphId, VertexPartitionsV1};
 
     let root = Cluster::new();
@@ -850,13 +850,48 @@ async fn graph_directory_isolates_overlapping_ids_and_cursors() -> anyhow::Resul
     .is_err());
     let incomplete = GraphDirectory::new(vec![(ga, VertexPartitionsV1::new(3)?, a.clone())])?;
     let directory = GraphDirectory::new(vec![(ga, layout, a.clone()), (gb, layout, b.clone())])?;
-    for (resolver, label) in [(&a, "graph_a"), (&b, "graph_b")] {
-        for (partition, id) in [(1, 8), (2, 7)] {
-            let mutation = prepare(resolver, partition, id, label).await?;
-            commit(resolver, &mutation, BUDGET).await?;
-        }
-    }
+    let renamed = GraphDirectory::new(vec![(gb, layout, a.clone())])?;
     let (old, cursor) = run_blocking(move || -> anyhow::Result<_> {
+        // Both graphs use the same vertex and request IDs, but different bytes.
+        for id in [8u8, 7] {
+            let mut vertex_a = Vertex::new(u64::from(id));
+            vertex_a.labels.push("graph_a".into());
+            let mut vertex_b = Vertex::new(vertex_a.id);
+            vertex_b.labels.push("graph_b".into());
+            let prepared_a = directory.prepare_create_vertex(ga, &vertex_a, [id; 16], BUDGET)?;
+            let prepared_b = directory.prepare_create_vertex(gb, &vertex_b, [id; 16], BUDGET)?;
+            let conflict = directory.prepare_create_vertex(ga, &vertex_b, [id; 16], BUDGET)?;
+            let before_a = directory.get_vertex(ga, vertex_a.id, BUDGET)?;
+            let before_b = directory.get_vertex(gb, vertex_a.id, BUDGET)?;
+            assert!(before_a.1.is_none() && before_b.1.is_none());
+            // Reject even when a rebuilt directory points the wrong graph ID
+            // at the original physical groups, or changes the partition count.
+            for (target, graph) in [(&directory, gb), (&renamed, gb), (&incomplete, ga)] {
+                assert!(matches!(
+                    target.commit_create_vertex(graph, &prepared_a, BUDGET),
+                    Err(RouteError::PlacementMismatch)
+                ));
+            }
+            assert_eq!(directory.get_vertex(ga, vertex_a.id, BUDGET)?, before_a);
+            assert_eq!(directory.get_vertex(gb, vertex_b.id, BUDGET)?, before_b);
+            directory.commit_create_vertex(ga, &prepared_a, BUDGET)?;
+            directory.commit_create_vertex(gb, &prepared_b, BUDGET)?;
+            assert!(matches!(
+                directory.commit_create_vertex(ga, &conflict, BUDGET),
+                Err(RouteError::Storage(StorageNodeError::IdempotencyConflict(actual)))
+                    if actual == [id; 16]
+            ));
+            directory.commit_create_vertex(ga, &prepared_a.clone(), BUDGET)?;
+            directory.commit_create_vertex(gb, &prepared_b, BUDGET)?;
+            assert_eq!(
+                directory.get_vertex(ga, vertex_a.id, BUDGET)?,
+                (before_a.0 + 1, Some(vertex_a))
+            );
+            assert_eq!(
+                directory.get_vertex(gb, vertex_b.id, BUDGET)?,
+                (before_b.0 + 1, Some(vertex_b))
+            );
+        }
         assert!(matches!(
             directory.read_view_for_vertex(GraphId(3.try_into()?), 7, BUDGET),
             Err(RouteError::UnknownGraph(_))

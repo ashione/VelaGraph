@@ -1,14 +1,16 @@
-//! Explicit graph selection for static D3 reads. Each graph owns its Raft groups.
-use super::{Result, RouteError, RouteResolver, RoutedReadView};
+//! Explicit graph selection for static D3 routes. Each graph owns its Raft groups.
+use super::{Result, RouteError, RouteResolver, RoutedPreparedMutation, RoutedReadView};
 use crate::catalog::MAX_PARTITIONS;
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+
+use velagraph::{RequestId, Vertex};
 
 /// Stable application-supplied identity, independent of a Raft group or data version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphId(pub NonZeroU64);
 
 /// Immutable v1 partitioning contract for a graph populated with this layout.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VertexPartitionsV1(u32);
 
 impl VertexPartitionsV1 {
@@ -23,6 +25,14 @@ impl VertexPartitionsV1 {
     pub fn partition(self, vertex: u64) -> u32 {
         1 + (vertex % u64::from(self.0)) as u32
     }
+}
+
+/// In-memory exact retry for a vertex create in a particular graph and layout.
+#[derive(Debug, Clone)]
+pub struct GraphPreparedVertexCreate {
+    graph: GraphId,
+    layout: VertexPartitionsV1,
+    mutation: RoutedPreparedMutation,
 }
 
 /// A fixed directory supplied by a trusted host, outside the on-disk CAT1 format.
@@ -60,6 +70,47 @@ impl GraphDirectory {
         Ok(Self { graphs: routes })
     }
 
+    fn entry(&self, graph: GraphId) -> Result<&(VertexPartitionsV1, RouteResolver)> {
+        self.graphs
+            .get(&graph)
+            .ok_or(RouteError::UnknownGraph(graph))
+    }
+
+    /// Validate a vertex create without writing. Keep the result across uncertain commits.
+    pub fn prepare_create_vertex(
+        &self,
+        graph: GraphId,
+        vertex: &Vertex,
+        request_id: RequestId,
+        timeout: Duration,
+    ) -> Result<GraphPreparedVertexCreate> {
+        let (layout, resolver) = self.entry(graph)?;
+        let view = resolver.read_view(layout.partition(vertex.id), timeout)?;
+        let mutation = view.prepared(
+            view.graph()
+                .prepare_create_vertex_with_id(vertex, request_id)?,
+        )?;
+        Ok(GraphPreparedVertexCreate {
+            graph,
+            layout: *layout,
+            mutation,
+        })
+    }
+
+    /// Commit or retry the original bytes on their selected graph and verified placement.
+    pub fn commit_create_vertex(
+        &self,
+        graph: GraphId,
+        prepared: &GraphPreparedVertexCreate,
+        timeout: Duration,
+    ) -> Result<()> {
+        let (layout, resolver) = self.entry(graph)?;
+        if graph != prepared.graph || *layout != prepared.layout {
+            return Err(RouteError::PlacementMismatch);
+        }
+        resolver.commit_prepared(&prepared.mutation, timeout)
+    }
+
     /// Return the selected shard's sequence and point result from the same pinned view.
     pub fn get_vertex(
         &self,
@@ -79,10 +130,7 @@ impl GraphDirectory {
         vertex: u64,
         timeout: Duration,
     ) -> Result<RoutedReadView> {
-        let (layout, resolver) = self
-            .graphs
-            .get(&graph)
-            .ok_or(RouteError::UnknownGraph(graph))?;
+        let (layout, resolver) = self.entry(graph)?;
         resolver.read_view(layout.partition(vertex), timeout)
     }
 }
