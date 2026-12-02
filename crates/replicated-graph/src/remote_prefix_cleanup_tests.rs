@@ -1,7 +1,6 @@
 use super::*;
 use checkpoint_object_store::{
-    cohort::StagedPrefix, CheckpointReader, CheckpointStore, CreateCapability, Error as StoreError,
-    Limits,
+    CheckpointReader, CheckpointStore, CreateCapability, Error as StoreError, Limits,
 };
 use d2_raft::cohort_inputs::generation;
 use object_store::{memory::InMemory, path::Path as Key, ObjectStoreExt};
@@ -14,39 +13,6 @@ use std::{
     pin::pin,
     sync::Arc,
 };
-
-async fn stage<'a>(
-    writer: &'a CheckpointStore,
-    sources: &Path,
-) -> anyhow::Result<StagedPrefix<'a>> {
-    let cluster = Cluster::new();
-    let durable = |shard: u64| {
-        let group = cluster.in_group(shard);
-        let path = sources.join(shard.to_string());
-        async move { initialize(group.start_durable(1, path).await.unwrap(), shard).await }
-    };
-    let c = durable(9).await;
-    let a = durable(7).await;
-    let b = durable(8).await;
-    let graph = graph(&c, &a, &b);
-    let write = snapshot(&graph)
-        .await
-        .prepare_vertex(7, &Vertex::new(1))
-        .unwrap();
-    assert!(matches!(
-        graph.execute(&write).await.unwrap(),
-        Outcome::Committed { visible: true, .. }
-    ));
-    let root = sources.join("capture");
-    let prep = generation::prepare(&root, &authority(), &binding(), 1, &c, &[&a, &b]).await?;
-    prep.publish().await?;
-    for node in [&c, &a, &b] {
-        node.raft.shutdown().await?;
-    }
-    Ok(writer
-        .stage_prefix(&root, prep.digest(), &authority(), &binding(), 1)
-        .await?)
-}
 
 // Remove write permission on the scratch parent as soon as private staging
 // exists. The replica files remain accessible until the final cleanup.
@@ -89,7 +55,8 @@ async fn cleanup_failure_rejects_prefix_publication() -> anyhow::Result<()> {
         Limits::default(),
         CreateCapability::AtomicCreateVerified,
     )?;
-    let staged = stage(&writer, sources.path()).await?;
+    let staged =
+        super::remote_prefix_generation_tests::stage_vertex_prefix(&writer, sources.path()).await?;
     let parent = tempfile::tempdir()?;
     assert_cleanup_denied(parent.path(), staged.publish(parent.path())).await?;
     let digest = Output::<Sha256>::from(staged.receipt().local_sha256);
@@ -116,7 +83,8 @@ async fn cleanup_failure_after_restore_leaves_verified_offline_destination() -> 
         Limits::default(),
         CreateCapability::AtomicCreateVerified,
     )?;
-    let staged = stage(&writer, sources.path()).await?;
+    let staged =
+        super::remote_prefix_generation_tests::stage_vertex_prefix(&writer, sources.path()).await?;
     let scratch = tempfile::tempdir()?;
     staged.publish(scratch.path()).await?;
     let reader = CheckpointReader::new(backend, "cleanup".into(), Limits::default())?;

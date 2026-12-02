@@ -265,6 +265,31 @@ Checkpoint IDs are `d2-<local-sha256>-<decimal-group>`, coordinator first and
 then members in cohort order. The outer digest is SHA-256 of the exact envelope
 bytes. Existing single-replica objects and local generation formats are unchanged.
 
+### Selecting a graph and dataset generation
+
+For a graph-qualified D2 prefix, call `with_graph_prefix(GraphPrefixScope {
+graph_id, generation })` on the publisher and independently on the reader, then
+use the stage, publish, verify and restore calls above. Take both nonzero IDs
+from the host's trusted dataset configuration. The producer must verify the
+association between that configuration and the local capture. The reader uses
+the intended recovery target as its identity source. Retain the receipt outside
+the backup together with those IDs, the expected cut and backend location.
+
+The create-only outer record lives at
+`<prefix>/graph-d2-prefixes/<graph-id>/<generation>/<local-sha256>/generation.json`.
+The two IDs are unsigned decimal. Its format tag is `graph-d2-prefix-transport-v1`,
+with `scope` containing the IDs and `record` containing `local_record` and
+`replicas`. The existing envelope digest covers this whole object. Restoring
+checks both its digest and the embedded scope before downloading members or
+reserving the offline destination. Physical manifest and chunk objects are
+reused across scopes when the inputs match.
+
+Existing unscoped receipts use their original namespace and wire format.
+To adopt graph-bound restore, republish the verified local capture with the
+intended scope and retain the new receipt. The offline D2 snapshot remains
+identified by its producer digest and cut. Live graph activation and verification
+of an operator's original graph-to-cohort assignment remain separate steps.
+
 Each stage, publication, verification or restore call gets one configured timeout. Each
 uses at most 65 groups (the coordinator and up to 64 members), one transfer at a
 time. File count and logical payload bytes are charged across the whole cohort.

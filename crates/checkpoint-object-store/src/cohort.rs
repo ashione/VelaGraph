@@ -9,9 +9,8 @@ use d2_raft::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{digest::Output, Sha256};
-use std::path::Path;
+use std::{num::NonZeroU64, path::Path};
 
-const FORMAT: &str = "d2-prefix-transport-v1";
 const MAX_ENVELOPE: usize = 256 * 1024;
 
 /// Store outside the backup with the backend, prefix and intended cut before
@@ -23,12 +22,31 @@ pub struct PrefixReceipt {
     pub envelope_sha256: String,
 }
 
+/// Trusted operator selection of one graph and dataset generation for D2 prefix transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPrefixScope {
+    pub graph_id: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
-    format: String,
+struct PrefixRecord {
     local_record: String,
     replicas: Vec<Receipt>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "format", deny_unknown_fields)]
+enum Envelope {
+    #[serde(rename = "d2-prefix-transport-v1")]
+    Legacy(PrefixRecord),
+    #[serde(rename = "graph-d2-prefix-transport-v1")]
+    Graph {
+        scope: GraphPrefixScope,
+        record: PrefixRecord,
+    },
 }
 
 /// Uploaded replicas awaiting final readback, semantic validation and publication.
@@ -51,12 +69,24 @@ fn replica_id(local: &str, shard: u64) -> String {
 }
 
 impl CheckpointStore {
+    /// Bind D2 prefix publication to the configured dataset. Physical blobs remain shared.
+    pub fn with_graph_prefix(mut self, scope: GraphPrefixScope) -> Self {
+        self.graph_prefix = Some(scope);
+        self
+    }
+
     fn prefix_key(&self, digest: [u8; 32]) -> ObjectPath {
-        ObjectPath::from(format!(
-            "{}/d2-prefixes/{}/generation.json",
-            self.prefix,
-            digest_hex(digest)
-        ))
+        let digest = digest_hex(digest);
+        match self.graph_prefix {
+            Some(scope) => ObjectPath::from(format!(
+                "{}/graph-d2-prefixes/{}/{}/{digest}/generation.json",
+                self.prefix, scope.graph_id, scope.generation
+            )),
+            None => ObjectPath::from(format!(
+                "{}/d2-prefixes/{digest}/generation.json",
+                self.prefix
+            )),
+        }
     }
 
     /// Reopen a published local generation selected by its trusted producer
@@ -88,10 +118,13 @@ impl CheckpointStore {
                 replicas.push(receipt);
             }
             let record = std::str::from_utf8(selection.as_bytes()).map_err(invalid_prefix)?;
-            let envelope = serde_json::to_vec(&Envelope {
-                format: FORMAT.into(),
+            let record = PrefixRecord {
                 local_record: record.to_owned(),
                 replicas: replicas.clone(),
+            };
+            let envelope = serde_json::to_vec(&match self.graph_prefix {
+                Some(scope) => Envelope::Graph { scope, record },
+                None => Envelope::Legacy(record),
             })?;
             if envelope.len() > MAX_ENVELOPE.min(self.limits.manifest_bytes) {
                 return Err(Error::Limit);
@@ -202,6 +235,12 @@ impl StagedPrefix<'_> {
 }
 
 impl CheckpointReader {
+    /// Require the configured graph and generation when verifying or restoring a D2 prefix.
+    pub fn with_graph_prefix(mut self, scope: GraphPrefixScope) -> Self {
+        self.inner = self.inner.with_graph_prefix(scope);
+        self
+    }
+
     /// Verify an explicit receipt on a read-only backend. Every required
     /// manifest and chunk is fetched and the staged D2 state is reopened.
     /// Scratch is private to this call and successful verification grants no pin.
@@ -302,18 +341,61 @@ impl CheckpointReader {
         if hash(&bytes) != receipt.envelope_sha256 {
             return Err(Error::Integrity("generation envelope".into()));
         }
-        let envelope: Envelope = serde_json::from_slice(&bytes)?;
-        if envelope.format != FORMAT {
-            return Err(Error::Invalid("generation envelope format".into()));
-        }
+        let record = match (
+            self.inner.graph_prefix,
+            serde_json::from_slice::<Envelope>(&bytes)?,
+        ) {
+            (None, Envelope::Legacy(record)) => record,
+            (Some(expected), Envelope::Graph { scope, record }) if scope == expected => record,
+            _ => {
+                return Err(Error::Invalid(
+                    "D2 prefix graph or generation mismatch".into(),
+                ))
+            }
+        };
         let selection = SelectedManifest::decode(
-            envelope.local_record.into_bytes(),
+            record.local_record.into_bytes(),
             receipt.local_sha256,
             authority,
             cohort,
             version,
         )
         .map_err(invalid_prefix)?;
-        Ok((selection, envelope.replicas))
+        Ok((selection, record.replicas))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_envelope_wire_formats() {
+        // This fixture pins the outer wire bytes only. Local D2 records and replicas
+        // are semantically validated during stage, verify and restore.
+        let record = || PrefixRecord {
+            local_record: "{}".into(),
+            replicas: vec![],
+        };
+        let legacy = r#"{"format":"d2-prefix-transport-v1","local_record":"{}","replicas":[]}"#;
+        let scoped = r#"{"format":"graph-d2-prefix-transport-v1","scope":{"graph_id":2,"generation":7},"record":{"local_record":"{}","replicas":[]}}"#;
+        let scope = GraphPrefixScope {
+            graph_id: NonZeroU64::new(2).unwrap(),
+            generation: NonZeroU64::new(7).unwrap(),
+        };
+        for (envelope, expected) in [
+            (Envelope::Legacy(record()), legacy),
+            (
+                Envelope::Graph {
+                    scope,
+                    record: record(),
+                },
+                scoped,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&envelope).unwrap(), expected);
+            let decoded: Envelope = serde_json::from_str(expected).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), expected);
+        }
     }
 }
