@@ -191,6 +191,24 @@ impl<S: StorageNode> GraphRecordStore<S> {
     /// Validate and prepare this mutation without writing it.
     /// Retain the returned value for retry after an uncertain commit outcome.
     pub fn prepare_create_vertex(&self, vertex: &Vertex) -> Result<PreparedGraphMutation> {
+        self.prepare_vertex_insert(vertex, None)
+    }
+
+    /// Prepare a create with a caller-supplied D1 request ID. Exact retries
+    /// must retain the returned mutation, including its original sequence.
+    pub fn prepare_create_vertex_with_id(
+        &self,
+        vertex: &Vertex,
+        request_id: RequestId,
+    ) -> Result<PreparedGraphMutation> {
+        self.prepare_vertex_insert(vertex, Some(request_id))
+    }
+
+    fn prepare_vertex_insert(
+        &self,
+        vertex: &Vertex,
+        request_id: Option<RequestId>,
+    ) -> Result<PreparedGraphMutation> {
         validate_vertex(vertex)?;
         let view = self.storage_view()?;
         if self.get_vertex_in(&view, vertex.id)?.is_some() {
@@ -200,6 +218,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
         self.prepare_write(
             &view,
             vec![WriteOp::put(vertex_key(self.partition, vertex.id), encoded)],
+            request_id,
         )
     }
 
@@ -222,6 +241,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
         self.prepare_write(
             &view,
             vec![WriteOp::put(vertex_key(self.partition, vertex.id), encoded)],
+            None,
         )
     }
 
@@ -251,7 +271,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
             self.delete_edge_ops(edge, &mut operations);
         }
         operations.push(WriteOp::delete(vertex_key(self.partition, id)));
-        self.prepare_write(&view, operations)
+        self.prepare_write(&view, operations, None)
     }
 
     pub fn get_edge(&self, id: u64) -> Result<Option<Edge>> {
@@ -279,7 +299,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
                 return Err(Error::EdgeEndpointNotFound(endpoint));
             }
         }
-        self.prepare_write(&view, self.put_edge_ops(edge)?)
+        self.prepare_write(&view, self.put_edge_ops(edge)?, None)
     }
 
     /// Replace an existing edge and its adjacency entries atomically.
@@ -342,7 +362,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
             operations.push(WriteOp::delete(old_in));
         }
         operations.push(WriteOp::put(new_in, Vec::new()));
-        self.prepare_write(&view, operations)
+        self.prepare_write(&view, operations, None)
     }
 
     /// Delete an edge and both adjacency entries atomically.
@@ -361,7 +381,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
             .ok_or(Error::EdgeNotFound(id))?;
         let mut operations = Vec::new();
         self.delete_edge_ops(&edge, &mut operations);
-        self.prepare_write(&view, operations)
+        self.prepare_write(&view, operations, None)
     }
 
     /// Read outgoing edges, optionally filtered by label, ordered by edge id.
@@ -511,6 +531,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
         &self,
         view: &ReadView,
         operations: Vec<WriteOp>,
+        request_id: Option<RequestId>,
     ) -> Result<PreparedGraphMutation> {
         if operations.len() > MAX_GRAPH_BATCH_OPERATIONS {
             return Err(Error::TransactionTooLarge(format!(
@@ -520,10 +541,15 @@ impl<S: StorageNode> GraphRecordStore<S> {
         }
         // Sequence-derived ids conflate independent writers from the same view,
         // including two identical creates. Use a distinct identity per attempt.
-        let mut request_id = [0_u8; 16];
-        getrandom::fill(&mut request_id).map_err(|error| {
-            StorageNodeError::Storage(format!("request id entropy unavailable: {error}"))
-        })?;
+        let request_id = if let Some(id) = request_id {
+            id
+        } else {
+            let mut request_id = [0_u8; 16];
+            getrandom::fill(&mut request_id).map_err(|error| {
+                StorageNodeError::Storage(format!("request id entropy unavailable: {error}"))
+            })?;
+            request_id
+        };
         Ok(PreparedGraphMutation {
             request: WriteRequest {
                 shard: self.shard,
