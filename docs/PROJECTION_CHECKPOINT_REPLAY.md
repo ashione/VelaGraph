@@ -66,6 +66,28 @@ sample cannot lower the position required for admission. Reopening the database
 requires a new authoritative sample. A permanent gap in
 retained history requires a newer complete baseline.
 
+## Checking visibility of a submitted source event
+
+After full-roster admission, `ServingProjection::queryable_position(part, control)`
+returns the inclusive applied source position and the queryable version of that
+pair/view from one RocksDB snapshot. A source watermark ahead of replay never
+advances the reported position. Sparse offsets and nonempty baseline builds can
+give the source offset and the projection version different numeric values.
+
+For a submitted event, pass its original `Position` to
+`point_at_least(position, time, id, control)`. The call returns `Ok(None)` while
+the applied cursor is below the requested offset. Once it is covered, the call
+reads the row at the exact version sampled with that cursor. A missing or
+deleted row gives `Ok(Some(PointRead { version, ids: None }))`. An unknown
+partition or different source incarnation is an error. The caller may poll
+again under its execution budget.
+
+These values belong to one admitted replica, source incarnation and partition
+of the selected checkpoint lineage. The host selects the dataset and
+generation. Independently rebuilt projections may reuse version numbers.
+A graph-wide generation or distributed queryable version requires a separate
+publication contract.
+
 ## Storage and validation
 
 Replay-managed databases use projection format byte 2, retaining the original

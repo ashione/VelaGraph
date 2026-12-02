@@ -174,8 +174,36 @@ async fn checkpoint_catch_up_live_reads_and_restart() {
         );
         let first_page = ready.scan_row_ids(A, None, 2, &control).unwrap();
         log.append(A, 1220, 10, Some(vec![44]));
+        let minimum = pos(A, 1220);
+        assert_eq!(
+            ready.queryable_position(A, &control).unwrap(),
+            QueryablePosition {
+                applied: pos(A, 1209),
+                version: 10,
+            }
+        );
+        assert!(ready
+            .point_at_least(minimum, 5, 10, &control)
+            .unwrap()
+            .is_none());
+        let other_source = Partition {
+            source: [99; 16],
+            ..A
+        };
+        assert!(ready
+            .point_at_least(pos(other_source, 1), 5, 10, &control)
+            .is_err());
         assert!(replica.poll(A, &mut log, &control).unwrap());
-        assert_eq!(ready.point(A, 5, 10, &control).unwrap().ids, Some(vec![44]));
+        let hit = ready
+            .point_at_least(minimum, 5, 10, &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.version, hit.ids), (11, Some(vec![44])));
+        let deleted = ready
+            .point_at_least(pos(A, 1209), 5, 51, &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!((deleted.version, deleted.ids), (11, None));
         assert_eq!(
             ready
                 .scan_row_ids(A, first_page.next, 2, &control)
@@ -203,7 +231,20 @@ async fn checkpoint_catch_up_live_reads_and_restart() {
             .unwrap(),
         before
     );
-    assert_eq!(reopened.position(A).unwrap().offset, 1220);
+    let resumed = reopened.admit(&mut log, &control).unwrap().unwrap();
+    assert_eq!(
+        resumed.queryable_position(A, &control).unwrap(),
+        QueryablePosition {
+            applied: pos(A, 1220),
+            version: 11,
+        }
+    );
+    assert_eq!(
+        resumed
+            .point_at_least(pos(A, 1220), 5, 10, &control)
+            .unwrap(),
+        Some(before)
+    );
     // A second replica starts from the original receipt after live writes.
     // It must see the original cut and converge using a different replay batch size.
     let second = path.join("second-replica");

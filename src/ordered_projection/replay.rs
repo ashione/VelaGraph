@@ -33,6 +33,13 @@ pub struct Position {
     pub offset: u64,
 }
 
+/// Source position and queryable partition version observed on one serving snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct QueryablePosition {
+    pub applied: Position,
+    pub version: u64,
+}
+
 /// One immutable log event. Explicit predecessor offsets permit sparse source sequences.
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -327,6 +334,56 @@ pub struct ServingProjection<'a> {
     replica: &'a ReplayReplica,
 }
 impl ServingProjection<'_> {
+    /// Sample both the applied source position and the queryable head of this partition.
+    pub fn queryable_position(
+        &self,
+        part: Partition,
+        control: &ExecutionControl,
+    ) -> Result<QueryablePosition> {
+        self.position_snapshot(part, control)
+            .map(|(_, status)| status)
+    }
+
+    fn position_snapshot(
+        &self,
+        part: Partition,
+        control: &ExecutionControl,
+    ) -> Result<(Snapshot<'_>, QueryablePosition)> {
+        control.check()?;
+        let cut = bound(&self.replica.cuts, part)?;
+        let snapshot = self.replica.store.db.snapshot();
+        let applied = self.replica.position_in(&snapshot, cut)?;
+        let version = head(&snapshot, part.pair, part.view)?;
+        control.check()?;
+        Ok((snapshot, QueryablePosition { applied, version }))
+    }
+
+    /// Return None if this admitted partition has not yet applied the source position.
+    /// A successful read uses the exact partition version sampled with the cursor.
+    pub fn point_at_least(
+        &self,
+        minimum: Position,
+        time: i64,
+        id: u64,
+        control: &ExecutionControl,
+    ) -> Result<Option<PointRead>> {
+        let part = minimum.partition;
+        let (snapshot, status) = self.position_snapshot(part, control)?;
+        if status.applied.offset < minimum.offset {
+            return Ok(None);
+        }
+        point_at_version(
+            &snapshot,
+            part.pair,
+            part.view,
+            status.version,
+            time,
+            id,
+            control,
+        )
+        .map(Some)
+    }
+
     /// Read the latest atomically published state for an admitted partition.
     pub fn point(
         &self,
