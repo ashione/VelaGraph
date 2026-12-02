@@ -9,6 +9,15 @@ use velagraph::{RequestId, Vertex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GraphId(pub NonZeroU64);
 
+/// Host-assigned incarnation of one graph's dataset. Stable across directory restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphGeneration(pub NonZeroU64);
+
+impl GraphGeneration {
+    /// Generation assigned by the original single-generation directory constructor.
+    pub const INITIAL: Self = Self(NonZeroU64::MIN);
+}
+
 /// Immutable v1 partitioning contract for a graph populated with this layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VertexPartitionsV1(u32);
@@ -27,17 +36,25 @@ impl VertexPartitionsV1 {
     }
 }
 
-/// In-memory exact retry for a vertex create in a particular graph and layout.
+/// In-memory exact retry for a vertex create in one graph generation and layout.
 #[derive(Debug, Clone)]
 pub struct GraphPreparedVertexCreate {
     graph: GraphId,
+    generation: GraphGeneration,
     layout: VertexPartitionsV1,
     mutation: RoutedPreparedMutation,
 }
 
+/// Active dataset, partitioning contract and static routing configuration for one graph.
+pub struct GraphRoute {
+    pub generation: GraphGeneration,
+    pub layout: VertexPartitionsV1,
+    pub resolver: RouteResolver,
+}
+
 /// A fixed directory supplied by a trusted host, outside the on-disk CAT1 format.
 pub struct GraphDirectory {
-    graphs: BTreeMap<GraphId, (VertexPartitionsV1, RouteResolver)>,
+    graphs: BTreeMap<GraphId, GraphRoute>,
 }
 
 impl GraphDirectory {
@@ -46,17 +63,35 @@ impl GraphDirectory {
 
     /// Consume the complete configuration before exposing any entries to readers.
     pub fn new(graphs: Vec<(GraphId, VertexPartitionsV1, RouteResolver)>) -> Result<Self> {
-        if graphs.is_empty() || graphs.len() > Self::MAX_GRAPHS {
+        Self::build(graphs.into_iter().map(|(graph, layout, resolver)| {
+            (
+                graph,
+                GraphRoute {
+                    generation: GraphGeneration::INITIAL,
+                    layout,
+                    resolver,
+                },
+            )
+        }))
+    }
+
+    /// Reconstruct a directory from the host's active per-graph generations.
+    pub fn with_generations(graphs: Vec<(GraphId, GraphRoute)>) -> Result<Self> {
+        Self::build(graphs.into_iter())
+    }
+
+    fn build(graphs: impl ExactSizeIterator<Item = (GraphId, GraphRoute)>) -> Result<Self> {
+        if graphs.len() == 0 || graphs.len() > Self::MAX_GRAPHS {
             return Err(RouteError::InvalidArgument("graph directory size"));
         }
         let mut routes = BTreeMap::new();
         let mut owners = BTreeMap::new();
-        for (graph, layout, resolver) in graphs {
+        for (graph, route) in graphs {
             if routes.contains_key(&graph) {
                 return Err(RouteError::InvalidArgument("duplicate graph ID"));
             }
-            let groups = std::iter::once(resolver.metadata.group)
-                .chain(resolver.replicas.keys().map(|&(group, _)| group));
+            let groups = std::iter::once(route.resolver.metadata.group)
+                .chain(route.resolver.replicas.keys().map(|&(group, _)| group));
             for group in groups {
                 if owners
                     .insert(group, graph)
@@ -65,12 +100,12 @@ impl GraphDirectory {
                     return Err(RouteError::InvalidArgument("Raft group shared by graphs"));
                 }
             }
-            routes.insert(graph, (layout, resolver));
+            routes.insert(graph, route);
         }
         Ok(Self { graphs: routes })
     }
 
-    fn entry(&self, graph: GraphId) -> Result<&(VertexPartitionsV1, RouteResolver)> {
+    fn entry(&self, graph: GraphId) -> Result<&GraphRoute> {
         self.graphs
             .get(&graph)
             .ok_or(RouteError::UnknownGraph(graph))
@@ -84,15 +119,18 @@ impl GraphDirectory {
         request_id: RequestId,
         timeout: Duration,
     ) -> Result<GraphPreparedVertexCreate> {
-        let (layout, resolver) = self.entry(graph)?;
-        let view = resolver.read_view(layout.partition(vertex.id), timeout)?;
+        let route = self.entry(graph)?;
+        let view = route
+            .resolver
+            .read_view(route.layout.partition(vertex.id), timeout)?;
         let mutation = view.prepared(
             view.graph()
                 .prepare_create_vertex_with_id(vertex, request_id)?,
         )?;
         Ok(GraphPreparedVertexCreate {
             graph,
-            layout: *layout,
+            generation: route.generation,
+            layout: route.layout,
             mutation,
         })
     }
@@ -104,11 +142,14 @@ impl GraphDirectory {
         prepared: &GraphPreparedVertexCreate,
         timeout: Duration,
     ) -> Result<()> {
-        let (layout, resolver) = self.entry(graph)?;
-        if graph != prepared.graph || *layout != prepared.layout {
+        let route = self.entry(graph)?;
+        if graph != prepared.graph
+            || route.generation != prepared.generation
+            || route.layout != prepared.layout
+        {
             return Err(RouteError::PlacementMismatch);
         }
-        resolver.commit_prepared(&prepared.mutation, timeout)
+        route.resolver.commit_prepared(&prepared.mutation, timeout)
     }
 
     /// Return the selected shard's sequence and point result from the same pinned view.
@@ -130,7 +171,9 @@ impl GraphDirectory {
         vertex: u64,
         timeout: Duration,
     ) -> Result<RoutedReadView> {
-        let (layout, resolver) = self.entry(graph)?;
-        resolver.read_view(layout.partition(vertex), timeout)
+        let route = self.entry(graph)?;
+        route
+            .resolver
+            .read_view(route.layout.partition(vertex), timeout)
     }
 }

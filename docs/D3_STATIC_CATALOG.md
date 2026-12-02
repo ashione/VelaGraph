@@ -43,6 +43,24 @@ metadata or data group ID shared across graphs. Replica IDs, logical partition
 IDs and vertex IDs may repeat across graphs. The host must keep the same graph
 identity and layout when reconstructing this in-memory configuration.
 
+A `GraphGeneration` is a nonzero, host-assigned identity for one dataset of a
+graph. The original `GraphDirectory::new` assigns generation 1 to every entry.
+For a static cutover, the host constructs a new directory with
+`GraphDirectory::with_generations`. Keep the same GraphId for a shadow rebuild,
+assign it a fresh generation and supply the rebuilt resolver. Preserve the
+generation, layout and resolver for each untouched graph. A normal restart of
+the same dataset must reuse its configured generation. Never reassign a retired
+generation to a different dataset, including on rollback. Replica elections,
+shard epoch changes and ordinary writes do not advance the graph generation.
+
+The replacement directory routes fresh lookups to the configured dataset.
+Pinned views retain their original snapshot and deadline. A vertex-create
+preparation from a different generation is rejected even if both configurations
+name the same physical groups. The host owns durable configuration, verification
+of the shadow dataset and the handoff between directories. It must drain old
+writers before exposing a replacement. A still-running old directory continues
+to serve its original configuration.
+
 For a graph populated under v1 with a fixed count of 1–1024 logical partitions,
 `read_view_for_vertex(graph, vertex, timeout)` selects partition
 `1 + (vertex % count)` using unsigned 64-bit arithmetic. It invokes the normal
@@ -68,8 +86,8 @@ The [opt-in gRPC listener](PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads
 The in-process directory also supports vertex creation. Call
 `prepare_create_vertex(graph, vertex, request_id, timeout)` and retain its
 opaque result. Call `commit_create_vertex(graph, &prepared, timeout)` for the
-first submission and each exact retry. The directory checks the graph ID and
-layout, then the resolver rechecks the original metadata identity and placement.
+first submission and each exact retry. The directory checks the graph ID,
+generation and layout, then the resolver rechecks the original metadata identity and placement.
 Each graph owns independent D1 dedup state, so two graphs can create the same
 vertex with the same request ID and different payloads. Within a data shard,
 reuse of an ID with different request bytes is an idempotency conflict.
