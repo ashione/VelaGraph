@@ -719,7 +719,10 @@ impl RoutedReadView {
         self.finished(self.graph().execute_gremlin(query)?)
     }
     pub fn get_vertex(&self, id: u64) -> Result<Option<Vertex>> {
-        self.finished(self.graph().get_vertex(id)?)
+        let vertex = velagraph::read_vertex_record(self.partition, id, |key| {
+            self.pinned.get(key, &self.pinned.view)
+        })?;
+        self.finished(vertex)
     }
     pub fn get_edge(&self, id: u64) -> Result<Option<Edge>> {
         self.finished(self.graph().get_edge(id)?)

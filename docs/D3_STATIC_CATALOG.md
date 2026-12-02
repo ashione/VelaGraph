@@ -50,6 +50,10 @@ D3 resolver for a fresh quorum-verified placement and opens the pinned data
 view under the caller's deadline. An unknown graph or unregistered target
 partition is an error. Colocated partitions retain independent graph key
 prefixes. Graph operations on the returned D3 view select its logical partition.
+A vertex point lookup validates the retained view's shard and epoch once at the
+data adapter before reading the value. On a remote data replica this costs one
+metadata RPC for either a hit or a miss. Opening the view still performs the
+catalog and data quorum reads described below.
 A raw D1 range scan addresses its shard.
 A scan cursor resumes on its original view or a clone. Another graph's view
 rejects it. A view's sequence identifies one shard snapshot.

@@ -292,7 +292,7 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn directory_reports_storage_and_request_deadlines_to_the_client() -> anyhow::Result<()> {
+async fn directory_remote_point_reads_check_epoch_and_report_deadlines() -> anyhow::Result<()> {
     let _gate = TEST_GATE.lock().await;
     let f = Fixture::new().await;
     let gateway = f.gateway().await;
@@ -344,12 +344,28 @@ async fn directory_reports_storage_and_request_deadlines_to_the_client() -> anyh
         vertex_id: Some(0),
         timeout_millis,
     };
-    assert!(client
-        .get_vertex(request(4000))
-        .await?
-        .into_inner()
-        .vertex
-        .is_some());
+    let mut checks = Vec::new();
+    for (id, expected) in [(0, Some(0)), (1, None)] {
+        let before = data_service.metadata_requests();
+        let result = client
+            .get_vertex(DirectoryVertexRequest {
+                vertex_id: Some(id),
+                ..request(4000)
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            (result.graph_id, result.vertex_id, result.shard_sequence),
+            (1, id, 1)
+        );
+        assert_eq!(result.vertex.map(|v| v.id), expected);
+        checks.push(data_service.metadata_requests() - before);
+    }
+    assert_eq!(
+        checks,
+        [1, 1],
+        "data-node metadata RPCs for a hit and a miss"
+    );
     // Holding the metadata state prevents the snapshot read from completing.
     // First the storage node's own budget expires, then the caller's shorter one.
     let paused = meta.state_machine.pause_state().await;

@@ -79,6 +79,8 @@ pub(super) struct Sessions {
     bytes: Arc<Semaphore>,
     pages: AtomicU64,
     expired: AtomicU64,
+    #[cfg(test)]
+    pub(super) metadata_requests: AtomicU64,
 }
 fn token() -> Result<[u8; 16], RemoteError> {
     let mut value = [0; 16];
@@ -101,6 +103,8 @@ impl Sessions {
             bytes: Arc::new(Semaphore::new(MAX_RETAINED_BYTES)),
             pages: AtomicU64::new(0),
             expired: AtomicU64::new(0),
+            #[cfg(test)]
+            metadata_requests: AtomicU64::new(0),
         })
     }
     pub(super) fn expire(&self) {
