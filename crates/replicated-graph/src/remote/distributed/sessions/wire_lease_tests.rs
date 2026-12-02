@@ -277,10 +277,17 @@ async fn queued_observed_open_expires_while_the_only_stream_is_occupied() {
             .unwrap();
         let (first_request, _held_response) = connection.accept().await.unwrap().unwrap();
         assert_eq!(first_request.uri().path(), OPEN_PATH);
-        // Drive the peer while its only response stream is occupied.
+        // The first request can arrive before the client has processed our
+        // initial SETTINGS. A round trip on this connection puts the advertised
+        // one-stream limit ahead of the second Open without releasing the first.
+        let mut ping = connection.ping_pong().unwrap();
+        tokio::select! {
+            pong = ping.ping(h2::Ping::opaque()) => { pong.unwrap(); }
+            extra = connection.accept() => panic!("unexpected stream before PONG: {}", extra.is_some()),
+        }
         tokio::select! {
             result = client.open(7, Duration::from_millis(250)) => {
-                assert!(matches!(result, Err(RemoteError::Timeout { request_id: None })));
+                assert!(matches!(result, Err(RemoteError::Timeout { request_id: None })), "{result:?}");
             }
             extra = connection.accept() => panic!("unexpected stream before release: {}", extra.is_some()),
         }
