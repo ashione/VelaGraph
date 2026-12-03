@@ -2,8 +2,11 @@
 
 The loopback service exposes `velagraph.public.managed.v1.WriteService`
 (Submit, Status, Abort), `QueryService` (Open, Fetch, Close),
-`GraphService` (Execute), `FixedSessionService` (Open, Read, Traverse, Page, Close), and
-`ManagedQueryJobService` (Start, Get, Renew, Fetch, Cancel). The schema is
+`GraphService` (Execute), `FixedSessionService` (Open, Read, Traverse, Page, Close),
+`ManagedQueryJobService` (Start, Get, Renew, Fetch, Cancel), and
+[`ReadinessService` (Check)](FIXED_READ_READINESS.md#grpc). An embedding host
+can also enable [`DirectoryService` (GetVertex)](#graph-qualified-d3-point-reads).
+The schema is
 [`public_managed.proto`](../crates/replicated-graph/proto/public_managed.proto);
 generated Rust clients and messages are exported at
 `replicated_graph::managed_gateway::public_proto`. This is an experimental
@@ -216,8 +219,8 @@ actual exact-commit results; source presence is not a pass.
 Global checkpoint restoration, multi-replica failover, multi-host throughput,
 authentication, browser-origin protection and stable final HTTP v1 remain out of
 scope. Loopback is not an authorization boundary. Those capabilities are not implied by shipping this experimental slice. The
-finite [v0.0.1 release gates](RELEASE_PLAN.md), including clean startup and exact
-CI/acceptance evidence, still need to be evaluated separately.
+[v0.0.1 source prerelease](https://github.com/ashione/VelaGraph/releases/tag/v0.0.1)
+records its released scope. The [release plan](RELEASE_PLAN.md) tracks later gates.
 
 ## Managed query jobs
 

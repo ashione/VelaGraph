@@ -111,9 +111,9 @@ query READY, live cutover or complete graph recovery acceptance.
 - Keep [#193](https://github.com/ashione/VelaGraph/issues/193)'s local offline
   restore guard until separately proven safe live recovery exists. Global backup
   does not automatically satisfy that local issue or authorize rejoin.
-  [#124](https://github.com/ashione/VelaGraph/issues/124)'s unresolved purge/install
-  prerequisite remains an independent blocker wherever required; this plan
-  neither implements nor bypasses it.
+  The [Raft purge fence](D2_CONSENSUS.md) validates durable state publication
+  before deleting a log prefix. Qualifying its wait budget under load remains
+  part of [#124](https://github.com/ashione/VelaGraph/issues/124).
 - State RPO, durability ACK, supported upgrade/recovery modes and remaining
   failure restrictions. A periodic remote checkpoint is not zero-RPO remote
   write durability, object-store authority or a disposable local cache.

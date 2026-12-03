@@ -2,8 +2,9 @@
 
 ## Raft peer transport update
 
-Process-node Raft now uses typed gRPC v1 (Vote/Append/InstallSnapshot), not newline JSON.
-The independent driver control port is still JSON/TCP. See [wire contract and upgrade constraints](../../docs/RAFT_GRPC.md).
+Process nodes use separate typed gRPC services for
+[Raft peers](../../docs/RAFT_GRPC.md) (Vote, Append and InstallSnapshot) and
+[driver control](../../docs/CONTROL_GRPC.md) (`d2-ctl`).
 
 An openraft prototype for D2. It proves the consensus seam with a durable
 RocksDB log and an applied opaque key/value state machine shaped for D1 batches.
@@ -29,7 +30,7 @@ persistence, upgrade limits, and the deliberately bounded no-eviction retry budg
   the consensus layer never interprets D1 keys.
 - In-process `RaftNetworkFactory` dispatching RPCs directly to peer `Raft`
   handles for deterministic tests.
-- A TCP `RaftNetwork`/`RaftNetworkFactory` with newline-delimited JSON RPC, plus
+- A gRPC `RaftNetworkFactory` that reuses a channel per peer, plus
   `d2-node` (one node per process) and `d2-ctl` (driver).
 - A three-process integration test: real TCP sockets, node-startup bootstrap,
   replication, leader kill, re-election, a write on the new leader, and
@@ -55,12 +56,12 @@ persistence, upgrade limits, and the deliberately bounded no-eviction retry budg
 
 ## What is intentionally not implemented
 
-- The D1 graph `StorageNode` adapter and graph-schema records. The durable state
-  machine now accepts opaque D1 byte batches, but no graph kernel is wired to it
-  yet; `tests/cluster.rs` still uses the UTF-8 key/value smoke fixture.
+- Graph-schema interpretation inside Raft. The separate
+  [replicated graph adapter](../../docs/REPLICATED_GRAPH.md) exposes single-shard
+  graph/v1 CRUD through `GraphEngine::from_storage_node`.
 - Cross-shard transactions, routing, metadata, and failover orchestration (D3/D4).
-- A production transport: TCP has no TLS, authentication, backpressure or
-  connection pooling, and the control port is a test/operations helper.
+- Production TLS and authentication. The peer and control listeners have
+  bounded admission and deadlines for use on trusted development networks.
 - Multi-host deployment manifests or service discovery.
 - OS-crash/WAL fault injection. Reopen tests prove process-restart recovery, not
   power-loss behavior under every RocksDB option.
@@ -115,8 +116,9 @@ stable local filesystem storage for these directories and give every node a
 different one. The durable test uses temporary directories.
 
 `--bootstrap` calls the same `initialize_cluster`/`TcpNode::bootstrap` API a real
-startup coordinator should use; it waits for the initial quorum. Inspect and
-write through any control port:
+startup coordinator should use; it waits for the initial quorum. Check status
+on any control port, then direct the write to the reported leader. The example
+assumes node 1 is the leader.
 
 ```sh
 d2-ctl 127.0.0.1:8001 status
@@ -135,6 +137,6 @@ expose the ports on an untrusted network.
 ### TCP trust boundary
 
 TCP remains unauthenticated plaintext, including membership and write controls.
-Use only in a trusted isolated test environment. See the [version-0 framing,
+Use only in a trusted isolated test environment. See the [gRPC resource limits,
 admission, deadline, shutdown and uncertain-outcome contract](../../docs/D2_TCP_LIMITS.md).
 Resource limits do not make these endpoints production-secure.

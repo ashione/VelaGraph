@@ -23,7 +23,8 @@ assert "`ManagedQueryJobService` candidate" not in current
 
 jobs = roadmap.split("### Typed managed job lifecycle (#268)", 1)[1].split("###", 1)[0]
 assert "#271" in jobs and "#268 acceptance is complete" in jobs
-assert "do not resume" in jobs and "HTTP job parity remains open" in jobs
+assert "do not resume" in jobs
+assert "/preview1/jobs:*" in jobs and "PUBLIC_HTTP_PREVIEW.md#managed-asynchronous-jobs" in jobs
 checkpoint = roadmap.split("### D6a ", 1)[1].split("## 5.", 1)[0]
 for required in ("#194", "checkpoint-object-store", "RESTORED_OFFLINE_ONLY", "#193", "#191", "temporal"):
     assert required in checkpoint, f"missing checkpoint boundary: {required}"

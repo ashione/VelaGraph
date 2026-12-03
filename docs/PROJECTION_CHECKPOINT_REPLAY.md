@@ -104,8 +104,10 @@ A transport receipt covers one physical database, including all its projection
 partitions. Projection manifests use a dedicated namespace. Object retention,
 receipt distribution, source adapters, live polling and traffic routing belong
 to the host. The integration test runs a physical checkpoint through a local
-filesystem object store, applies changes from a deterministic partitioned log,
-compares query results, and reopens after process exit. Run it with:
+filesystem object store and applies changes from a deterministic partitioned log.
+It closes and reopens the replica in the same test process, redelivers an
+already applied event, and checks the durable source position, version and row.
+Run it with:
 
 ```sh
 cargo test --locked -p replicated-graph --test projection_bootstrap -- --nocapture

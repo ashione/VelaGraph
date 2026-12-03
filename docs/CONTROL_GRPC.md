@@ -20,7 +20,10 @@ records, checkpoint/recovery or the consensus algorithm.
 
 The transport dispatches the original control handlers:
 
-- `Status`: node, leader and applied/log position.
+- `Status`: node, reported leader, applied index and last log index. Current
+  nodes also return the local Raft term, role and 16-byte startup incarnation.
+  Clients must allow the observation or incarnation to be absent. See
+  [control status semantics](REMOTE_GRAPH.md#run).
 - `Read`: leader-barrier (linearizable) read; `Get`: local state-machine read,
   deliberately not a linearizable read.
 - `Write`: existing raw key/value test-driver write.

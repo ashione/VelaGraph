@@ -29,8 +29,8 @@ CI regenerates bindings before building and runs the Rust fixture with
 ## Graph-qualified point reads
 
 The Go interoperability job also starts a Rust gateway with an explicit D3
-graph directory. Its generated Go client reads vertex zero, verifies a miss
-in the same shard snapshot, and checks the status and typed error detail for
+graph directory. Its generated Go client reads vertex zero, verifies that a separate lookup misses at the same
+shard sequence, and checks the status and typed error detail for
 an unknown graph and for an omitted vertex ID.
 
 To run that fixture from the repository root with the binary built above:

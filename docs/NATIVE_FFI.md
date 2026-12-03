@@ -293,6 +293,8 @@ comparisons. See [initial JSON validation](NATIVE_FFI_VALIDATION.md) and the sub
 
 ## Ordered projection handles
 
-[Projection operations 8–10](ORDERED_PROJECTIONS.md) publish independent local
-versions and point-read ordered interval rows. Use a dedicated projection
-handle for this API.
+[Projection operations 8–12](ORDERED_PROJECTIONS.md) open a dedicated handle,
+publish a local view version, read an ordered row, page through row IDs and
+check membership for a batch of IDs. The membership operations select a
+publication version and preserve rows whose entries all fall outside a point
+read's effective time.
