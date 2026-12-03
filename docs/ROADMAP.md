@@ -39,7 +39,7 @@ source-only 实验预发布；不是预编译发行包或生产就绪承诺。�
 再原子切换版本；来源 offset 不等于 graph V。v0.0.5 的 [#353](https://github.com/ashione/VelaGraph/issues/353) 远程持久 ACK 与完整日志恢复闭包。
 保留 #124/#193 前置约束，不改变 offline-only、同版本及生产安全限制。
 
-本地有序投影支持[单物理库 checkpoint 恢复与逐分区增量追平](PROJECTION_CHECKPOINT_REPLAY.md)。[多物理库整套发布](https://github.com/ashione/VelaGraph/issues/432) 另行跟踪。
+本地有序投影支持[单物理库 checkpoint 恢复与逐分区增量追平](PROJECTION_CHECKPOINT_REPLAY.md)。启用 `projection-sets` 可按固定分区清单发布并恢复多个物理库。冷启动对比方法见同一文档，[跨环境基准](https://github.com/ashione/VelaGraph/issues/435) 继续跟踪。
 
 ## 历史状态核对（2026-11-15，main `ab94394`）
 

@@ -4,6 +4,8 @@
 #[cfg(feature = "d2-cohort")]
 pub mod cohort;
 mod projection;
+#[cfg(feature = "projection-sets")]
+pub mod projection_set;
 pub use projection::{ProjectionCheckpointReader, ProjectionCheckpointStore};
 
 use bytes::Bytes;
@@ -365,7 +367,7 @@ impl CheckpointStore {
             return Err(Error::Integrity("local physical manifest".into()));
         }
         let physical = validate_physical(self.layout, &original, &self.limits, budget)?;
-        self.upload_inventory(root, id, physical, Some(original))
+        self.upload_inventory(root, id, physical, Some(original), &mut BTreeSet::new())
             .await
     }
 
@@ -375,6 +377,7 @@ impl CheckpointStore {
         id: &str,
         mut physical: PhysicalManifest,
         original: Option<Vec<u8>>,
+        verified: &mut BTreeSet<String>,
     ) -> Result<Receipt> {
         for directory in self.layout.directories() {
             require_directory(&root.join(directory)).await?;
@@ -411,7 +414,13 @@ impl CheckpointStore {
                 }
                 hasher.update(&data);
                 let digest = hash(&data);
-                self.create_verified(&self.chunk_key(&digest), data).await?;
+                if !verified.contains(&digest) {
+                    self.create_verified(&self.chunk_key(&digest), data).await?;
+                    // Bound the optimization even when many manifests share one attempt.
+                    if verified.len() < self.limits.manifest_bytes / 64 {
+                        verified.insert(digest.clone());
+                    }
+                }
                 metadata_budget = metadata_budget.checked_add(128).ok_or(Error::Limit)?;
                 if metadata_budget > self.limits.manifest_bytes {
                     return Err(Error::Limit);

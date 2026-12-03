@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'crates/checkpoint-object-store/**'
+      - 'src/ordered_projection/replay.rs'
       - 'crates/d2-raft/**'
       - 'crates/replicated-graph/src/remote_prefix_generation_tests.rs'
       - 'Cargo.toml'
@@ -13,6 +14,7 @@ on:
     branches: [main]
     paths:
       - 'crates/checkpoint-object-store/**'
+      - 'src/ordered_projection/replay.rs'
       - 'crates/d2-raft/**'
       - 'crates/replicated-graph/src/remote_prefix_generation_tests.rs'
       - 'Cargo.toml'
@@ -102,6 +104,8 @@ jobs:
           cache-on-failure: false
       - name: Real DB in-memory transport test and compile S3 variant
         run: cargo test --locked -p d2-raft --test physical_checkpoint_s3
+      - name: Verify multi-database projection recovery and ordering
+        run: cargo test --locked -p checkpoint-object-store --features projection-sets --lib --test projection_sets
       - name: Check D2 checkpoint envelope wire formats
         run: cargo test --locked -p checkpoint-object-store --features d2-cohort --lib
       - name: Real S3 single-replica restore and two-shard generation verification

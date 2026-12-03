@@ -4,13 +4,13 @@ use super::*;
 /// Uses the same immutable chunks, size limits and verified publication protocol as
 /// the backup transport. Projection manifests have a separate namespace and format.
 pub struct ProjectionCheckpointStore {
-    reader: ProjectionCheckpointReader,
+    pub(super) reader: ProjectionCheckpointReader,
 }
 
 /// Verifies and restores projection bytes using only object GETs.
 #[derive(Clone)]
 pub struct ProjectionCheckpointReader {
-    inner: CheckpointStore,
+    pub(super) inner: CheckpointStore,
 }
 
 impl ProjectionCheckpointReader {
@@ -65,49 +65,61 @@ impl ProjectionCheckpointStore {
         safe_id(id)?;
         let store = &self.reader.inner;
         tokio::time::timeout(store.limits.timeout, async {
-            let dir = root.join("db");
-            require_directory(root).await?;
-            require_directory(&dir).await?;
-            let limits = &store.limits;
-            let mut budget = InventoryBudget::new(limits);
-            let mut files = Vec::new();
-            let mut entries = tokio::fs::read_dir(&dir).await?;
-            let mut metadata_size = 0usize;
-            while let Some(entry) = entries.next_entry().await? {
-                let filename = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| Error::Invalid("non-UTF8 database filename".into()))?;
-                safe_path(&filename)?;
-                let name = format!("db/{filename}");
-                metadata_size = metadata_size
-                    .checked_add(name.len() + 100)
-                    .ok_or(Error::Limit)?;
-                if metadata_size > limits.manifest_bytes {
-                    return Err(Error::Limit);
-                }
-                let path = entry.path();
-                require_file(&path).await?;
-                let size = tokio::fs::metadata(&path).await?.len();
-                budget.charge(std::iter::once(size))?;
-                files.push(PhysicalFile {
-                    name,
-                    size,
-                    sha256: String::new(),
-                });
-            }
-            files.sort_by(|a, b| a.name.cmp(&b.name));
-            if !files.iter().any(|file| file.name == "db/CURRENT") {
-                return Err(Error::Invalid("missing RocksDB CURRENT".into()));
-            }
-            let physical = PhysicalManifest {
-                format: Layout::Projection.format(),
-                files,
-            };
-            store.upload_inventory(root, id, physical, None).await
+            let physical = self
+                .member_inventory(root, &mut InventoryBudget::new(&store.limits))
+                .await?;
+            store
+                .upload_inventory(root, id, physical, None, &mut BTreeSet::new())
+                .await
         })
         .await
         .map_err(|_| Error::Deadline)?
+    }
+
+    pub(super) async fn member_inventory(
+        &self,
+        root: &Path,
+        budget: &mut InventoryBudget,
+    ) -> Result<PhysicalManifest> {
+        let store = &self.reader.inner;
+        let dir = root.join("db");
+        require_directory(root).await?;
+        require_directory(&dir).await?;
+        let limits = &store.limits;
+        let mut files = Vec::new();
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        let mut metadata_size = 0usize;
+        while let Some(entry) = entries.next_entry().await? {
+            let filename = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::Invalid("non-UTF8 database filename".into()))?;
+            safe_path(&filename)?;
+            let name = format!("db/{filename}");
+            metadata_size = metadata_size
+                .checked_add(name.len() + 100)
+                .ok_or(Error::Limit)?;
+            if metadata_size > limits.manifest_bytes {
+                return Err(Error::Limit);
+            }
+            let path = entry.path();
+            require_file(&path).await?;
+            let size = tokio::fs::metadata(&path).await?.len();
+            budget.charge(std::iter::once(size))?;
+            files.push(PhysicalFile {
+                name,
+                size,
+                sha256: String::new(),
+            });
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        if !files.iter().any(|file| file.name == "db/CURRENT") {
+            return Err(Error::Invalid("missing RocksDB CURRENT".into()));
+        }
+        Ok(PhysicalManifest {
+            format: Layout::Projection.format(),
+            files,
+        })
     }
 
     pub async fn verify(&self, receipt: &Receipt) -> Result<Verification> {
