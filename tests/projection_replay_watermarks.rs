@@ -174,3 +174,75 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
         }
     );
 }
+
+#[test]
+fn position_floor_is_scoped_to_the_original_build_across_cutover() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ExecutionControl::new(Default::default(), Duration::from_secs(60)).unwrap();
+    let floor = marks(10)[0];
+    let build = |name: &str, value| {
+        let mut builder = ReplayBuilder::create(&dir.path().join(name), &[floor], false).unwrap();
+        builder
+            .append(
+                FIRST,
+                &[RowChange::Set {
+                    id: 7,
+                    entries: vec![Entry {
+                        id: value,
+                        from: 0,
+                        to: 10,
+                    }],
+                }],
+                &control,
+            )
+            .unwrap();
+        builder.finish_partition(FIRST).unwrap();
+        builder
+    };
+    let old_copy = dir.path().join("old-copy");
+    build("old-build", 100).checkpoint(&old_copy).unwrap();
+    let new_copy = dir.path().join("new-copy");
+    build("new-build", 200).checkpoint(&new_copy).unwrap();
+
+    let original = ReplayReplica::open(&old_copy, false).unwrap();
+    let first = original
+        .admit(&mut Samples([vec![floor]].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    let pinned = first.lineage();
+    let old_status = first.queryable_position(FIRST, &control).unwrap();
+
+    let rebuilt = ReplayReplica::open(&new_copy, false).unwrap();
+    let next = rebuilt
+        .admit(&mut Samples([vec![floor]].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        next.queryable_position(FIRST, &control).unwrap(),
+        old_status
+    );
+    let read = |handle: &ServingProjection<'_>, lineage: &ProjectionLineage, minimum| {
+        handle.point_at_least_in_lineage(lineage, minimum, 3, 7, &control)
+    };
+    assert!(matches!(
+        read(&next, pinned, floor),
+        Err(velagraph::Error::InvalidTraversal(_))
+    ));
+    assert_eq!(
+        read(&next, next.lineage(), floor).unwrap().unwrap().ids,
+        Some(vec![200])
+    );
+    let future = Position {
+        offset: 11,
+        ..floor
+    };
+    assert!(matches!(
+        read(&next, pinned, future),
+        Err(velagraph::Error::InvalidTraversal(_))
+    ));
+    assert!(read(&next, next.lineage(), future).unwrap().is_none());
+    assert_eq!(
+        read(&first, pinned, floor).unwrap().unwrap().ids,
+        Some(vec![100])
+    );
+}

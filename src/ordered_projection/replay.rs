@@ -33,6 +33,11 @@ pub struct Position {
     pub offset: u64,
 }
 
+/// Opaque identity of the physical projection build, shared by its native checkpoint copies.
+/// Independent builds have different identities even when their source positions match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionLineage(Vec<u8>);
+
 /// Source position and queryable partition version observed on one serving snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct QueryablePosition {
@@ -174,6 +179,7 @@ impl ReplayBuilder {
 /// Restored writable replica. Opening or replaying does not grant a read handle.
 pub struct ReplayReplica {
     store: ProjectionStore,
+    lineage: ProjectionLineage,
     cuts: Catalog,
     // Indexed in the immutable catalog's key order, bounded by MAX_PARTITIONS.
     observed: Mutex<Arc<[u64]>>,
@@ -186,9 +192,14 @@ impl ReplayReplica {
         let store = ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, false)?;
         let cuts = read_catalog(&store.db)?;
         let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
+        let identity = store.db.get_db_identity()?;
+        if identity.is_empty() {
+            return Err(corrupt());
+        }
         Ok(Self {
             store,
             cuts,
+            lineage: ProjectionLineage(identity),
             observed,
             next_partition: AtomicUsize::new(0),
         })
@@ -363,6 +374,26 @@ pub struct ServingProjection<'a> {
     replica: &'a ReplayReplica,
 }
 impl ServingProjection<'_> {
+    /// Pin this identity when selecting a dataset, before submitting or retrying reads.
+    pub fn lineage(&self) -> &ProjectionLineage {
+        &self.replica.lineage
+    }
+
+    /// Check the caller's pinned build before testing its inclusive source position.
+    pub fn point_at_least_in_lineage(
+        &self,
+        expected: &ProjectionLineage,
+        minimum: Position,
+        time: i64,
+        id: u64,
+        control: &ExecutionControl,
+    ) -> Result<Option<PointRead>> {
+        if expected != self.lineage() {
+            return Err(invalid("projection checkpoint lineage differs"));
+        }
+        self.point_at_least(minimum, time, id, control)
+    }
+
     /// Sample both the applied source position and the queryable head of this partition.
     pub fn queryable_position(
         &self,

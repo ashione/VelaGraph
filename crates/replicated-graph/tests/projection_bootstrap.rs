@@ -212,12 +212,9 @@ async fn checkpoint_catch_up_live_reads_and_restart() {
             first_page.version
         );
     }
-    let before = replica
-        .admit(&mut log, &control)
-        .unwrap()
-        .unwrap()
-        .point(A, 5, 10, &control)
-        .unwrap();
+    let admitted = replica.admit(&mut log, &control).unwrap().unwrap();
+    let lineage = admitted.lineage().clone();
+    let before = admitted.point(A, 5, 10, &control).unwrap();
     drop(replica); // local commit succeeded, external acknowledgement can be lost
     let reopened = ReplayReplica::open(&db, false).unwrap();
     let duplicate = log.next_after(pos(A, 1209)).unwrap().unwrap();
@@ -241,7 +238,7 @@ async fn checkpoint_catch_up_live_reads_and_restart() {
     );
     assert_eq!(
         resumed
-            .point_at_least(pos(A, 1220), 5, 10, &control)
+            .point_at_least_in_lineage(&lineage, pos(A, 1220), 5, 10, &control)
             .unwrap(),
         Some(before)
     );
@@ -256,6 +253,7 @@ async fn checkpoint_catch_up_live_reads_and_restart() {
         .catch_up(&mut log, NonZeroUsize::new(8).unwrap(), &control)
         .unwrap()
         .unwrap();
+    assert_eq!(second_reads.lineage(), &lineage);
     let first_reads = reopened.admit(&mut log, &control).unwrap().unwrap();
     for id in 0..1024 {
         assert_eq!(

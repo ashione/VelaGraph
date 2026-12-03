@@ -82,11 +82,19 @@ deleted row gives `Ok(Some(PointRead { version, ids: None }))`. An unknown
 partition or different source incarnation is an error. The caller may poll
 again under its execution budget.
 
-These values belong to one admitted replica, source incarnation and partition
-of the selected checkpoint lineage. The host selects the dataset and
-generation. Independently rebuilt projections may reuse version numbers.
-A graph-wide generation or distributed queryable version requires a separate
-publication contract.
+When a host can route later calls to a rebuilt database, pin
+`ServingProjection::lineage()` when selecting the original build. Keep that
+opaque identity with the submitted position and pass both to
+`point_at_least_in_lineage` on each attempt. A different build returns an
+error even when the source, partition, offset and projection version match.
+Only a matching build can report a pending floor or return row data.
+
+The identity comes from the persisted RocksDB database ID. Checkpoint copies
+of one build share it across restore and reopen. Independent builds start in
+fresh directories. Replicas of a build must follow the same immutable source
+log. The token identifies one physical projection lineage. Graph-wide generation
+publication, verifying the object-store receipt, and admission against fresh
+watermarks are separate operations.
 
 ## Storage and validation
 
