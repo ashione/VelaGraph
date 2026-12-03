@@ -82,6 +82,10 @@ fn bound(map: &Catalog, partition: Partition) -> Result<Position> {
 /// Inspect an immutable builder checkpoint without opening a writable replica.
 pub fn verify_baseline(path: &Path, expected: &[Position]) -> Result<()> {
     let expected = catalog(expected)?;
+    // The RocksDB binding creates missing directories even for a read-only open.
+    if !path.join("CURRENT").is_file() {
+        return Err(corrupt());
+    }
     let db = DB::open_for_read_only(&Options::default(), path, false)?;
     if db.get(FORMAT)?.as_deref() != Some(&[FORMAT_VERSION][..]) {
         return Err(corrupt());

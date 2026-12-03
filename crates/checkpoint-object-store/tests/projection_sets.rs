@@ -120,7 +120,9 @@ struct ReadTimes {
     replay: Duration,
     first_read: Instant,
 }
-fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) -> ReadTimes {
+type Replicas = Vec<(ReplayReplica, Vec<Position>)>;
+
+fn recover(dir: &Path, suffix: u64, batch: usize) -> (ReadTimes, Replicas) {
     let start = Instant::now();
     let replicas: Vec<_> = roster()
         .into_iter()
@@ -157,7 +159,26 @@ fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) -> ReadTimes 
         Some(children(0, suffix))
     );
     let first_read = Instant::now();
-    for ((replica, cuts), handle) in replicas.iter().zip(admitted) {
+    drop(admitted);
+    (
+        ReadTimes {
+            open,
+            replay,
+            first_read,
+        },
+        replicas,
+    )
+}
+
+fn check_rows(replicas: &Replicas, scale: u64, suffix: u64) {
+    let control = control();
+    for (replica, cuts) in replicas {
+        let mut log = Log {
+            cuts: cuts.clone(),
+            suffix,
+            gap: false,
+        };
+        let handle = replica.admit(&mut log, &control).unwrap().unwrap();
         for pos in cuts {
             let part = pos.partition;
             assert_eq!(replica.position(part).unwrap().offset, pos.offset + suffix);
@@ -182,12 +203,13 @@ fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) -> ReadTimes 
             assert_eq!(handle.point(part, 1, n + 1, &control).unwrap().ids, None);
         }
     }
-    ReadTimes {
-        open,
-        replay,
-        first_read,
-    }
 }
+
+fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) {
+    let (_, replicas) = recover(dir, suffix, batch);
+    check_rows(&replicas, scale, suffix);
+}
+
 fn writer(s: Arc<Meter>) -> ProjectionCheckpointStore {
     ProjectionCheckpointStore::new(
         s,
@@ -206,6 +228,51 @@ fn sha(bytes: &[u8]) -> String {
 fn object(gen: &str) -> Key {
     Key::from(format!("fixture/projection-sets/{gen}/set.json"))
 }
+#[test]
+fn baseline_verification_leaves_missing_paths_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("absent");
+    assert!(verify_baseline(&missing.join("db"), &[cut(1)]).is_err());
+    assert!(!missing.exists());
+    assert!(verify_baseline(tmp.path(), &[cut(1)]).is_err());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn upload_rejects_over_budget_member_before_native_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("alpha/db");
+    fs::create_dir_all(&db).unwrap();
+    // Native open would report corruption. Both limits must take precedence.
+    fs::write(db.join("CURRENT"), b"invalid").unwrap();
+    fs::write(db.join("00001.sst"), b"x").unwrap();
+    let plan = Roster::from([("alpha".into(), vec![cut(1)])]);
+    for limits in [
+        Limits {
+            files: 1,
+            ..Limits::default()
+        },
+        Limits {
+            total_bytes: 1,
+            ..Limits::default()
+        },
+    ] {
+        let meter = Arc::new(Meter::default());
+        let store = ProjectionCheckpointStore::new(
+            meter.clone(),
+            "fixture".into(),
+            limits,
+            CreateCapability::AtomicCreateVerified,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.upload_set(tmp.path(), "oversize", &plan).await,
+            Err(Error::Limit)
+        ));
+        assert_eq!(meter.counts(), [0; 4]);
+    }
+}
+
 #[tokio::test]
 async fn sealed_set_retry_restores_order_and_positions() {
     let tmp = tempfile::tempdir().unwrap();
@@ -438,6 +505,46 @@ async fn repeated_chunks_cost_one_put_and_get_per_attempt() {
     ));
 }
 
+// Only completed reads wholly inside the recovery interval contribute to these metrics.
+fn serving_window(
+    samples: Vec<(Instant, Instant, bool)>,
+    start: Instant,
+    end: Instant,
+) -> (usize, Option<f64>, usize) {
+    let mut latencies = Vec::new();
+    let mut errors = 0;
+    for (begin, finish, ok) in samples {
+        if begin >= start && finish <= end {
+            latencies.push(finish.duration_since(begin));
+            errors += usize::from(!ok);
+        }
+    }
+    latencies.sort_unstable();
+    let rank = (latencies.len() * 99).div_ceil(100);
+    let p99_us = rank
+        .checked_sub(1)
+        .map(|i| latencies[i].as_secs_f64() * 1_000_000.);
+    (latencies.len(), p99_us, errors)
+}
+
+#[test]
+fn serving_probe_covers_only_completed_recovery_reads() {
+    let origin = Instant::now();
+    let time = |n| origin + Duration::from_micros(n);
+    let samples = vec![
+        (time(0), time(11), false), // starts during warmup
+        (time(10), time(12), true),
+        (time(17), time(20), false),
+        (time(19), time(30), false), // ends after the last replica is ready
+        (time(30), time(42), false),
+    ];
+    assert_eq!(
+        serving_window(samples.clone(), time(10), time(20)),
+        (2, Some(3.), 1)
+    );
+    assert_eq!(serving_window(samples, time(21), time(29)), (0, None, 0));
+}
+
 // One invocation = one recovery mode and one resource envelope. See scripts/bench_projection_recovery.py.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "explicit benchmark"]
@@ -493,26 +600,17 @@ async fn measure_projection_recovery() {
         };
         let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(3600)).unwrap();
         let h = replica.admit(&mut log, &ctl).unwrap().unwrap();
-        let mut latencies = Vec::new();
-        let mut failures = 0;
+        let mut samples = Vec::new();
         while !done.load(Ordering::Acquire) {
-            let t = Instant::now();
-            if !h
+            let start = Instant::now();
+            let ok = h
                 .point(cut(1).partition, 1, 7, &ctl)
-                .is_ok_and(|v| v.ids == Some(children(7, 0)))
-            {
-                failures += 1;
-            }
-            latencies.push(t.elapsed().as_nanos() as u64);
+                .is_ok_and(|v| v.ids == Some(children(7, 0)));
+            samples.push((start, Instant::now(), ok));
             signal.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(2));
         }
-        latencies.sort_unstable();
-        (
-            latencies.len(),
-            latencies[(latencies.len() * 99).div_ceil(100) - 1],
-            failures,
-        )
+        samples
     });
     while !ready.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
@@ -525,6 +623,7 @@ async fn measure_projection_recovery() {
     }
     let before = backend.counts();
     let mut workers = tokio::task::JoinSet::new();
+    let recovery_start = Instant::now();
     for path in destinations {
         let mode = mode.clone();
         let backend = backend.clone();
@@ -552,18 +651,19 @@ async fn measure_projection_recovery() {
                 _ => panic!("unexpected mode"),
             };
             let baseline = start.elapsed();
-            let times = tokio::task::spawn_blocking(move || {
-                read_checked(&base, scale, source_head.load(Ordering::Acquire), 2)
+            let (times, replicas) = tokio::task::spawn_blocking(move || {
+                recover(&base, source_head.load(Ordering::Acquire), 2)
             })
             .await
             .unwrap();
             let ms = |d: Duration| d.as_secs_f64() * 1000.;
-            json!({
+            let metrics = json!({
                 "baseline_ms": ms(baseline),
                 "open_ms": ms(times.open),
                 "replay_ms": ms(times.replay),
                 "first_verified_read_ms": ms(times.first_read.duration_since(start))
-            })
+            });
+            (metrics, times.first_read, replicas)
         });
     }
     let mut results = Vec::new();
@@ -571,7 +671,20 @@ async fn measure_projection_recovery() {
         results.push(r.unwrap());
     }
     stop.store(true, Ordering::Release);
-    let (samples, p99, errors) = probe.join().unwrap();
+    let recovery_end = results
+        .iter()
+        .map(|(_, first_read, _)| *first_read)
+        .max()
+        .unwrap();
+    let (samples, p99_us, errors) =
+        serving_window(probe.join().unwrap(), recovery_start, recovery_end);
+    let validation_start = Instant::now();
+    let mut metrics = Vec::new();
+    for (timings, _, replicas) in results {
+        check_rows(&replicas, scale, 3);
+        metrics.push(timings);
+    }
+    let validation_ms = validation_start.elapsed().as_secs_f64() * 1000.;
     assert_eq!(errors, 0);
     assert_eq!(head.load(Ordering::Acquire), 3);
     let after = backend.counts();
@@ -594,10 +707,12 @@ async fn measure_projection_recovery() {
             "suffix_events_per_replica": if mode == "reopen" { 6 } else { 9 },
             "target_offsets": [16, 29, 42],
             "lag_at_admission": 0,
+            "validation_ms": validation_ms,
+            "recovery_window_ms": recovery_end.duration_since(recovery_start).as_secs_f64() * 1000.,
             "serving_samples": samples,
-            "serving_p99_us": p99 as f64 / 1000.,
+            "serving_p99_us": p99_us,
             "serving_errors": errors,
-            "replicas": results
+            "replicas": metrics
         })
     );
 }

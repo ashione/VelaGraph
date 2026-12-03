@@ -87,14 +87,14 @@ impl ProjectionCheckpointStore {
             let mut members = BTreeMap::new();
             for (name, cuts) in &roster {
                 let member = root.join(name);
-                require_directory(&member).await?;
-                require_directory(&member.join("db")).await?;
+                let inventory = self.member_inventory(&member, &mut budget).await?;
                 check_catalog(&member, cuts).await?;
-                let receipt = self
-                    .upload_member(
+                let receipt = store
+                    .upload_inventory(
                         &member,
                         &member_id(generation, name),
-                        &mut budget,
+                        inventory,
+                        None,
                         &mut verified,
                     )
                     .await?;

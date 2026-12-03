@@ -163,7 +163,10 @@ or reopen an intact writable replica. The source advances during the first resto
 GET. The harness verifies the same target positions, row order, duplicate children,
 missing rows and paginated row IDs against the fixture. The reopen case already
 holds part of the retained suffix. An independently admitted database serves reads
-during the timed phase.
+during recovery. The serving P99 includes only reads that start and finish between
+launching recovery and the last replica's first verified read. An empty window
+reports zero samples and a null P99. Full row and page checks start after the probe
+stops. The harness reports their elapsed time separately as `validation_ms`.
 
 Each JSONL trial reports per-replica time to first verified read, baseline time
 (including download and verification on restore), open and replay times, payload

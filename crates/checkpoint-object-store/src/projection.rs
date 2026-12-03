@@ -64,26 +64,23 @@ impl ProjectionCheckpointStore {
     pub async fn upload(&self, root: &Path, id: &str) -> Result<Receipt> {
         safe_id(id)?;
         let store = &self.reader.inner;
-        tokio::time::timeout(
-            store.limits.timeout,
-            self.upload_member(
-                root,
-                id,
-                &mut InventoryBudget::new(&store.limits),
-                &mut BTreeSet::new(),
-            ),
-        )
+        tokio::time::timeout(store.limits.timeout, async {
+            let physical = self
+                .member_inventory(root, &mut InventoryBudget::new(&store.limits))
+                .await?;
+            store
+                .upload_inventory(root, id, physical, None, &mut BTreeSet::new())
+                .await
+        })
         .await
         .map_err(|_| Error::Deadline)?
     }
 
-    pub(super) async fn upload_member(
+    pub(super) async fn member_inventory(
         &self,
         root: &Path,
-        id: &str,
         budget: &mut InventoryBudget,
-        verified: &mut BTreeSet<String>,
-    ) -> Result<Receipt> {
+    ) -> Result<PhysicalManifest> {
         let store = &self.reader.inner;
         let dir = root.join("db");
         require_directory(root).await?;
@@ -119,13 +116,10 @@ impl ProjectionCheckpointStore {
         if !files.iter().any(|file| file.name == "db/CURRENT") {
             return Err(Error::Invalid("missing RocksDB CURRENT".into()));
         }
-        let physical = PhysicalManifest {
+        Ok(PhysicalManifest {
             format: Layout::Projection.format(),
             files,
-        };
-        store
-            .upload_inventory(root, id, physical, None, verified)
-            .await
+        })
     }
 
     pub async fn verify(&self, receipt: &Receipt) -> Result<Verification> {
