@@ -1,0 +1,39 @@
+x-node: &node
+  image: ${VELAGRAPH_NODE_IMAGE:?set the image containing graph-node}
+  pull_policy: never
+  entrypoint: ["graph-node"]
+  ports: ["127.0.0.1::7001", "127.0.0.1::7002"]
+
+services:
+  meta:
+    <<: *node
+    command: ["--allow-insecure-development", "--id", "1", "--group", "1", "--shard", "101", "--epoch", "1",
+              "--raft", "0.0.0.0:7000", "--control", "0.0.0.0:7001", "--graph", "0.0.0.0:7002", "--data-dir", "/var/lib/raft", "--bootstrap", "1=meta:7000"]
+    volumes: [data-meta:/var/lib/raft]
+  voter1:
+    <<: *node
+    command: ["--allow-insecure-development", "--id", "1", "--group", "2", "--shard", "102", "--epoch", "1",
+              "--raft", "0.0.0.0:7000", "--control", "0.0.0.0:7001", "--graph", "0.0.0.0:7002", "--data-dir", "/var/lib/raft", "--bootstrap", "1=voter1:7000,2=voter2:7000,3=voter3:7000"]
+    volumes: [data-voter1:/var/lib/raft]
+  voter2:
+    <<: *node
+    command: ["--allow-insecure-development", "--id", "2", "--group", "2", "--shard", "102", "--epoch", "1",
+              "--raft", "0.0.0.0:7000", "--control", "0.0.0.0:7001", "--graph", "0.0.0.0:7002", "--data-dir", "/var/lib/raft"]
+    volumes: [data-voter2:/var/lib/raft]
+  voter3:
+    <<: *node
+    command: ["--allow-insecure-development", "--id", "3", "--group", "2", "--shard", "102", "--epoch", "1",
+              "--raft", "0.0.0.0:7000", "--control", "0.0.0.0:7001", "--graph", "0.0.0.0:7002", "--data-dir", "/var/lib/raft"]
+    volumes: [data-voter3:/var/lib/raft]
+  other:
+    <<: *node
+    command: ["--allow-insecure-development", "--id", "1", "--group", "3", "--shard", "103", "--epoch", "1",
+              "--raft", "0.0.0.0:7000", "--control", "0.0.0.0:7001", "--graph", "0.0.0.0:7002", "--data-dir", "/var/lib/raft", "--bootstrap", "1=other:7000"]
+    volumes: [data-other:/var/lib/raft]
+
+volumes:
+  data-meta:
+  data-voter1:
+  data-voter2:
+  data-voter3:
+  data-other:

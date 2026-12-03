@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Check observed cross-partition graph paths through a containerized Raft election."""
+
+import argparse
+import hashlib
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE.parent))
+from graph_client_demo import expect_failure, invoke, run_client
+
+# Service name, group, replica. Partitions 10 and 20 are assigned explicitly.
+NODES = [("meta", 1, 1), ("voter1", 2, 1), ("voter2", 2, 2), ("voter3", 2, 3), ("other", 3, 1)]
+P1, P2 = 10, 20
+# Owner is the source partition. Local vertex 1 exists on both partitions.
+EDGES = [(P2, "knows", 7, P1), (P1, "returns", 7, P2),
+         (P2, "ignores", 8, P1), (P2, "knows", 9, P2)]
+
+
+class Cluster:
+    def __init__(self, image, ctl):
+        self.env = dict(os.environ, VELAGRAPH_NODE_IMAGE=image)
+        self.project = f"velagraph-raft-{uuid.uuid4().hex}"
+        self.command = ["docker", "compose", "-p", self.project, "-f", str(HERE / "compose.yaml")]
+        self.ctl = ctl
+        self.control = {}
+
+    def compose(self, *args, **options):
+        return subprocess.run([*self.command, *args], env=self.env, check=True, **options)
+
+    def port(self, service, port):
+        return self.compose("port", service, str(port), capture_output=True,
+                            text=True, timeout=10).stdout.strip()
+
+    def status(self, name):
+        result = subprocess.run([self.ctl, self.control[name], "status"],
+                                capture_output=True, text=True, timeout=6, check=True)
+        return json.loads(result.stdout)["Status"]
+
+    def kill(self, name):
+        self.compose("kill", "-s", "SIGKILL", name, timeout=10)
+
+
+def until(probe, description, deadline):
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            result = probe()
+        except subprocess.CalledProcessError as error:
+            last = error.stderr
+        else:
+            if result and time.monotonic() <= deadline:
+                return result
+        time.sleep(0.1)
+    raise RuntimeError(f"timed out waiting for {description}: {last}")
+
+
+def elected(cluster, candidates):
+    for replica in candidates:
+        status = cluster.status(f"voter{replica}")
+        if status["id"] == status["leader"] == replica and status["raft"]["role"] == "Leader":
+            return status
+    return None
+
+
+def prepare(cluster, root, client):
+    routes = []
+    for name, group, replica in NODES:
+        cluster.control[name] = cluster.port(name, 7001)
+        routes.append(dict(group=group, node=replica, endpoint=cluster.port(name, 7002)))
+        until(lambda: cluster.status(name)["id"] == replica, f"{name} control", time.monotonic() + 30)
+
+    config = root / "client.json"
+    config.write_text(json.dumps(dict(version=1, timeout_ms=5000,
+        metadata=dict(group=1, shard=101, epoch=1, replicas=[1]), metadata_node=1,
+        metadata_nodes=routes[:1], data_nodes=routes[1:])))
+    # Graph service readiness includes the applied ownership and bound RPC identity.
+    def metadata(route):
+        group, node, address = route["group"], route["node"], route["endpoint"]
+        shard = 100 + group
+        result = subprocess.run(
+            [client, "--allow-insecure-development", "rpc", "metadata", "--endpoint", address,
+             "--group", str(group), "--node", str(node), "--shard", str(shard)],
+            capture_output=True, text=True, timeout=7, check=True,
+        )
+        output = json.loads(result.stdout)["output"]
+        if (output["shard"], output["epoch"]) != (shard, 1):
+            raise RuntimeError(f"wrong shard ownership on {route}: {output}")
+        return True
+
+    for route in routes:
+        until(lambda: metadata(route), f"graph endpoint {route}", time.monotonic() + 30)
+    for partition, group, replicas in [(P1, 2, [1, 2, 3]), (P2, 3, [1])]:
+        placement = dict(version=1, group=group, shard=100 + group, epoch=1, replicas=replicas)
+        path = root / f"placement-{partition}.json"
+        path.write_text(json.dumps(placement))
+        invoke(client, config, "catalog", "register", "--partition", str(partition), "--file", str(path))
+        lookup = invoke(client, config, "catalog", "lookup", "--partition", str(partition))
+        if lookup["placement"] != {k: v for k, v in placement.items() if k != "version"}:
+            raise RuntimeError(f"incorrect partition placement: {lookup}")
+    for partition, label in [(P1, "person"), (P2, "team")]:
+        path = root / f"vertex-{partition}.json"
+        path.write_text(json.dumps(dict(version=1, id=1, labels=[label], properties={})))
+        invoke(client, config, "experimental", "vertex", "create", "--partition", str(partition), "--file", str(path))
+    for source, label, edge, target in EDGES:
+        invoke(client, config, "experimental", "edge", "create", "--from", f"{source}:1",
+               "--to", f"{target}:1", "--id", str(edge), "--label", label)
+    return config
+
+
+def paths(partitions, edges):
+    elements = [dict(type="vertex", partition=partitions[0], id=1)]
+    for partition, (owner, edge) in zip(partitions[1:], edges):
+        elements.extend([dict(type="edge", partition=owner, id=edge),
+                         dict(type="vertex", partition=partition, id=1)])
+    return dict(type="path", elements=elements)
+
+
+CASES = [
+    ("g.V(1).out('knows').path()", [paths([P2, P1], [(P2, 7)]), paths([P2, P2], [(P2, 9)])]),
+    ("g.V(1).hasLabel('team').out('knows').hasLabel('person').out('returns').path()", [paths([P2, P1, P2], [(P2, 7), (P1, 7)])]),
+    ("g.V(1).in('returns').in('knows').path()", [paths([P2, P1, P2], [(P1, 7), (P2, 7)])]),
+]
+
+
+def query_args(query):
+    return ["experimental", "observed-query", "--start-partition", str(P2), "--query", query]
+
+
+def unavailable(failure):
+    error = failure.get("error", {})
+    return (failure.get("ok") is False and "rows" not in failure
+            and error.get("kind") == "command_error"
+            and error.get("message", "").startswith("Route(Storage(Unavailable("))
+
+
+def verify(client, config, deadline=None):
+    evidence = []
+    # Each vertex advances its shard once, as does each incident edge. The
+    # healthy-partition self-loop advances that shard only once.
+    stamps = [dict(group=2, shard=102, epoch=1, sequence=4),
+              dict(group=3, shard=103, epoch=1, sequence=5)]
+    for query, expected in CASES:
+        def read():
+            result = run_client(client, config, query_args(query))
+            response = json.loads(result.stdout)
+            if result.returncode:
+                if deadline is not None and unavailable(response):
+                    return None
+                raise RuntimeError(f"query failed: {response}")
+            return response
+        response = read() if deadline is None else until(read, query, deadline)
+        rows = Counter(json.dumps(row, sort_keys=True) for row in response["rows"])
+        oracle = Counter(json.dumps(row, sort_keys=True) for row in expected)
+        if (response.get("ok") is not True or response.get("completeness") != "Unverified"
+                or rows != oracle or response.get("snapshots") != stamps):
+            raise RuntimeError(f"wrong result for {query}: {response}")
+        evidence.append(dict(query=query, expected=expected, actual=response))
+    return evidence
+
+
+def scenario(cluster, root, client):
+    config = prepare(cluster, root, client)
+    before = until(lambda: elected(cluster, [1, 2, 3]), "initial leader", time.monotonic() + 30)
+    baseline = verify(client, config)
+    survivors = [n for n in (1, 2, 3) if n != before["id"]]
+    start = time.monotonic()
+    cluster.kill(f"voter{before['id']}")
+    after = until(lambda: elected(cluster, survivors), "new leader", start + 30)
+    if after["raft"]["term"] <= before["raft"]["term"]:
+        raise RuntimeError(f"term did not advance: {before} -> {after}")
+    recovered = verify(client, config, start + 30)
+    elapsed = time.monotonic() - start
+    if elapsed > 30:
+        raise RuntimeError(f"cross-partition reads recovered in {elapsed:.3f}s, over 30s")
+    other = next(n for n in survivors if n != after["id"])
+    cluster.kill(f"voter{other}")
+    error = expect_failure(client, config, *query_args(CASES[0][0]))
+    if not unavailable(error):
+        raise RuntimeError(f"expected an unavailable required partition: {error}")
+    # An explicitly addressed graph query on the healthy node must still find
+    # the physical row used to produce the local candidate in the rejected query.
+    healthy = invoke(client, config, "experimental", "server-query",
+                     "--group", "3", "--node", "1", "--shard", "103",
+                     "--partition", str(P2), "--query", "g.V(1).hasLabel('team')")
+    expected = [{"Element": {"Vertex": {"partition": P2, "id": 1}}}]
+    if healthy["output"]["rows"] != expected or healthy["output"]["completeness"] != "Unverified":
+        raise RuntimeError(f"wrong result from healthy partition: {healthy}")
+    if cluster.status(f"voter{after['id']}")["id"] != after["id"]:
+        raise RuntimeError("surviving minority control endpoint disappeared")
+    return dict(topology=NODES, vertices=[(P1, 1, "person"), (P2, 1, "team")], edges=EDGES,
+                before=before, after=after, baseline=baseline, recovered=recovered,
+                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as binary:
+        for block in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def node_image(args, root):
+    if args.image:
+        return subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True
+        ).strip()
+    # Only transfer the selected prebuilt Linux binary to the Docker builder.
+    # A Cargo target directory may also contain unrelated binaries or build caches.
+    with tempfile.TemporaryDirectory(prefix="velagraph-node-image-") as staging:
+        binary = Path(staging) / "graph-node"
+        shutil.copyfile(args.node_binary, binary)
+        binary.chmod(0o755)
+        with binary.open("rb") as elf:
+            if elf.read(4) != b"\x7fELF":
+                raise ValueError("--node-binary requires a Linux graph-node ELF executable")
+        image_tag = "velagraph-graph-node:" + sha256(binary)[:16]
+        build = ["docker", "build", "-f", str(HERE / "Dockerfile"), "-t", image_tag,
+                 "--iidfile", str(root / "image.id")]
+        if args.platform:
+            build.extend(["--platform", args.platform])
+        subprocess.run([*build, staging], check=True)
+    return (root / "image.id").read_text().strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--image", help="reuse a local image with graph-node on PATH")
+    source.add_argument("--node-binary", type=Path, help="package a prebuilt Linux graph-node")
+    parser.add_argument("--platform", help="Docker target platform for --node-binary (e.g. linux/amd64)")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    parser.add_argument("--client-dir", type=Path, default=target / "debug",
+                        help="directory containing host graph-client and d2-ctl")
+    args = parser.parse_args()
+    if args.image and args.platform:
+        parser.error("--platform applies only to packaging a node binary")
+    client = args.client_dir.resolve() / "graph-client"
+    ctl = args.client_dir.resolve() / "d2-ctl"
+    args.node_binary = args.node_binary or (args.client_dir.resolve() / "graph-node")
+    for binary in (client, ctl):
+        if not os.access(binary, os.X_OK):
+            parser.error(f"{binary} is missing; supply --client-dir (see README)")
+
+    root = Path(tempfile.mkdtemp(prefix="velagraph-compose-evidence-"))
+    print(f"Evidence directory: {root}", flush=True)
+    image_id = node_image(args, root)
+    cluster = Cluster(image_id, ctl)
+    provenance = dict(
+        image_id=image_id,
+        image_platform=subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image_id],
+            text=True).strip(),
+        docker_server=subprocess.check_output(
+            ["docker", "version", "--format", "{{.Server.Version}}"], text=True).strip(),
+        client_sha256=sha256(client),
+        ctl_sha256=sha256(ctl),
+        harness_revision=subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip(),
+        host=platform.platform(),
+    )
+    if not args.image:
+        provenance["node_sha256"] = sha256(args.node_binary)
+    (root / "environment.json").write_text(json.dumps(provenance, indent=2))
+    try:
+        cluster.compose("up", "-d", timeout=60)
+        evidence = scenario(cluster, root, client)
+        evidence.update(provenance)
+        (root / "result.json").write_text(json.dumps(evidence, indent=2))
+        elapsed = evidence["kill_to_verified_queries_seconds"]
+        print(f"PASS: all cross-partition queries recovered in {elapsed:.3f}s; minority read refused")
+    finally:
+        try:
+            with (root / "nodes.log").open("w") as log:
+                cluster.compose("logs", "--no-color", stdout=log, timeout=30)
+        finally:
+            cluster.compose("down", "-v", timeout=60)
+
+
+if __name__ == "__main__":
+    main()
