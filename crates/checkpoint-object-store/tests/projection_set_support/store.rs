@@ -1,0 +1,74 @@
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use object_store::{path::Path, *};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+#[derive(Debug, Default)]
+pub struct Meter {
+    inner: memory::InMemory,
+    puts: AtomicU64,
+    gets: AtomicU64,
+    sent: AtomicU64,
+    read: AtomicU64,
+    // Test source appends its retained suffix at the first successful restore GET.
+    pub advance_on_get: Mutex<Option<std::sync::Arc<AtomicU64>>>,
+    pub fail_before: Mutex<Option<Path>>,
+}
+impl Meter {
+    pub fn counts(&self) -> [u64; 4] {
+        [&self.puts, &self.gets, &self.sent, &self.read].map(|n| n.load(Ordering::Relaxed))
+    }
+}
+impl std::fmt::Display for Meter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("metered object store")
+    }
+}
+#[async_trait]
+impl ObjectStore for Meter {
+    async fn put_opts(&self, p: &Path, data: PutPayload, o: PutOptions) -> Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.sent
+            .fetch_add(data.content_length() as u64, Ordering::Relaxed);
+        if self.fail_before.lock().unwrap().as_ref() == Some(p) {
+            return Err(object_store::Error::Generic {
+                store: "fixture",
+                source: std::io::Error::other("interrupted").into(),
+            });
+        }
+        self.inner.put_opts(p, data, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &Path,
+        o: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
+        let result = self.inner.get_opts(p, o).await?;
+        if let Some(head) = self.advance_on_get.lock().unwrap().take() {
+            head.store(3, Ordering::Release);
+        }
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.read.fetch_add(result.meta.size, Ordering::Relaxed);
+        Ok(result)
+    }
+    fn delete_stream(
+        &self,
+        p: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(p)
+    }
+    fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(&self, a: &Path, b: &Path, o: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}

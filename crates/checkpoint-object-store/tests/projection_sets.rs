@@ -1,0 +1,603 @@
+#![cfg(feature = "projection-sets")]
+#[path = "projection_set_support/store.rs"]
+mod store;
+use checkpoint_object_store::{
+    projection_set::Roster, CreateCapability, Error, Limits, ProjectionCheckpointReader,
+    ProjectionCheckpointStore, Receipt,
+};
+use object_store::{path::Path as Key, ObjectStoreExt};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use store::Meter;
+use velagraph::{
+    ordered_projection::{replay::*, Entry, RowChange, View},
+    ExecutionControl,
+};
+
+fn control() -> ExecutionControl {
+    ExecutionControl::new(Default::default(), Duration::from_secs(60)).unwrap()
+}
+fn cut(pair: u64) -> Position {
+    Position {
+        partition: Partition {
+            pair,
+            source: [pair as u8; 16],
+            view: View::First,
+        },
+        offset: pair * 13,
+    }
+}
+fn roster() -> Roster {
+    Roster::from([
+        ("alpha".into(), vec![cut(1), cut(2)]),
+        ("beta".into(), vec![cut(3)]),
+    ])
+}
+// Descending and duplicate occurrences deliberately differ from sorted node IDs.
+fn children(id: u64, offset: u64) -> Vec<u64> {
+    vec![id + offset + 7, id + offset + 2, id + offset + 7]
+}
+fn row(id: u64, offset: u64) -> RowChange {
+    RowChange::Set {
+        id,
+        entries: children(id, offset)
+            .into_iter()
+            .map(|id| Entry { id, from: 0, to: 2 })
+            .collect(),
+    }
+}
+fn rows(pair: u64, scale: u64) -> u64 {
+    match pair {
+        1 => scale,
+        2 => 0,
+        _ => 9,
+    }
+}
+fn build(dir: &Path, scale: u64) {
+    fs::create_dir(dir).unwrap();
+    for (name, cuts) in roster() {
+        let member = dir.join(name);
+        fs::create_dir(&member).unwrap();
+        let bpath = member.join("work");
+        let mut b = ReplayBuilder::create(&bpath, &cuts, true).unwrap();
+        for &pos in &cuts {
+            let n = rows(pos.partition.pair, scale);
+            for start in (0..n).step_by(128) {
+                let data = (start..n.min(start + 128))
+                    .map(|id| row(id, 0))
+                    .collect::<Vec<_>>();
+                b.append(pos.partition, &data, &control()).unwrap();
+            }
+            b.finish_partition(pos.partition).unwrap();
+        }
+        b.checkpoint(&member.join("db")).unwrap();
+    }
+}
+struct Log {
+    cuts: Vec<Position>,
+    suffix: u64,
+    gap: bool,
+}
+impl ReplaySource for Log {
+    fn watermarks(&mut self) -> velagraph::Result<Vec<Position>> {
+        Ok(self
+            .cuts
+            .iter()
+            .map(|p| Position {
+                offset: p.offset + self.suffix,
+                ..*p
+            })
+            .collect())
+    }
+    fn next_after(&mut self, after: Position) -> velagraph::Result<Option<Event>> {
+        let cut = self
+            .cuts
+            .iter()
+            .find(|p| p.partition == after.partition)
+            .unwrap();
+        if after.offset >= cut.offset + self.suffix {
+            return Ok(None);
+        }
+        Ok(Some(Event {
+            position: Position {
+                offset: after.offset + 1,
+                ..after
+            },
+            previous: after.offset + u64::from(self.gap),
+            changes: vec![row(0, after.offset - cut.offset + 1)],
+        }))
+    }
+}
+struct ReadTimes {
+    open: Duration,
+    replay: Duration,
+    first_read: Instant,
+}
+fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) -> ReadTimes {
+    let start = Instant::now();
+    let replicas: Vec<_> = roster()
+        .into_iter()
+        .map(|(name, cuts)| {
+            let replica = ReplayReplica::open(&dir.join(name).join("db"), true).unwrap();
+            (replica, cuts)
+        })
+        .collect();
+    let open = start.elapsed();
+    let control = control();
+    let mut admitted = Vec::new();
+    for (replica, cuts) in &replicas {
+        let mut log = Log {
+            cuts: cuts.clone(),
+            suffix,
+            gap: false,
+        };
+        loop {
+            if let Some(h) = replica
+                .catch_up(&mut log, NonZeroUsize::new(batch).unwrap(), &control)
+                .unwrap()
+            {
+                admitted.push(h);
+                break;
+            }
+        }
+    }
+    let replay = start.elapsed() - open;
+    assert_eq!(
+        admitted[0]
+            .point(cut(1).partition, 1, 0, &control)
+            .unwrap()
+            .ids,
+        Some(children(0, suffix))
+    );
+    let first_read = Instant::now();
+    for ((replica, cuts), handle) in replicas.iter().zip(admitted) {
+        for pos in cuts {
+            let part = pos.partition;
+            assert_eq!(replica.position(part).unwrap().offset, pos.offset + suffix);
+            let n = rows(part.pair, scale).max(u64::from(suffix > 0));
+            let mut cursor = None;
+            let mut ids = vec![];
+            loop {
+                let page = handle.scan_row_ids(part, cursor, 7, &control).unwrap();
+                ids.extend(page.ids);
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(ids, (0..n).collect::<Vec<_>>());
+            for id in ids {
+                assert_eq!(
+                    handle.point(part, 1, id, &control).unwrap().ids,
+                    Some(children(id, if id == 0 { suffix } else { 0 }))
+                );
+            }
+            assert_eq!(handle.point(part, 1, n + 1, &control).unwrap().ids, None);
+        }
+    }
+    ReadTimes {
+        open,
+        replay,
+        first_read,
+    }
+}
+fn writer(s: Arc<Meter>) -> ProjectionCheckpointStore {
+    ProjectionCheckpointStore::new(
+        s,
+        "fixture".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap()
+}
+fn reader(s: Arc<Meter>, limits: Limits) -> ProjectionCheckpointReader {
+    ProjectionCheckpointReader::new(s, "fixture".into(), limits).unwrap()
+}
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn object(gen: &str) -> Key {
+    Key::from(format!("fixture/projection-sets/{gen}/set.json"))
+}
+#[tokio::test]
+async fn sealed_set_retry_restores_order_and_positions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sealed = dir.join("input");
+    build(&sealed, 23);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let read = reader(backend.clone(), Limits::default());
+    let plan = roster();
+    let old = store.upload_set(&sealed, "old", &plan).await.unwrap();
+    let beta = sha(b"projection-set-v1/new/beta");
+    for failure in [
+        Key::from(format!("fixture/projections/{beta}/checkpoint.json")),
+        object("new"),
+    ] {
+        *backend.fail_before.lock().unwrap() = Some(failure);
+        assert!(store.upload_set(&sealed, "new", &plan).await.is_err());
+        assert!(backend.get(&object("new")).await.is_err());
+        *backend.fail_before.lock().unwrap() = None;
+    }
+    read.download_set(&old, &plan, &dir.join("old"))
+        .await
+        .unwrap();
+    let receipt = store.upload_set(&sealed, "new", &plan).await.unwrap();
+    let mut reordered = plan.clone();
+    reordered.get_mut("alpha").unwrap().reverse();
+    let retry = store.upload_set(&sealed, "new", &reordered).await.unwrap();
+    assert_eq!(retry.manifest_sha256, receipt.manifest_sha256);
+    for (label, batch) in [("first", 1), ("second", 5)] {
+        let dst = dir.join(label);
+        read.download_set(&receipt, &plan, &dst).await.unwrap();
+        assert!(read.download_set(&receipt, &plan, &dst).await.is_err());
+        let ready = dst.join("ready");
+        read_checked(&ready, 23, 0, batch);
+        let replica = ReplayReplica::open(&ready.join("alpha/db"), true).unwrap();
+        let mut gap = Log {
+            cuts: plan["alpha"].clone(),
+            suffix: 3,
+            gap: true,
+        };
+        assert!(replica.admit(&mut gap, &control()).unwrap().is_none());
+        assert!(replica
+            .catch_up(&mut gap, NonZeroUsize::MIN, &control())
+            .is_err());
+        drop(replica);
+        read_checked(&ready, 23, 3, batch);
+        assert!(store
+            .upload_set(&ready, "replayed-input", &plan)
+            .await
+            .is_err());
+        read_checked(&ready, 23, 3, batch);
+    }
+}
+#[tokio::test]
+async fn incomplete_swapped_or_corrupt_members_never_become_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let root = d.join("src");
+    build(&root, 17);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    for bad in [
+        vec![cut(1)],
+        vec![cut(1), cut(1)],
+        vec![
+            cut(1),
+            Position {
+                offset: 999,
+                ..cut(2)
+            },
+        ],
+        vec![cut(1), cut(3)],
+    ] {
+        let mut wrong = plan.clone();
+        wrong.insert("alpha".into(), bad);
+        assert!(store.upload_set(&root, "bad", &wrong).await.is_err());
+    }
+    let r = store.upload_set(&root, "base", &plan).await.unwrap();
+    let raw = backend
+        .get(&object("base"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let original: Value = serde_json::from_slice(&raw).unwrap();
+    let read = reader(backend.clone(), Limits::default());
+    let mut missing = plan.clone();
+    missing.remove("beta");
+    assert!(read
+        .download_set(&r, &missing, &d.join("missing"))
+        .await
+        .is_err());
+    for mutation in ["swap", "mixed", "corrupt", "missing"] {
+        let mut m = original.clone();
+        match mutation {
+            "swap" => m["members"]["alpha"] = m["members"]["beta"].clone(),
+            "mixed" => m["generation"] = json!("other"),
+            "corrupt" => m["members"]["beta"]["manifest_sha256"] = json!("0".repeat(64)),
+            _ => {
+                m["members"].as_object_mut().unwrap().remove("beta");
+            }
+        }
+        // Preserve the producer's format-v1 field order when forging a pinned manifest.
+        let encoded = format!(
+            "{{\"format\":{},\"generation\":{},\"roster\":{},\"members\":{}}}",
+            m["format"],
+            m["generation"],
+            serde_json::to_string(&plan).unwrap(),
+            m["members"]
+        );
+        backend
+            .put(&object("base"), encoded.clone().into())
+            .await
+            .unwrap();
+        let forged = Receipt {
+            checkpoint_id: "base".into(),
+            manifest_sha256: sha(encoded.as_bytes()),
+        };
+        let dst = d.join(mutation);
+        assert!(read.download_set(&forged, &plan, &dst).await.is_err());
+        assert!(!dst.join("ready").exists());
+    }
+    backend.put(&object("base"), raw.into()).await.unwrap();
+    let mut max_files = 0;
+    let mut max_bytes = 0;
+    for name in plan.keys() {
+        let entries = fs::read_dir(root.join(name).join("db")).unwrap();
+        let sizes: Vec<_> = entries
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .collect();
+        max_files = max_files.max(sizes.len());
+        max_bytes = max_bytes.max(sizes.iter().sum::<u64>());
+    }
+    for (name, limits) in [
+        (
+            "file-limit",
+            Limits {
+                files: max_files,
+                ..Limits::default()
+            },
+        ),
+        (
+            "byte-limit",
+            Limits {
+                total_bytes: max_bytes,
+                ..Limits::default()
+            },
+        ),
+    ] {
+        let dst = d.join(name);
+        let limited = reader(backend.clone(), limits);
+        assert!(matches!(
+            limited.download_set(&r, &plan, &dst).await,
+            Err(Error::Limit)
+        ));
+        assert!(!dst.join("ready").exists());
+    }
+
+    let beta_manifest = Key::from(format!(
+        "fixture/projections/{}/checkpoint.json",
+        original["members"]["beta"]["checkpoint_id"]
+            .as_str()
+            .unwrap()
+    ));
+    let member_bytes = backend
+        .get(&beta_manifest)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let member: Value = serde_json::from_slice(&member_bytes).unwrap();
+    let sst = member["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"].as_str().unwrap().ends_with(".sst"))
+        .unwrap();
+    let chunk = sst["chunks"][0]["sha256"].as_str().unwrap();
+    backend
+        .put(
+            &Key::from(format!("fixture/blobs/{chunk}")),
+            "damaged".into(),
+        )
+        .await
+        .unwrap();
+    let dst = d.join("corrupt-sst");
+    assert!(matches!(
+        read.download_set(&r, &plan, &dst).await,
+        Err(Error::Integrity(_))
+    ));
+    assert!(!dst.join("ready").exists());
+}
+
+#[tokio::test]
+async fn repeated_chunks_cost_one_put_and_get_per_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("db");
+    fs::create_dir(&db).unwrap();
+    fs::write(db.join("CURRENT"), b"base").unwrap();
+    fs::write(db.join("00001.sst"), b"basebase").unwrap();
+    let s = Arc::new(Meter::default());
+    let w = ProjectionCheckpointStore::new(
+        s.clone(),
+        "fixture".into(),
+        Limits {
+            chunk_bytes: 4,
+            ..Limits::default()
+        },
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap();
+    let first = w.upload(temp.path(), "repeated").await.unwrap();
+    assert_eq!(s.counts()[..2], [2, 2]);
+    let second = w.upload(temp.path(), "repeated").await.unwrap();
+    assert_eq!(s.counts()[..2], [4, 4]);
+    assert_eq!(first.manifest_sha256, second.manifest_sha256);
+    s.put(
+        &Key::from(format!("fixture/blobs/{}", sha(b"base"))),
+        "xxxx".into(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        w.upload(temp.path(), "repeated").await,
+        Err(Error::Integrity(_))
+    ));
+}
+
+// One invocation = one recovery mode and one resource envelope. See scripts/bench_projection_recovery.py.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "explicit benchmark"]
+async fn measure_projection_recovery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mode = std::env::var("PROJECTION_BENCH_MODE").unwrap();
+    let scale: u64 = std::env::var("PROJECTION_BENCH_ROWS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let copies: usize = std::env::var("PROJECTION_BENCH_COPIES")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((8..=262144).contains(&scale) && (1..=8).contains(&copies));
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let source = d.join("source");
+    let before_build = Instant::now();
+    build(&source, scale);
+    let build_ms = before_build.elapsed().as_secs_f64() * 1000.;
+    let backend = Arc::new(Meter::default());
+    let plan = roster();
+    let limits = Limits::default();
+    let remote = writer(backend.clone());
+    let start_upload = Instant::now();
+    let receipt = remote.upload_set(&source, "bench", &plan).await.unwrap();
+    let publish_ms = start_upload.elapsed().as_secs_f64() * 1000.;
+    let upload = backend.counts();
+    let mut destinations = Vec::new();
+    for n in 0..copies {
+        let path = d.join(format!("copy-{n}"));
+        if mode == "reopen" {
+            reader(backend.clone(), limits.clone())
+                .download_set(&receipt, &plan, &path)
+                .await
+                .unwrap();
+            read_checked(&path.join("ready"), scale, 1, 2);
+        }
+        destinations.push(path);
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let serving = source.join("alpha/work");
+    let signal = ready.clone();
+    let done = stop.clone();
+    let probe = std::thread::spawn(move || {
+        let replica = ReplayReplica::open(&serving, true).unwrap();
+        let mut log = Log {
+            cuts: roster()["alpha"].clone(),
+            suffix: 0,
+            gap: false,
+        };
+        let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(3600)).unwrap();
+        let h = replica.admit(&mut log, &ctl).unwrap().unwrap();
+        let mut latencies = Vec::new();
+        let mut failures = 0;
+        while !done.load(Ordering::Acquire) {
+            let t = Instant::now();
+            if !h
+                .point(cut(1).partition, 1, 7, &ctl)
+                .is_ok_and(|v| v.ids == Some(children(7, 0)))
+            {
+                failures += 1;
+            }
+            latencies.push(t.elapsed().as_nanos() as u64);
+            signal.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        latencies.sort_unstable();
+        (
+            latencies.len(),
+            latencies[(latencies.len() * 99).div_ceil(100) - 1],
+            failures,
+        )
+    });
+    while !ready.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    let head = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    if mode == "restore" {
+        *backend.advance_on_get.lock().unwrap() = Some(head.clone());
+    } else {
+        head.store(3, Ordering::Release);
+    }
+    let before = backend.counts();
+    let mut workers = tokio::task::JoinSet::new();
+    for path in destinations {
+        let mode = mode.clone();
+        let backend = backend.clone();
+        let r = receipt.clone();
+        let plan = plan.clone();
+        let source_head = head.clone();
+        workers.spawn(async move {
+            let start = Instant::now();
+            let base = match mode.as_str() {
+                "build" => {
+                    let input = path.clone();
+                    tokio::task::spawn_blocking(move || build(&input, scale))
+                        .await
+                        .unwrap();
+                    path
+                }
+                "restore" => {
+                    reader(backend, Limits::default())
+                        .download_set(&r, &plan, &path)
+                        .await
+                        .unwrap();
+                    path.join("ready")
+                }
+                "reopen" => path.join("ready"),
+                _ => panic!("unexpected mode"),
+            };
+            let baseline = start.elapsed();
+            let times = tokio::task::spawn_blocking(move || {
+                read_checked(&base, scale, source_head.load(Ordering::Acquire), 2)
+            })
+            .await
+            .unwrap();
+            let ms = |d: Duration| d.as_secs_f64() * 1000.;
+            json!({
+                "baseline_ms": ms(baseline),
+                "open_ms": ms(times.open),
+                "replay_ms": ms(times.replay),
+                "first_verified_read_ms": ms(times.first_read.duration_since(start))
+            })
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(r) = workers.join_next().await {
+        results.push(r.unwrap());
+    }
+    stop.store(true, Ordering::Release);
+    let (samples, p99, errors) = probe.join().unwrap();
+    assert_eq!(errors, 0);
+    assert_eq!(head.load(Ordering::Acquire), 3);
+    let after = backend.counts();
+    println!(
+        "RECOVERY_RESULT {}",
+        json!({
+            "mode": mode,
+            "rows": scale + 9,
+            "copies": copies,
+            "builder_ms": build_ms,
+            "publish_ms": publish_ms,
+            "upload_puts": upload[0],
+            "upload_readbacks": upload[1],
+            "upload_payload_bytes": upload[2],
+            "upload_readback_bytes": upload[3],
+            "recovery_gets": after[1] - before[1],
+            "download_bytes": after[3] - before[3],
+            "baseline_source_rows": if mode == "build" { (scale + 9) * copies as u64 } else { 0 },
+            "sealed_offsets": [13, 26, 39],
+            "suffix_events_per_replica": if mode == "reopen" { 6 } else { 9 },
+            "target_offsets": [16, 29, 42],
+            "lag_at_admission": 0,
+            "serving_samples": samples,
+            "serving_p99_us": p99 as f64 / 1000.,
+            "serving_errors": errors,
+            "replicas": results
+        })
+    );
+}

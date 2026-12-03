@@ -6,9 +6,11 @@ license = "MIT OR Apache-2.0"
 description = "Bounded immutable physical checkpoint object transport"
 
 [features]
+projection-sets = ["dep:velagraph"]
 d2-cohort = ["dep:d2-raft", "dep:tempfile"]
 
 [dependencies]
+velagraph = { path = "../..", optional = true }
 d2-raft = { path = "../d2-raft", optional = true }
 tempfile = { version = "3", optional = true }
 object_store = { version = "=0.14.2", features = ["aws"] }

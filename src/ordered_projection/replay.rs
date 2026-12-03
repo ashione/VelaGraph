@@ -79,6 +79,35 @@ fn bound(map: &Catalog, partition: Partition) -> Result<Position> {
         .ok_or_else(|| invalid("unknown replay partition or source incarnation"))
 }
 
+/// Inspect an immutable builder checkpoint without opening a writable replica.
+pub fn verify_baseline(path: &Path, expected: &[Position]) -> Result<()> {
+    let expected = catalog(expected)?;
+    let db = DB::open_for_read_only(&Options::default(), path, false)?;
+    if db.get(FORMAT)?.as_deref() != Some(&[FORMAT_VERSION][..]) {
+        return Err(corrupt());
+    }
+    let cuts = read_catalog(&db)?;
+    if cuts != expected {
+        return Err(invalid(
+            "checkpoint partition roster or baseline position differs",
+        ));
+    }
+    for key in cuts.keys() {
+        if db.get(key)?.is_some() {
+            return Err(invalid("checkpoint already contains replayed events"));
+        }
+    }
+    Ok(())
+}
+
+fn read_catalog(db: &DB) -> Result<Catalog> {
+    let raw = db.get(CATALOG)?.ok_or_else(corrupt)?;
+    if raw.len() > MAX_PARTITIONS * 256 {
+        return Err(corrupt());
+    }
+    catalog(&serde_json::from_slice::<Vec<Position>>(&raw)?)
+}
+
 /// Isolated builder. Only explicitly completed input partitions may be checkpointed.
 pub struct ReplayBuilder {
     store: ProjectionStore,
@@ -151,11 +180,7 @@ impl ReplayReplica {
     /// Open an existing, completely restored database (or reopen the private writable copy).
     pub fn open(path: &Path, reuse_peer: bool) -> Result<Self> {
         let store = ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, false)?;
-        let raw = store.db.get(CATALOG)?.ok_or_else(corrupt)?;
-        if raw.len() > MAX_PARTITIONS * 256 {
-            return Err(corrupt());
-        }
-        let cuts = catalog(&serde_json::from_slice::<Vec<Position>>(&raw)?)?;
+        let cuts = read_catalog(&store.db)?;
         let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
         Ok(Self {
             store,

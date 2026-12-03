@@ -110,3 +110,66 @@ compares query results, and reopens after process exit. Run it with:
 ```sh
 cargo test --locked -p replicated-graph --test projection_bootstrap -- --nocapture
 ```
+
+## Publishing several physical databases together
+
+Enable the optional `projection-sets` feature on `checkpoint-object-store`.
+Freeze a `projection_set::Roster` mapping physical member names to source positions
+before building. Store each completed native checkpoint at `input/<member>/db`.
+Include partitions whose input was empty. Keep the inputs immutable throughout
+the upload. `ProjectionCheckpointStore::upload_set(input, generation, &roster)`
+checks the native catalog and absence of replayed updates for every member.
+The receipt describes completeness at those individual cuts. A common timestamp
+across independent sources requires a guarantee from the source adapter.
+
+The writer publishes the format-1 envelope at `projection-sets/<generation>/set.json`
+after verifying the member manifests. It binds the generation, roster and member
+receipts using compact JSON, sorted member names and pair/view order within a
+member. Each member ID is the hex SHA-256 of the UTF-8 string
+`projection-set-v1/<generation>/<member>`. Existing single-database receipts
+keep their original format. To adopt the new envelope, publish sealed members
+under a fresh generation. Immutable blobs can be reused.
+
+Within an upload, repeated chunks share the first successful create and
+read-back verification. A bounded digest cache falls back to issuing requests
+once full. File hashes and logical byte limits still cover every occurrence.
+A retry revalidates objects. Unreferenced objects from an interrupted upload
+can be reclaimed according to the host's retention policy.
+
+A reader calls `ProjectionCheckpointReader::download_set(&receipt, &roster, destination)`
+on a fresh destination with a receipt from its trusted publisher. The reader checks
+the whole roster, member identities, hashes, native catalogs and cumulative file
+and byte budgets. It renames the staging directory to `ready/` after all members
+verify. Use a fresh directory for a retry. A native read-only check already running
+at timeout may finish on a blocking thread. Wait for the call to succeed before
+opening `ready/<member>/db`. Catch up and admit each replica against the retained
+source as above. Hosts exposing the set as a unit must wait for every member.
+
+## Measuring recovery
+
+The following macOS/Linux harness uses real local RocksDB databases, a synthetic
+partitioned log and an in-memory object store. Build the test executable once
+and run each trial in a fresh process:
+
+```sh
+binary=$(cargo test --locked -p checkpoint-object-store --features projection-sets \
+  --test projection_sets --no-run --message-format=json | \
+  jq -r 'select(.reason=="compiler-artifact" and .target.name=="projection_sets" and .executable!=null) | .executable')
+python3 scripts/bench_projection_recovery.py --binary "$binary" --rows 512 --copies 1 2 --repeats 3
+```
+
+The three modes rebuild from rows, restore a sealed receipt into an empty directory,
+or reopen an intact writable replica. The source advances during the first restore
+GET. The harness verifies the same target positions, row order, duplicate children,
+missing rows and paginated row IDs against the fixture. The reopen case already
+holds part of the retained suffix. An independently admitted database serves reads
+during the timed phase.
+
+Each JSONL trial reports per-replica time to first verified read, baseline time
+(including download and verification on restore), open and replay times, payload
+bytes and request counts, and the serving probe's sample count, P99 and errors.
+CPU time, peak RSS and sampled disk use cover the entire child process, including
+fixture setup and verification. The OS page cache is uncontrolled. Keep build
+profile, host, dataset size and copy count fixed when comparing runs. Network
+latency, object-store throttling and application RPC overhead require a separate
+deployment benchmark.
