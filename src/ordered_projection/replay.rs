@@ -162,11 +162,11 @@ impl ReplayReplica {
             return Err(corrupt());
         }
         let cuts = catalog(&serde_json::from_slice::<Vec<Position>>(&raw)?)?;
+        let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
         let identity = store.db.get_db_identity()?;
         if identity.is_empty() {
             return Err(corrupt());
         }
-        let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
         Ok(Self {
             store,
             cuts,

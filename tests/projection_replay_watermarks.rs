@@ -232,16 +232,15 @@ fn position_floor_is_scoped_to_the_original_build_across_cutover() {
         read(&next, next.lineage(), floor).unwrap().unwrap().ids,
         Some(vec![200])
     );
-    assert!(read(
-        &next,
-        next.lineage(),
-        Position {
-            offset: 11,
-            ..floor
-        }
-    )
-    .unwrap()
-    .is_none());
+    let future = Position {
+        offset: 11,
+        ..floor
+    };
+    assert!(matches!(
+        read(&next, pinned, future),
+        Err(velagraph::Error::InvalidTraversal(_))
+    ));
+    assert!(read(&next, next.lineage(), future).unwrap().is_none());
     assert_eq!(
         read(&first, pinned, floor).unwrap().unwrap().ids,
         Some(vec![100])
