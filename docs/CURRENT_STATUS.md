@@ -52,7 +52,7 @@ above retains its original baseline; this section updates only startup delivery.
 | --- | --- | --- |
 | Local v1 kernel | `GraphEngine`; [K3](TRANSACTIONS.md), [Gremlin v0](QUERY_SPEC.md) | One partition/process; snapshot reads and explicit single-partition atomic transactions. The legacy standalone SQL engine is removed ([migration](SQL_REMOVAL.md)). |
 | Replicated/routed v1 | `GraphRecordStore`, `ReplicatedStorageNode`, `RemoteStorageNode`, `RouteResolver`; [replicated](REPLICATED_GRAPH.md), [remote routing](REMOTE_ROUTING.md) | Per-shard leader-barrier views and exact conditional retry identities. Static placement, not cross-shard query snapshot isolation. |
-| Static multi-graph directory | [GraphDirectory](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition) | Host-assigned graph IDs and dataset generations isolate Rust point reads and prepared vertex-create retries. Opt-in HTTP and gRPC listeners expose the graph-qualified point read. |
+| Static multi-graph directory | [GraphDirectory](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition) | A point read uses the graph ID and vertex ID to select the configured partition. A prepared vertex-create retry also checks its graph, dataset generation and layout. Opt-in HTTP and gRPC listeners expose the graph-qualified point read. |
 | Observed v2/routing-v3 | `ExperimentalReadSession`, server query/distributed query APIs; [v2](EXPERIMENTAL_CROSS_EDGES.md), [server queries](REMOTE_QUERY.md), [distributed queries](DISTRIBUTED_QUERY.md) | Qualified identities, per-shard snapshots, Unverified completeness. Cross-shard mutation batches are staged and non-atomic. Query shapes differ by entrypoint. |
 | Managed fixed cohort | `managed_graph`, `managed_gateway::Gateway`; [transactions](MANAGED_GRAPH_TRANSACTIONS.md), [gateway](MANAGED_GRAPH_GATEWAY.md), [fixed-V traversals](MANAGED_FIXED_TRAVERSALS.md) | Explicit empty-baseline cohort and complete member participation; typed coordinated writes, durable external-ID/original-Plan recovery and certified same-V sessions. Local or fixed remote nodes. An explicitly configured alternate can retry a new materialized exact-V session once for one data member. Writes, latest opens and data-local sessions keep their configured routes. See [read failover](FIXED_READ_READINESS.md#explicit-version-session-failover). |
 
@@ -309,8 +309,8 @@ physical database. A builder seals a complete partition roster. Each replica
 restores an independent copy and checks its durable positions against source
 watermarks before opening point reads and ordered scans. For one admitted
 pair/view, `queryable_position` reports the inclusive source position and
-published partition version. `point_at_least` reads the row from that same
-snapshot once the requested position is visible. Graph-wide generation identity
+published partition version. Each `point_at_least` call checks the source position
+and version and reads the row within its own RocksDB snapshot. Graph-wide generation identity
 and a public ingestion-status endpoint remain under [#362](https://github.com/ashione/VelaGraph/issues/362).
 Multi-database sets
 are tracked in [#432](https://github.com/ashione/VelaGraph/issues/432).
