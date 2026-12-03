@@ -271,26 +271,38 @@ impl ProjectionStore {
         if version > latest {
             return Err(Error::TransactionConflict);
         }
-        let ids = match latest_row(&snap, pair, view, id, version)? {
-            None => None,
-            Some((_, data)) if data == [codec::ABSENT] => None,
-            Some((_, data)) => {
-                let entries = codec::decode(&data, |revision| {
-                    snap.get_pinned(row_key(pair, view.peer(), id, revision))?
-                        .ok_or_else(corrupt)
-                })?;
-                Some(
-                    entries
-                        .into_iter()
-                        .filter(|e| e.from <= time && time < e.to)
-                        .map(|e| e.id)
-                        .collect(),
-                )
-            }
-        };
-        control.check()?;
-        Ok(PointRead { version, ids })
+        point_at_version(&snap, pair, view, version, time, id, control)
     }
+}
+
+fn point_at_version(
+    snap: &Snapshot<'_>,
+    pair: u64,
+    view: View,
+    version: u64,
+    time: i64,
+    id: u64,
+    control: &ExecutionControl,
+) -> Result<PointRead> {
+    let ids = match latest_row(snap, pair, view, id, version)? {
+        None => None,
+        Some((_, data)) if data == [codec::ABSENT] => None,
+        Some((_, data)) => {
+            let entries = codec::decode(&data, |revision| {
+                snap.get_pinned(row_key(pair, view.peer(), id, revision))?
+                    .ok_or_else(corrupt)
+            })?;
+            Some(
+                entries
+                    .into_iter()
+                    .filter(|e| e.from <= time && time < e.to)
+                    .map(|e| e.id)
+                    .collect(),
+            )
+        }
+    };
+    control.check()?;
+    Ok(PointRead { version, ids })
 }
 
 #[cfg(test)]

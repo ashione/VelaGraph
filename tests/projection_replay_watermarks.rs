@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 use velagraph::{
-    ordered_projection::{replay::*, View},
+    ordered_projection::{replay::*, Entry, RowChange, View},
     ExecutionControl, Result,
 };
 
@@ -117,4 +117,60 @@ fn overlapping_older_sample_cannot_admit_or_erase_newer_targets() {
     }
     let mut current = Samples([marks(20)].into_iter());
     assert!(replica.admit(&mut current, &control).unwrap().is_some());
+}
+
+#[test]
+fn serving_position_and_row_follow_atomic_replay_during_writes() {
+    let (_dir, replica, control) = replica();
+    let ready = replica
+        .admit(&mut Samples([marks(10)].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    let position = |version| Position {
+        partition: FIRST,
+        offset: 10 + 5 * version,
+    };
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for version in 1..=64 {
+                replica
+                    .apply(
+                        &Event {
+                            position: position(version),
+                            previous: position(version - 1).offset,
+                            changes: vec![RowChange::Set {
+                                id: 7,
+                                entries: vec![Entry {
+                                    id: version,
+                                    from: 0,
+                                    to: 10,
+                                }],
+                            }],
+                        },
+                        &control,
+                    )
+                    .unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..256 {
+            let status = ready.queryable_position(FIRST, &control).unwrap();
+            assert_eq!(status.applied, position(status.version));
+            let row = ready
+                .point_at_least(status.applied, 3, 7, &control)
+                .unwrap()
+                .unwrap();
+            assert!(row.version >= status.version);
+            assert_eq!(row.ids, (row.version > 0).then(|| vec![row.version]));
+        }
+    });
+    assert_eq!(
+        ready.queryable_position(FIRST, &control).unwrap(),
+        QueryablePosition {
+            applied: position(64),
+            version: 64
+        }
+    );
 }
