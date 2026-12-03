@@ -41,7 +41,10 @@ killing the leader. The typed caller must time out with its original request ID,
 and a separate leader-barrier read must find the committed witness value.
 
 The replacement leader receives the same request file via `graph-client rpc write`.
-It must report `Duplicate` at sequence 5. A later retry with only the payload
+If a voter reports `NotLeader`, `Unavailable`, or a timeout carrying the original
+request ID, the driver checks the surviving voters again and reuses the same file.
+Each attempt uses the time left in the original 30-second window. Other errors
+fail the run immediately. The write must report `Duplicate` at sequence 5. A later retry with only the payload
 changed must return `IdempotencyConflict` and preserve both the value and the
 sequence. The evidence directory retains both request files, the response-gate
 log, client responses and the two recovery times. Both timers start at SIGKILL

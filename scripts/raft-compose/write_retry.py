@@ -42,7 +42,7 @@ def submit_with_lost_reply(cluster, root, gate, voter):
     path = root / "prepared-write.json"
     path.write_text(json.dumps(request))
     env = dict(os.environ, VELAGRAPH_COMPOSE_WRITE_FILE=str(path),
-               VELAGRAPH_COMPOSE_WRITE_ENDPOINT=cluster.port(f"voter{voter}", 7002),
+               VELAGRAPH_COMPOSE_WRITE_ENDPOINT=cluster.graph[f"voter{voter}"],
                VELAGRAPH_COMPOSE_WRITE_IDENTITY=json.dumps(dict(group=2, node=voter)))
     # Warm the real typed client channel, hold its response and require Timeout
     # carrying the original request ID. Keep this preparation outside the election timer.
@@ -57,27 +57,55 @@ def submit_with_lost_reply(cluster, root, gate, voter):
         if observed != {"Value": None} or time.monotonic() >= deadline:
             raise RuntimeError(f"original write was not visible before leader loss: {observed}")
         time.sleep(0.05)
+    return request["request_id"]
 
 
-def direct_call(cluster, root, client, voter, operation, *args, success=True):
-    address = cluster.port(f"voter{voter}", 7002)
+def direct_call(cluster, root, client, voter, operation, *args, timeout=6):
+    address = cluster.graph[f"voter{voter}"]
     argv = [str(client), "--allow-insecure-development", "rpc", operation, "--endpoint", address,
             "--group", "2", "--node", str(voter), "--shard", "102", *map(str, args)]
-    result = subprocess.run(argv, text=True, capture_output=True, timeout=6)
+    result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
     record_client_result(root / "client-results.jsonl", dict(args=argv, exit=result.returncode,
                          stdout=result.stdout, stderr=result.stderr))
     reply = json.loads(result.stdout)
-    if (result.returncode == 0) != success or reply.get("ok") is not success:
+    if (result.returncode not in (0, 1) or not isinstance(reply, dict)
+            or type(reply.get("version")) is not int or reply["version"] != 1
+            or reply.get("ok") is not (result.returncode == 0)):
         raise RuntimeError(f"unexpected {operation} outcome: {reply}")
     return reply
 
 
-def retry_original(cluster, root, client, voter, start):
-    path = root / "prepared-write.json"
-    replay = direct_call(cluster, root, client, voter, "write", "--file", path)
+def transient_write_error(reply, request_id):
+    error = reply.get("error", {})
+    if not isinstance(error, dict) or error.get("kind") != "rpc_error":
+        return False
+    details = error.get("details")
+    if details == "Unavailable":
+        return True
+    if details == {"Timeout": {"request_id": request_id}}:
+        return all(type(byte) is int for byte in details["Timeout"]["request_id"])
+    if isinstance(details, dict) and set(details) == {"NotLeader"}:
+        redirect = details["NotLeader"]
+        if isinstance(redirect, dict) and set(redirect) == {"leader"}:
+            leader = redirect["leader"]
+            return leader is None or (type(leader) is int and 0 <= leader < 2**64)
+    return False
+
+
+def retry_original(cluster, root, client, voter, start, deadline, request_id):
+    remaining = deadline - time.monotonic()
+    timeout_ms = min(3000, int(remaining * 1000))
+    if timeout_ms < 1:
+        return None
+    replay = direct_call(cluster, root, client, voter, "write", "--file", root / "prepared-write.json",
+                         "--timeout-ms", timeout_ms, timeout=min(6, remaining))
     elapsed = time.monotonic() - start
+    if not replay["ok"] and transient_write_error(replay, request_id):
+        return None
     expected = {"Write": {"sequence": 5, "status": "Duplicate", "applied_operations": 1}}
-    if replay["output"] != expected or elapsed > 30:
+    if (not replay["ok"] or replay.get("output") != expected
+            or type(replay["output"]["Write"]["applied_operations"]) is not int
+            or type(replay["output"]["Write"]["sequence"]) is not int or elapsed > deadline - start):
         raise RuntimeError(f"original retry at {elapsed:.3f}s: {replay}")
 
     return {"kill_to_duplicate_seconds": elapsed, "retry": replay}
@@ -88,8 +116,8 @@ def verify_retry_state(cluster, root, client, voter):
     changed["operations"][0]["Put"]["value"] = list(b"conflicting-payload")
     conflict_path = root / "conflicting-write.json"
     conflict_path.write_text(json.dumps(changed))
-    conflict = direct_call(cluster, root, client, voter, "write", "--file", conflict_path, success=False)
-    if conflict.get("error", {}).get("details") != {"Application": "IdempotencyConflict"}:
+    conflict = direct_call(cluster, root, client, voter, "write", "--file", conflict_path)
+    if conflict["ok"] or conflict.get("error", {}).get("details") != {"Application": "IdempotencyConflict"}:
         raise RuntimeError(f"same ID with changed bytes: {conflict}")
     metadata = direct_call(cluster, root, client, voter, "metadata")["output"]
     witness = read_witness(cluster, voter)
