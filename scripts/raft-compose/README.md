@@ -31,6 +31,24 @@ provide graph-node on PATH. Each run creates a unique project, retains the
 printed evidence directory, and tears down that project's containers and
 volumes. The packaged node image remains available for reuse.
 
+### Check the original write after election
+
+Add `--write-retry` to either command above to exercise one conditional D1
+write on the three-voter partition. This mode requires Cargo and the native
+test build dependencies on the host. Set `CARGO_TARGET_DIR` to reuse a matching
+build. The driver invokes the repository's Rust gRPC response gate before
+killing the leader. The typed caller must time out with its original request ID,
+and a separate leader-barrier read must find the committed witness value.
+
+The replacement leader receives the same request file via `graph-client rpc write`.
+It must report `Duplicate` at sequence 5. A later retry with only the payload
+changed must return `IdempotencyConflict` and preserve both the value and the
+sequence. The evidence directory retains both request files, the response-gate
+log, client responses and the two recovery times. Both timers start at SIGKILL
+dispatch. The driver checks the duplicate response first, then completes the
+three observed graph reads. Their elapsed times are upper bounds in that order.
+The conflict and final value checks run after the timed reads.
+
 ## Assertions and evidence
 
 Both partitions contain vertex 1 with different labels. Two edges owned by
@@ -50,6 +68,6 @@ The evidence directory contains the environment and image identity, catalog
 and input files, per-call client results, container logs and a successful
 run's expected and actual rows, terms and elapsed time. These probes run
 against independent observed shard snapshots without concurrent writes.
-Certified fixed-V reads under write load and exact prepared-write retries
+Certified fixed-V reads and recovery under sustained write load
 remain in [#442](https://github.com/ashione/VelaGraph/issues/442).
 The physical-host drill is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).

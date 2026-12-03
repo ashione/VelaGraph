@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 from graph_client_demo import expect_failure, invoke, run_client
+from write_retry import build_reply_gate, retry_original, submit_with_lost_reply, verify_retry_state
 
 # Service name, group, replica. Partitions 10 and 20 are assigned explicitly.
 NODES = [("meta", 1, 1), ("voter1", 2, 1), ("voter2", 2, 2), ("voter3", 2, 3), ("other", 3, 1)]
@@ -145,11 +146,11 @@ def unavailable(failure):
             and error.get("message", "").startswith("Route(Storage(Unavailable("))
 
 
-def verify(client, config, deadline=None):
+def verify(client, config, deadline=None, replicated_sequence=4):
     evidence = []
     # Each vertex advances its shard once, as does each incident edge. The
     # healthy-partition self-loop advances that shard only once.
-    stamps = [dict(group=2, shard=102, epoch=1, sequence=4),
+    stamps = [dict(group=2, shard=102, epoch=1, sequence=replicated_sequence),
               dict(group=3, shard=103, epoch=1, sequence=5)]
     for query, expected in CASES:
         def read():
@@ -170,20 +171,27 @@ def verify(client, config, deadline=None):
     return evidence
 
 
-def scenario(cluster, root, client):
+def scenario(cluster, root, client, reply_gate):
     config = prepare(cluster, root, client)
     before = until(lambda: elected(cluster, [1, 2, 3]), "initial leader", time.monotonic() + 30)
     baseline = verify(client, config)
+    if reply_gate:
+        submit_with_lost_reply(cluster, root, reply_gate, before["id"])
     survivors = [n for n in (1, 2, 3) if n != before["id"]]
     start = time.monotonic()
     cluster.kill(f"voter{before['id']}")
     after = until(lambda: elected(cluster, survivors), "new leader", start + 30)
     if after["raft"]["term"] <= before["raft"]["term"]:
         raise RuntimeError(f"term did not advance: {before} -> {after}")
-    recovered = verify(client, config, start + 30)
+    write_evidence = {}
+    if reply_gate:
+        write_evidence["write_retry"] = retry_original(cluster, root, client, after["id"], start)
+    recovered = verify(client, config, start + 30, replicated_sequence=5 if reply_gate else 4)
     elapsed = time.monotonic() - start
     if elapsed > 30:
         raise RuntimeError(f"cross-partition reads recovered in {elapsed:.3f}s, over 30s")
+    if reply_gate:
+        write_evidence["write_retry"].update(verify_retry_state(cluster, root, client, after["id"]))
     other = next(n for n in survivors if n != after["id"])
     cluster.kill(f"voter{other}")
     error = expect_failure(client, config, *query_args(CASES[0][0]))
@@ -201,7 +209,7 @@ def scenario(cluster, root, client):
         raise RuntimeError("surviving minority control endpoint disappeared")
     return dict(topology=NODES, vertices=[(P1, 1, "person"), (P2, 1, "team")], edges=EDGES,
                 before=before, after=after, baseline=baseline, recovered=recovered,
-                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy)
+                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy, **write_evidence)
 
 
 def sha256(path):
@@ -237,6 +245,8 @@ def node_image(args, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write-retry", action="store_true",
+                        help="withhold a Write RPC reply and retry its original identity after election")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--image", help="reuse a local image with graph-node on PATH")
     source.add_argument("--node-binary", type=Path, help="package a prebuilt Linux graph-node")
@@ -256,6 +266,7 @@ def main():
 
     root = Path(tempfile.mkdtemp(prefix="velagraph-compose-evidence-"))
     print(f"Evidence directory: {root}", flush=True)
+    reply_gate = build_reply_gate(ROOT, root) if args.write_retry else None
     image_id = node_image(args, root)
     cluster = Cluster(image_id, ctl)
     provenance = dict(
@@ -276,7 +287,7 @@ def main():
     (root / "environment.json").write_text(json.dumps(provenance, indent=2))
     try:
         cluster.compose("up", "-d", timeout=60)
-        evidence = scenario(cluster, root, client)
+        evidence = scenario(cluster, root, client, reply_gate)
         evidence.update(provenance)
         (root / "result.json").write_text(json.dumps(evidence, indent=2))
         elapsed = evidence["kill_to_verified_queries_seconds"]
