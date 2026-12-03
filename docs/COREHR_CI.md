@@ -46,7 +46,12 @@ not certify the full 1,025-write boundary.
    exact level six **1094**. Two extra probes, fixed snapshot vectors, sequential
    advances, terminal replay, no partial counts, cancellation and unchanged
    synchronous wide-traversal rejection are checked.
-4. Both harnesses verify every stored key/value on all three shards against the
+4. On each fixture, `corehr_result_pages` runs in a third fresh database directory.
+   It compares ordered qualified IDs and projected values against expectations
+   derived from input relationships and fixture properties, including page replay.
+   The [result validator](../scripts/corehr_result_ci.py) checks case coverage,
+   expected counts and the runner's recorded assertions.
+5. The query and count-job harnesses verify every stored key/value on all three shards against the
    fixture. A separate Python validator rejects missing/duplicate query cases,
    sample gaps, truncated evidence, wrong counts, missing cleanup and unsuccessful
    terminal records. It checks the exact partition-to-KV-row mapping, not just
@@ -56,14 +61,10 @@ not certify the full 1,025-write boundary.
    Nonzero process exits fail immediately. No automatic retry
    turns a failed correctness run into a pass.
 
-Requires three explicit prerequisites: the CoreHR count-job harness (PR #65),
-compact shared-identity dedup support (PR #66), and the separate **nine-case
-compact count-job harness upgrade**. PRs #65 and #66 alone are insufficient:
-the older seven-case runner lacks the duplicate-CEO and department-dedup cases.
-The validator rejects that older output even when its terminal record says
-complete. Publish this workflow only on a revision containing all three.
-Older full CEO-dedup budget rejections are historical evidence, not an acceptable
-success for this gate.
+The current count-job gate requires all nine cases. The older seven-case
+[count-job report](COREHR_COUNT_JOB_RESULTS.md) records a budget rejection for
+full CEO dedup on its tested revision. The current gate requires that query
+to return 199,999 on the full fixture.
 
 ## Measurements and retained evidence
 
@@ -87,7 +88,7 @@ RSS limit.
 
 ## Local reproduction
 
-From a revision containing all three prerequisites:
+From the repository root:
 
 ```sh
 cargo build --release --locked --example corehr_fixture

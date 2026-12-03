@@ -80,9 +80,12 @@ route's group/node. Member ordering and membership must match the binding.
 Provide these values from the deployment that activated the nodes; do not copy
 made-up identity values just to make a service start.
 
-The gRPC schema is
-[`public_managed.proto`](../crates/replicated-graph/proto/public_managed.proto),
-with WriteService, QueryService, FixedSessionService and ManagedQueryJobService.
+With `--grpc`, the CLI exposes `WriteService`, `QueryService`, `GraphService`,
+`FixedSessionService`, `ManagedQueryJobService` and `ReadinessService` from the
+[public schema](../crates/replicated-graph/proto/public_managed.proto).
+The schema's [`DirectoryService.GetVertex`](PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads)
+requires an embedding host to configure a graph directory. The CLI binds the
+ordinary listener, where that method returns `UNIMPLEMENTED`.
 Rust clients are available under `managed_gateway::public_proto`. Generated public
 clients use Context version 1; the identified library protocol also supports
 version 2 with exact binding/call identity. All calls supply a finite timeout. gRPC carries typed protobuf

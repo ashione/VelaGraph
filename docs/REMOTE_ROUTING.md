@@ -38,7 +38,7 @@ typed errors. Metadata must be available even to establish an unknown partition.
 For initial registration, use `Catalog::new_remote(endpoint, node_id, metadata,
 timeout)` on the metadata leader, then its existing `prepare_registration` and
 `commit_registration` APIs. Select that endpoint from the fixed configuration
-(the legacy control status may identify its node ID). Preserve the original
+([control status](CONTROL_GRPC.md) reports the responding node ID). Preserve the original
 prepared registration for exact retries. The same CAT1 record, immutable binding
 validation, capacity caps, request ID and sequence CAS are used for local and
 remote catalogs. Registration does not initialize data groups or verify their
@@ -114,11 +114,15 @@ errors and endpoint identity mismatch. The same fixture stages identical byte ke
 all RPCs, no-snapshot leader probing, durable marker rejection, shared admission
 and expired dispatch scopes. Existing in-process catalog/router tests still run.
 
-This suite deliberately does not validate remote kill/restart recovery,
-leader replacement, partitions, ambiguous committed-write recovery or remote
-snapshot installation during graph traffic. It proves no cross-shard snapshot
-or atomic transaction, online migration, authenticated isolation or power-loss
-safety. Those remain separate future work rather than implied by normal routing.
+The same-host [routing regression](../crates/replicated-graph/tests/remote_routing.rs)
+kills a data leader and reads the expected records and sequence through the
+resolver after election. Once the new leader loses its last voting peer, its
+metadata and status remain readable, but its quorum probe and the resolver's
+fresh read fail. The other partition still serves its own records.
+The [shard operations regression](../crates/replicated-graph/tests/grpc_shard_operations_process.rs)
+separately exercises an original-ID write retry after a lost reply and rejects
+an old snapshot cursor on the replacement leader. Physical-host failover
+qualification is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
 
 ## RPC-only default storage chain
 

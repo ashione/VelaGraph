@@ -111,9 +111,9 @@ query READY, live cutover or complete graph recovery acceptance.
 - Keep [#193](https://github.com/ashione/VelaGraph/issues/193)'s local offline
   restore guard until separately proven safe live recovery exists. Global backup
   does not automatically satisfy that local issue or authorize rejoin.
-  [#124](https://github.com/ashione/VelaGraph/issues/124)'s unresolved purge/install
-  prerequisite remains an independent blocker wherever required; this plan
-  neither implements nor bypasses it.
+  The [Raft purge fence](D2_CONSENSUS.md) validates durable state publication
+  before deleting a log prefix. Qualifying its wait budget under load remains
+  part of [#124](https://github.com/ashione/VelaGraph/issues/124).
 - State RPO, durability ACK, supported upgrade/recovery modes and remaining
   failure restrictions. A periodic remote checkpoint is not zero-RPO remote
   write durability, object-store authority or a disposable local cache.
@@ -152,6 +152,17 @@ oracles. Profile identical workload/build/hardware, with p50/p95/p99, throughput
 and resource amplification. Separate multi-machine tests are required before
 any horizontal-throughput or HA claim. Research established systems before
 freezing uncertain designs; no workload-specific fast path.
+
+Fixed-membership failover acceptance has two planned stages.
+
+- [#442](https://github.com/ashione/VelaGraph/issues/442) covers single-host
+  Docker Compose. It pairs a three-voter partition with a second partition of
+  the same graph to check labeled traversals across containers during leader
+  loss and quorum loss. See the [distributed-query verification scope](DISTRIBUTED_QUERY.md#verification-scope).
+- [#397](https://github.com/ashione/VelaGraph/issues/397) requires a three-voter
+  group across at least two physical machines. Under load, measure time from
+  leader loss to successful pinned-version reads and prepared write retries
+  (target 30 seconds). Record the topology and timings from that deployment.
 
 ## v0.0.4 — observable interactive product preview
 

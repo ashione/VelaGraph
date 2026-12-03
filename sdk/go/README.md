@@ -68,6 +68,13 @@ See the [RPC contract](../../docs/PUBLIC_GRPC_SERVICE.md#graphserviceexecute)
 for server limits and the [interoperability fixture](internal/interop/README.md)
 for end-to-end coverage and benchmarks.
 
+For a graph-qualified D3 point read, use `managedv1.NewDirectoryServiceClient(conn)`
+against a gateway configured with a graph directory. Pass a nonzero graph ID,
+a pointer to the vertex ID (including zero), and a timeout in milliseconds from
+1 to 60000. A successful response with a nil `Vertex` means that the requested
+vertex was absent at the returned shard sequence. See the [wire contract](../../docs/PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads)
+and [Go interoperability example](internal/interop/README.md#graph-qualified-point-reads).
+
 ## Development
 
 Run `go test -race ./...` from this directory. After changing the public

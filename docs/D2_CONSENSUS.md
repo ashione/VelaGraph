@@ -153,8 +153,11 @@ before snapshot sync, after sync, after the worker signals publication, after
 log purge, and on each side of saving a later commit marker. It inspects both
 databases before restart, then reopens a durable node and checks request IDs,
 Plan bytes, cohort identity and the earlier coordinator terminal prefix.
-Participant data reads at a fixed version and wait-budget qualification under
-load remain tracked in [#124](https://github.com/ashione/VelaGraph/issues/124).
+The [participant crash regression](../crates/d2-raft/src/member_purge_crash_tests.rs)
+reopens each cut and checks V0, V1 and V2 through the managed participant RPC.
+It verifies V2 is unavailable at the pre-sync cut and rereads V1 after the V2
+request. The internal purge wait budget under load remains a qualification
+item in [#124](https://github.com/ashione/VelaGraph/issues/124).
 
 `Node::start_durable` / `Cluster::start_durable` expose the same stores for
 in-process restart tests. `tests/durable.rs` initializes three voters, writes a
@@ -163,11 +166,11 @@ bootstrap, verifies the value on every node, and commits another write after the
 restart. `tests/multi_process.rs` restarts the killed leader against its original
 `--data-dir` instead of an empty log.
 
-Limitations: `state.db` stores opaque D1 byte batches rather than graph-schema
-records; `GraphRecordStore` maps graph records onto a `StorageNode`, but the
-Raft state machine and `GraphEngine` are not wired through it yet; and reopen
-tests prove process-restart recovery, not power-loss behavior under every
-RocksDB option.
+`state.db` applies opaque D1 bytes. Above Raft,
+[`GraphEngine::from_storage_node`](REPLICATED_GRAPH.md#construction-and-execution)
+uses `GraphRecordStore` for graph/v1 vertex and edge operations on a single
+replicated shard. The reopen tests exercise process-restart recovery. Power-loss
+behavior across RocksDB configurations requires separate evidence.
 
 ## Multi-process validation
 
@@ -248,12 +251,11 @@ RocksDB batch, and only then publishes the in-memory state under the original
 write lock. Durable log callbacks similarly retain their original mutex through
 encoding, synchronous I/O and the log-flushed callback. These synchronous
 sections now use `block_in_place` so Tokio can replace the occupied async worker
-and continue scheduling heartbeats and unrelated RPCs. TCP JSON encode/decode
-uses the same private helper while retaining the existing connection/outbound
-admission and absolute deadline. The separate graph RPC transport has a
-[bounded small-frame decode exception](SMALL_FRAME_DECODING.md): bodies of at
-most 4 KiB parse inline, while larger decodes and encoding retain the helper.
-The Raft TCP transport is unchanged by that optimization.
+and continue scheduling heartbeats and unrelated RPCs. The former JSON/TCP
+transport used the same helper. Its graph-specific
+[small-frame decode measurements](SMALL_FRAME_DECODING.md) apply to that retired
+wire. Current [Raft peer](RAFT_GRPC.md) and [control](CONTROL_GRPC.md) calls
+use typed gRPC.
 
 This is not detached background work, a new await point within a mutation, or a
 cancellable persistence operation. It does not change flush ordering, record or
@@ -272,10 +274,7 @@ tests cover current-thread and non-runtime calls. An actual durable-apply test
 pauses after fsync and before publication, aborts its caller, starts an old
 snapshot install, then verifies publication, fencing and reopen consistency.
 Bounded log reads seek to the requested lower index and stop at the upper
-bound rather than scanning historical values. TCP encoding coalesces small
-JSON tokens through a fixed 8 KiB scratch buffer; the existing encoded-frame
-limit and final absolute deadline remain enforced before network transmission.
-The scratch buffer is additional bounded allocation, not a larger wire limit.
+bound rather than scanning historical values.
 
 The unchanged large paged snapshot scenario can be exercised on Linux with constrained CPU affinity:
 

@@ -18,6 +18,10 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 **产品终局**：VelaGraph 的目标是成为存储与计算解耦的分布式属性图数据库（当前实现以本地 RocksDB/Raft 为持久化基础；对象存储权威与本地缓存是后续规划，尚未实现），支持标准 Gremlin 子集、强一致单键写入、快照读、水平扩展和多语言客户端。不是通用 SQL 数仓，也不是完整 PostgreSQL 兼容层。
 
+## 当前开发优先级
+
+按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据。
+
 ## 发布与规划更新（2026-11-19）
 
 [v0.0.1](https://github.com/ashione/VelaGraph/releases/tag/v0.0.1) 已发布为
@@ -178,7 +182,7 @@ RPC/算子下推和元数据驱动路由的原则，不照搬固定分片数、�
 - #191/#193/#196：恢复完整认证 cut 和所有必要数据后才 READY；checkpoint 运输、
   全局恢复、对象存储权威分别验收，保留 #124 独立前置，不绕过已有阻塞。
 
-优先级保持：RPC 统一先行；通用查询与持续写入/恢复为核心，路由设计并行、弹性启用
+这份 2026-11-13 规划的优先级为：RPC 统一先行；通用查询与持续写入/恢复为核心，路由设计并行、弹性启用
 依赖安全门槛；对象存储权威、Portal/完整观测后续。复用现有 issue 和 #224 发布阶段，
 不新增重复总目标，不因本规划合入关闭实现 issue，也不将尚未合并的 RPC PR 列为完成。
 
@@ -209,7 +213,7 @@ CORS/权限或上传遥测。此 UI 只读范围不取消 #218 对外服务必�
 [#223](https://github.com/ashione/VelaGraph/issues/223) 通用写并发。
 双时间、对象存储权威按独立切片验收，本体仍待基础 ready 后考虑；不承诺首版生产就绪。
 
-## 1. 当前基线
+## 1. 历史基线（2026-11-10）
 
 截至 2026-11-10，本次核对基于 main `a0b7147`（已合并 #142/#144/#146）。
 [当前能力索引](CURRENT_STATUS.md)列出入口、源码/测试和开放工作；下列状态不是对未合并 PR 的验收。
@@ -232,7 +236,7 @@ Managed Traverse/TraversePage 已支持 routing-v3 的 qualified `id()`、元素
 
 S1 archive reads、S2 coordinator checkpoint、S3 member checkpoint、S4 retained gateway control 已合并。当前 bound durable metadata 为 coordinator v16/member v17，内部 RPC v6；冷启动 replay、完整 SnapshotV1 和部分证明仍依赖完整历史。两个 profile 都保留 16 MiB reserved history 及独立 intent/D1/query 限制；checkpoint 不回收配额，也不是远程备份。见[容量契约](COHORT_CAPACITY_PROFILE.md)。
 
-### 仍在推进的依赖与验收
+### 当时的依赖与验收（现状见当前能力索引）
 
 - [#108](https://github.com/ashione/VelaGraph/issues/108) / [#109](https://github.com/ashione/VelaGraph/issues/109)：已交付上述读取/active/control 切片，未完成有界冷恢复、完整流式快照、闭合 checkpoint/credit reuse 或生命周期扩展。不能把已合并 #113 再列为待实现，也不能因此关闭父任务。
 - [#124](https://github.com/ashione/VelaGraph/issues/124) / [#118](https://github.com/ashione/VelaGraph/issues/118)：durable purge/install 安全前置与文件流式 snapshot 仍未交付；本次文档刷新不发布其实现或声称恢复安全问题已解决。
@@ -468,7 +472,7 @@ S3-compatible 集成验收。固定 cohort 可从指定本地 generation 或独�
 
 1. 在已接通的有界全局筛选 → out/in 组合上，按实际需求逐步扩展仍 Unsupported 的算子与大结果消费方式；先明确语义、预算和分页契约，不把任意组合默认为已支持。
 2. 持续以独立随机小图和 20 万人/5000 部门 CoreHR 验证新增组合，覆盖 bag/去重、过滤/limit 位置、空结果、属性输出和失败边界；CoreHR 仅是输入，不能成为执行特化或从结果反推预期。
-3. 并行推进 #108/#109 的剩余历史/恢复边界与 #110 的 fixed-V 查询容量，先冻结资源、失败和兼容契约，再以 #111 联合验收。#124/#118 的 purge/install 前置未交付前，不宣称流式恢复或放开生命周期。
+3. 并行推进 #108/#109 的剩余历史/恢复边界与 #110 的 fixed-V 查询容量，先冻结资源、失败和兼容契约，再以 #111 联合验收。持久 Raft 已校验状态发布后再清理日志；#124 仍需验证等待预算，#118 跟踪文件流式快照。
 4. 以 #127 的已测瓶颈选择独立、可复现的优化，不靠放宽预算取得通过。在线路由/迁移、生产安全、远程备份与多机验证分别建证据，不把同机结果外推。
 
 ## 11. 分项实现记录与契约

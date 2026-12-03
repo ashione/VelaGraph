@@ -1,5 +1,8 @@
 # Bounded small-frame JSON decoding
 
+This report records a measurement of the retired graph JSON transport.
+For current endpoints and wire formats, see the [transport inventory](RPC_MIGRATION_STATUS.md).
+
 ## Scope and mechanism
 
 The graph RPC transport decodes JSON bodies of at most 4,096 bytes directly.

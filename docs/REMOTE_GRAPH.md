@@ -179,22 +179,21 @@ consistency, standard Gremlin, follower rejection, and wrong-shard rejection.
 Transport and adapter unit tests cover bounded protocol behavior and runtime
 boundaries. These tests require local loopback sockets, never external services.
 
-Per the functional-first scope, this new graph protocol does **not** yet claim
-validated kill/restart recovery, leader replacement, partitions, quorum loss,
-ambiguous committed graph-write recovery, snapshot install during remote graph
-traffic, or power-loss guarantees. Existing D2 and in-process graph tests retain
-their own narrower evidence; they do not substitute for those remote end-to-end
-scenarios. Static partition-to-group routing is now available through
-[REMOTE_ROUTING.md](REMOTE_ROUTING.md). Cross-shard transactions, durable client
-journals, production authentication, and query pushdown remain deferred.
+The [shard operations process tests](../crates/replicated-graph/tests/grpc_shard_operations_process.rs)
+withhold a transaction commit reply, restart all three voters and check the
+published data. A separate lost-write-reply case checks exact retry and
+cursor ownership after leader loss. The [remote routing regression](REMOTE_ROUTING.md#verification-and-limits)
+covers data-leader replacement and minority refusal on loopback. Multi-host
+failover and power-loss durability require separate evidence. For the supported
+single-shard query pushdown, see the [remote query contract](REMOTE_QUERY.md).
 
 ## Identified groups
 
 For new multi-group deployments use `--group`, identified RPCs, and the static
 resolver described in [REMOTE_ROUTING.md](REMOTE_ROUTING.md). The CLI now binds
 group/node identity in a durable marker and refuses unmarked nonempty legacy
-directories. Do not silently upgrade/adopt old data directories. Legacy clients
-remain supported only on group-zero services.
+directories. Group zero is the default group ID. Current RPC clients supply
+the configured group and node IDs, including for group zero.
 
 ## Paged snapshot verification
 

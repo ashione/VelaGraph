@@ -52,8 +52,11 @@ above retains its original baseline; this section updates only startup delivery.
 | --- | --- | --- |
 | Local v1 kernel | `GraphEngine`; [K3](TRANSACTIONS.md), [Gremlin v0](QUERY_SPEC.md) | One partition/process; snapshot reads and explicit single-partition atomic transactions. The legacy standalone SQL engine is removed ([migration](SQL_REMOVAL.md)). |
 | Replicated/routed v1 | `GraphRecordStore`, `ReplicatedStorageNode`, `RemoteStorageNode`, `RouteResolver`; [replicated](REPLICATED_GRAPH.md), [remote routing](REMOTE_ROUTING.md) | Per-shard leader-barrier views and exact conditional retry identities. Static placement, not cross-shard query snapshot isolation. |
+| Static multi-graph directory | [GraphDirectory](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition) | A point read uses the graph ID and vertex ID to select the configured partition. A prepared vertex-create retry also checks its graph, dataset generation and layout. Opt-in HTTP and gRPC listeners expose the graph-qualified point read. |
 | Observed v2/routing-v3 | `ExperimentalReadSession`, server query/distributed query APIs; [v2](EXPERIMENTAL_CROSS_EDGES.md), [server queries](REMOTE_QUERY.md), [distributed queries](DISTRIBUTED_QUERY.md) | Qualified identities, per-shard snapshots, Unverified completeness. Cross-shard mutation batches are staged and non-atomic. Query shapes differ by entrypoint. |
-| Managed fixed cohort | `managed_graph`, `managed_gateway::Gateway`; [transactions](MANAGED_GRAPH_TRANSACTIONS.md), [gateway](MANAGED_GRAPH_GATEWAY.md), [fixed-V traversals](MANAGED_FIXED_TRAVERSALS.md) | Explicit empty-baseline cohort and complete member participation; typed coordinated writes, durable external-ID/original-Plan recovery and certified same-V sessions. Local or fixed remote nodes. No general catalog certification or automatic failover. |
+| Managed fixed cohort | `managed_graph`, `managed_gateway::Gateway`; [transactions](MANAGED_GRAPH_TRANSACTIONS.md), [gateway](MANAGED_GRAPH_GATEWAY.md), [fixed-V traversals](MANAGED_FIXED_TRAVERSALS.md) | Explicit empty-baseline cohort and complete member participation; typed coordinated writes, durable external-ID/original-Plan recovery and certified same-V sessions. Local or fixed remote nodes. An explicitly configured alternate can retry a new materialized exact-V session once for one data member. Writes, latest opens and data-local sessions keep their configured routes. See [read failover](FIXED_READ_READINESS.md#explicit-version-session-failover). |
+
+The [single-shard transaction contract](STORAGE_NODE_INTERFACE.md#single-shard-transaction) covers local, in-process Raft and directly addressed remote adapters. Static resolvers pin a transaction to one replica. A lost commit reply can leave the outcome unknown to the caller.
 
 The older `ReadConsistency::GlobalCommittedSnapshot` still returns Unsupported
 for the catalog/distributed query and job APIs. Managed sessions are a separate
@@ -207,10 +210,12 @@ ID expiry, epoch reset, online profile conversion or unlimited write lifetime.
 
 Cold open, complete SnapshotV1 build/install and remaining full-history/proof
 operations are not bounded independently of retained history. Current snapshots
-are fully materialized, not file-backed streams. The purge/install safety work
-[#124](https://github.com/ashione/VelaGraph/issues/124) and streaming delivery
-[#118](https://github.com/ashione/VelaGraph/issues/118) remain open and are **not
-implemented or released by this documentation update**. Active checkpoints are
+are fully materialized, not file-backed streams. Durable Raft now checks the published state before log purge. Process-death
+tests exercise coordinator recovery and fixed-version participant reads across
+purge boundaries. Qualification of the storage wait budget remains under
+[#124](https://github.com/ashione/VelaGraph/issues/124), and file-backed snapshot
+delivery remains under [#118](https://github.com/ashione/VelaGraph/issues/118).
+See the [durable Raft contract](D2_CONSENSUS.md). Active checkpoints are
 distinct from the already implemented physical checkpoint/object-store backup
 transport and the still-unimplemented global disaster recovery in
 [D6a](ROADMAP.md#d6a-远程-checkpoint-与灾难恢复基础备份已实现全局恢复待实现).
@@ -220,10 +225,9 @@ transport and the still-unimplemented global disaster recovery in
 | Work | Remaining outcome |
 | --- | --- |
 | [#108](https://github.com/ashione/VelaGraph/issues/108), [#109](https://github.com/ashione/VelaGraph/issues/109) | Remaining full-history paths, bounded cold recovery/snapshot closure and any separately reviewed finite-lifecycle expansion. S1–S4 are merged; their parent work is not complete. |
-| [#124](https://github.com/ashione/VelaGraph/issues/124) → [#118](https://github.com/ashione/VelaGraph/issues/118) | Purge/install publication safety prerequisite, then owned file-backed snapshot delivery and safe spool accounting. Neither means bounded install or a lifted 16 MiB budget. |
-| [#110](https://github.com/ashione/VelaGraph/issues/110) → [#111](https://github.com/ashione/VelaGraph/issues/111) | Data-local certified-V query capacity, then full 200,000-person/5,000-department managed dynamic consistency with an independent oracle and recovery evidence. #111 also depends on #109. |
+| [#124](https://github.com/ashione/VelaGraph/issues/124) → [#118](https://github.com/ashione/VelaGraph/issues/118) | Qualify the purge wait budget under load, then deliver owned file-backed snapshots with safe spool accounting. The 16 MiB history limit still applies. |
+| [#110](https://github.com/ashione/VelaGraph/issues/110) → [#111](https://github.com/ashione/VelaGraph/issues/111) | The [three-shard page regression](../crates/replicated-graph/src/managed_gateway_fixed_page_work_tests.rs) checks fixed-V pages against a small generated graph during writes, bounds first-page work and checks retained fetches add no participant reads. Full 200,000-person/5,000-department managed dynamic consistency and recovery evidence remain outstanding. #111 also depends on #109. |
 | [#127](https://github.com/ashione/VelaGraph/issues/127) | Gateway phase timing is merged in #133; further lifecycle/resource attribution, remote subphases and controlled overhead evidence remain. [#143](https://github.com/ashione/VelaGraph/pull/143) is merged; its diagnostics do not complete product observability. |
-| [#393](https://github.com/ashione/VelaGraph/issues/393) | Local, in-process Raft and directly addressed remote adapters support write-only `StorageNode::begin_v1`. The remote process test exits a client with live staging, withholds a commit reply and restarts all three voters from disk. It checks both committed batches and the absence of unpublished keys. Static local and remote resolvers admit a transaction by catalog partition and pin its commit to one replica. A caller API for resolving an uncertain commit remains open. |
 | [#349](https://github.com/ashione/VelaGraph/issues/349)–[#352](https://github.com/ashione/VelaGraph/issues/352) | Guarded offline D2 restore is implemented; live capture/retention closure, safe query admission and the end-to-end recovery gate remain open. |
 | [#122](https://github.com/ashione/VelaGraph/issues/122) | Low-priority product observability/tuning/operations plan, separate from test diagnostics. |
 
@@ -303,7 +307,12 @@ Existing disk, temporal and managed APIs remain distinct; memory publication is 
 [Projection checkpoint and replay](PROJECTION_CHECKPOINT_REPLAY.md) covers one
 physical database. A builder seals a complete partition roster. Each replica
 restores an independent copy and checks its durable positions against source
-watermarks before opening point reads and ordered scans. Multi-database sets
+watermarks before opening point reads and ordered scans. For one admitted
+pair/view, `queryable_position` reports the inclusive source position and
+published partition version. Each `point_at_least` call checks the source position
+and version and reads the row within its own RocksDB snapshot. Graph-wide generation identity
+and a public ingestion-status endpoint remain under [#362](https://github.com/ashione/VelaGraph/issues/362).
+Multi-database sets
 are tracked in [#432](https://github.com/ashione/VelaGraph/issues/432).
 
 ## Local temporal revision reuse

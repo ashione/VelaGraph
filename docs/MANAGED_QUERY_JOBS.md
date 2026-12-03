@@ -2,11 +2,11 @@
 
 Status audit (2026-11-14, main `30e6887`): the typed public job lifecycle was
 merged in [PR #271](https://github.com/ashione/VelaGraph/pull/271) (`ecf1b87`),
-and [#268](https://github.com/ashione/VelaGraph/issues/268) is closed. The delivered
-scope is bounded, process-local jobs; durable restart/resume and HTTP job parity
-are not implemented. This is not a production-readiness claim. The delivery
-sequence and migration-comparison evidence below are retained historical records,
-not instructions to reopen #268 or use retired legacy-wire listeners.
+and [#268](https://github.com/ashione/VelaGraph/issues/268) is closed. That delivery
+covered bounded, process-local gRPC jobs. The
+[HTTP preview](PUBLIC_HTTP_PREVIEW.md#managed-asynchronous-jobs) now exposes
+the same five lifecycle operations. Gateway restart still discards jobs.
+The delivery sequence and migration comparisons below describe the versions tested.
 
 This is a separate
 lifecycle from the original materialized `OpenSession` and synchronous

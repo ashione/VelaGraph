@@ -187,6 +187,11 @@ concurrent writes. They do not make arbitrary low-level writes safe or prove
 adjacency completeness. The older observed `GlobalCommittedSnapshot` option
 still rejects unsupported requests; it is not silently upgraded to managed reads.
 
+For multiple graphs, the [static directory](docs/D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition)
+routes point reads by graph ID and vertex ID. Its Rust API also binds prepared
+vertex creates and retries to the configured graph and generation. A host can
+opt into HTTP and gRPC point-read listeners when embedding the gateway.
+
 For exact supported steps and entrypoints, start with:
 
 - [Local query contract](docs/QUERY_SPEC.md)
@@ -280,7 +285,9 @@ at the requested version. See the
 
 For local ordered projections, one builder can export a frozen input and its
 source positions as a physical checkpoint. Replicas restore their own writable
-copies and resume reads after catching up with the retained log. See the
+copies and resume reads after catching up with the retained log. An admitted
+replica can report the applied source position and read a row once that
+position is queryable for its partition. See the
 [projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md).
 
 ## What is next?

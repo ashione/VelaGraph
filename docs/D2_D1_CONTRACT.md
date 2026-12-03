@@ -3,8 +3,9 @@
 This is a single-shard **application-state-machine slice**, not a distributed
 graph database or an implementation of the synchronous `StorageNode` trait.
 The separate [replicated graph adapter](REPLICATED_GRAPH.md) now wires
-`GraphRecordStore` through these commands in-process; `GraphEngine` is not wired
-through Raft. The independent
+`GraphRecordStore` through these commands in-process.
+`GraphEngine::from_storage_node` exposes single-shard graph/v1 CRUD through
+that adapter. The independent
 `d2-raft` crate has no dependency on the local D1 crate; opaque graph/v1 bytes
 are unchanged. Separate [remote graph](REMOTE_GRAPH.md),
 [static routing](REMOTE_ROUTING.md) and [managed-cohort](MANAGED_GRAPH_TRANSACTIONS.md)
