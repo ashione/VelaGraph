@@ -114,7 +114,10 @@ The public HTTP gateway submits cross-shard edges and checks exact-version
 forward and reverse paths between two vertices with the same local ID. A bounded background writer
 keeps each request ID and payload across the outage. The driver samples successive
 quorum barriers in one term before killing the leader. It waits for a write
-started after the kill to receive HTTP 503 from the still-running gateway. After
+started after the kill to receive HTTP 503 from the still-running gateway. If
+the writer has a committed ordinal whose visibility is still pending, it retries
+the same request through recovery and requires the same ordinal to become
+visible. In that case a separate fresh write checks the old gateway's 503. After
 a higher-term election it starts a fresh host gateway on the same address,
 explicitly binding its member route to the new leader. It opens the old version,
 waits for two later visible write receipts, opens the old version again, and
@@ -123,3 +126,13 @@ starts at kill dispatch. The evidence directory retains the expected and actual
 pages, write receipts, serving identities, membership, timings, container IDs,
 binary digests and logs. This qualifies a single-host Compose fixture with
 explicit route rebinding.
+
+After measuring recovery, the writer stops. A fresh exact-version query from
+shard 8 must return two `links` paths: one within shard 8 and one ending on
+shard 7. The fixture kills the remaining follower on shard 7 and repeats the
+same request through the live gateway. It checks the HTTP error body, probes
+the running minority replica's fixed-read gRPC handler using HTTP/2-enabled
+`curl`, and checks new quorum barriers on the coordinator and shard 8 after
+the rejection. The evidence records both complete baseline paths,
+the plausible local-only path, the error response and the two killed voter IDs.
+The preview1 deadline can surface as HTTP 503 `outcome_unknown`.

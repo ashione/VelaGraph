@@ -32,30 +32,41 @@ def post(address, action, body):
         return json.load(response)["result"]
 
 
-def submit(address, external, mutation):
+def write_once(address, external, mutation):
     external_id = bytes([external] * 16).hex()
     reply = post(address, "writes:submit", dict(external_id=external_id, mutation=mutation))
     status = reply["status"]
     if (reply["external_id"] != external_id or status["type"] != "committed"
-            or status["visible"] is not True):
-        raise RuntimeError(f"expected visible commit: {reply}")
-    return int(status["ordinal"])
+            or not isinstance(status["visible"], bool)):
+        raise RuntimeError(f"expected a commit for the original request: {reply}")
+    return int(status["ordinal"]), status["visible"]
 
 
-def edge(local_id):
-    return {"type": "create_edge", "edge": {"id": str(local_id), "from": SOURCE, "to": TARGET,
-                                            "label": "knows", "properties": {}}}
+def submit(address, external, mutation):
+    ordinal, visible = write_once(address, external, mutation)
+    if not visible:
+        raise RuntimeError(f"fixture write {external} committed at {ordinal} but is not visible")
+    return ordinal
 
 
-def paths(ids, origin, end):
+def edge(local_id, origin=SOURCE, end=TARGET, label="knows"):
+    return {"type": "create_edge", "edge": {"id": str(local_id), "from": origin, "to": end,
+                                            "label": label, "properties": {}}}
+
+
+def paths(ids, origin, end, owner=7):
     return [dict(type="path", elements=[dict(type="vertex", **origin),
-                                        dict(type="edge", partition=7, id=str(i)),
+                                        dict(type="edge", partition=owner, id=str(i)),
                                         dict(type="vertex", **end)]) for i in ids]
 
 
+def open_query(address, version, query):
+    return post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
+                ttl_millis=60000, query=query, page_size=64))
+
+
 def read_query(address, version, query, expected):
-    reply = post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
-                 ttl_millis=60000, query=query, page_size=64))
+    reply = open_query(address, version, query)
     session, page = reply["session"], reply["page"]
     if (session["version"] != str(version) or reply["query"] != query
             or page != dict(rows=expected, total=len(expected), offset=0,
@@ -99,40 +110,52 @@ def gateway(binary, config, root, phase, address):
                     proc.wait()
 
 
-def writer(address, commits, stop, attempts, errors):
+def unavailable_write(error, edge_id, started):
+    detail = json.load(error)["error"]["code"]
+    if error.code != 503 or detail != "outcome_unknown":
+        raise RuntimeError(f"unexpected write error {error.code} {detail}") from error
+    return dict(edge=edge_id, started=started, http=503, code=detail, unavailable=time.monotonic())
+
+
+def writer(address, commits, stop, attempts, interruptions):
     try:
         for local_id in range(20, 80):
+            decided = None
             while not stop.is_set():
                 started = time.monotonic()
                 try:
-                    version = submit(address, local_id, edge(local_id))
+                    version, visible = write_once(address, local_id, edge(local_id))
                 except HTTPError as error:
-                    detail = json.load(error)["error"]["code"]
-                    if error.code != 503 or detail != "outcome_unknown":
-                        raise RuntimeError(f"unexpected write error {error.code} {detail}") from error
-                    failure = dict(edge=local_id, started=started, http=error.code, code=detail,
-                                   unavailable=time.monotonic())
-                    attempts.append(failure)
-                    errors.put(failure)
-                    stop.wait(0.05)
-                    continue
+                    observation = unavailable_write(error, local_id, started)
                 except (ConnectionResetError, http.client.RemoteDisconnected):
-                    pass
+                    observation = None
                 except URLError as error:
                     if not isinstance(error.reason, (ConnectionRefusedError, ConnectionResetError)):
                         raise
+                    observation = None
                 else:
-                    stamp = time.monotonic()
-                    commits.put((stamp, local_id, version))
-                    attempts.append(dict(edge=local_id, version=version, received=stamp))
-                    break
-                attempts.append(dict(edge=local_id, unavailable=time.monotonic()))
+                    if decided is not None and decided != version:
+                        raise RuntimeError(f"retry of edge {local_id} changed ordinal {decided} to {version}")
+                    if visible:
+                        stamp = time.monotonic()
+                        commits.put((stamp, local_id, version))
+                        attempts.append(dict(edge=local_id, version=version, received=stamp))
+                        break
+                    decided = version
+                    observation = dict(edge=local_id, started=started, http=200,
+                                       ordinal=version, visible=False, received=time.monotonic())
+                if observation is not None:
+                    interruptions.put(observation)
+                    attempts.append(observation)
+                else:
+                    attempts.append(dict(edge=local_id, unavailable=time.monotonic()))
                 stop.wait(0.05)
             if stop.wait(0.1):
                 return
         raise RuntimeError("fixture write limit exhausted")
     except Exception as error:
         commits.put(error)
+        interruptions.put(error)
 
 
 def committed_after(commits, start, deadline):
@@ -148,10 +171,66 @@ def committed_after(commits, start, deadline):
     raise RuntimeError("no visible write before recovery deadline")
 
 
+def probe_fixed_handler(endpoint):
+    # The empty protobuf message reaches the fixed-read handler but cannot open
+    # a session. A published port, connection error or unimplemented RPC cannot pass.
+    method = "/velagraph.internal.query.v1.FixedQueryService/OpenFixed"
+    headers = subprocess.check_output(
+        ["curl", "--silent", "--show-error", "--noproxy", "*", "--http2-prior-knowledge", "--max-time", "3",
+         "--header", "content-type: application/grpc", "--header", "te: trailers", "--data-binary", "@-",
+         "--dump-header", "-", "--output", os.devnull, f"http://{endpoint}{method}"],
+        input=bytes(5), timeout=5).decode("ascii").lower().splitlines()
+    if not headers or headers[0].strip() != "http/2 200":
+        raise RuntimeError(f"minority endpoint returned unexpected HTTP status: {headers}")
+    if "grpc-status: 3" not in headers:
+        raise RuntimeError(f"minority fixed-read handler did not return INVALID_ARGUMENT: {headers}")
+    return dict(endpoint=endpoint, method=method, grpc_status="INVALID_ARGUMENT")
+
+
+def verify_quorum_loss(address, topology, old_name, leader):
+    # Both edges are owned by shard 8. One full path is local and the other
+    # needs shard 7 to validate the endpoint and reverse record.
+    local_vertex = dict(partition=8, id="2")
+    submit(address, 110, dict(type="create_vertex", partition=8,
+                              vertex=dict(id="2", labels=["team"], properties={})))
+    submit(address, 111, edge(11, TARGET, local_vertex, "links"))
+    version = submit(address, 112, edge(12, TARGET, SOURCE, "links"))
+    query = dict(partition=8, text="g.V(1).out('links').path()")
+    local_path = paths([11], TARGET, local_vertex, owner=8)
+    cross_path = paths([12], TARGET, SOURCE, owner=8)
+    baseline = read_query(address, version, query, local_path + cross_path)
+
+    follower, = [name for name, shard, _ in MEMBERS if shard == 7 and name not in (old_name, leader)]
+    topology.kill(follower)
+    start = time.monotonic()
+    try:
+        returned = open_query(address, version, query)
+    except HTTPError as error:
+        body = json.load(error)
+        code = body.get("error", {}).get("code")
+        # The preview1 outer request timer can expire before the shard returns
+        # its query-specific status. Both paths must return only an error.
+        allowed = {(503, "outcome_unknown"), (503, "query_unavailable"), (504, "query_deadline")}
+        if ((error.code, code) not in allowed
+                or body != {"api": "velagraph.http.preview1", "error": {"code": code}}):
+            raise RuntimeError(f"unexpected quorum-loss response: HTTP {error.code} {body}") from error
+        rejected = dict(http=error.code, body=body, seconds=time.monotonic()-start)
+    else:
+        raise RuntimeError(f"fresh fixed query succeeded without a required quorum: {returned}")
+    controls = {name: topology.ready(name) for name, shard, _ in MEMBERS if shard in (8, 9)}
+    if not all(controls.values()):
+        raise RuntimeError("coordinator or healthy participant has no quorum sample")
+    deadline = time.monotonic() + 5
+    healthy = {name: until(lambda: find_live(topology, name, sample), f"{name} quorum", deadline)
+               for name, sample in controls.items()}
+    return dict(version=version, query=query, baseline=baseline, healthy_path=local_path[0],
+                killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
+
+
 def scenario(binary, root, topology):
     # topology returns the independently elected identity and its published endpoints.
     old_name, old_status, config = topology.routes(None, 0)
-    stop, commits, attempts, errors = threading.Event(), Queue(), [], Queue()
+    stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
@@ -160,7 +239,7 @@ def scenario(binary, root, topology):
                        vertex=dict(id="1", labels=["person"], properties={})))
             old_version = submit(address, 3, edge(10))
             before = read_cut(address, old_version, [10])
-            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, errors))
+            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
             sample = topology.ready(old_name)
@@ -175,11 +254,25 @@ def scenario(binary, root, topology):
             # The old HTTP listener must observe the bad route before it is stopped.
             while True:
                 try:
-                    failure = errors.get(timeout=max(0, start + 20 - time.monotonic()))
+                    failure = interruptions.get(timeout=max(0, start + 20 - time.monotonic()))
                 except Empty:
                     raise RuntimeError("live gateway never reported an interrupted write") from None
+                if isinstance(failure, Exception):
+                    raise failure
                 if failure["started"] >= killed:
                     break
+            unavailable = failure
+            if failure["http"] == 200:
+                # An already-decided write can report visible=false on the old
+                # route. Require a separate write with a fresh identity to get 503.
+                started = time.monotonic()
+                try:
+                    write_once(address, 113, edge(13, label="outage-probe"))
+                except HTTPError as error:
+                    unavailable = unavailable_write(error, 13, started)
+                    unavailable["external_id"] = 113
+                else:
+                    raise RuntimeError("fresh write succeeded through the dead route")
         new_name, new_status, config = topology.routes(old_name, old_status["term"])
         with gateway(binary, config, root, "after", address) as recovered:
             first = read_cut(recovered, old_version, [10])
@@ -202,8 +295,9 @@ def scenario(binary, root, topology):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
-            return dict(before=before, first=first, reread=again, current=current, writes=attempts,
-                        interrupted_write=failure,
+            quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
+            return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
+                        interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
@@ -289,11 +383,20 @@ def main():
             raise RuntimeError(f"expected five distinct running containers: {containers}")
         result = scenario(args.gateway.resolve(), root, cluster)
         victim = containers[result["old_leader"][0]]
-        killed = json.loads(subprocess.check_output(["docker", "inspect", "--format",
-                            "{{json .State}}", victim], text=True))
-        if killed["Running"] or killed["ExitCode"] != 137:
-            raise RuntimeError(f"original leader did not exit on SIGKILL: {killed}")
-        result.update(containers=containers, killed_container=victim, exit_code=killed["ExitCode"])
+        follower = containers[result["quorum_loss"]["killed_follower"]]
+        for killed_id in (victim, follower):
+            state = json.loads(subprocess.check_output(["docker", "inspect", "--format",
+                               "{{json .State}}", killed_id], text=True))
+            if state["Running"] or state["ExitCode"] != 137:
+                raise RuntimeError(f"voter {killed_id} did not exit on SIGKILL: {state}")
+        survivor = containers[result["quorum_loss"]["minority"]]
+        running = subprocess.check_output(["docker", "inspect", "--format", "{{.State.Running}}", survivor],
+                                          text=True).strip()
+        if running != "true":
+            raise RuntimeError(f"minority voter {survivor} is no longer running")
+        result["quorum_loss"]["running_container"] = survivor
+        result.update(containers=containers, killed_container=victim, exit_code=137)
+        result["quorum_loss"].update(killed_container=follower, exit_code=137)
         result.update(image=image_id, member_sha256=sha256(args.member), gateway_sha256=sha256(args.gateway),
                       revision=subprocess.check_output(["git", "-C", str(Path(__file__).resolve().parent),
                                                         "rev-parse", "HEAD"], text=True).strip(),
