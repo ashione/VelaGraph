@@ -74,3 +74,38 @@ against independent observed shard snapshots without concurrent writes.
 Certified fixed-V reads and recovery under sustained write load
 remain in [#442](https://github.com/ashione/VelaGraph/issues/442).
 The physical-host drill is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
+
+### Reopen a fixed managed version after container failover
+
+The separate fixed-read driver uses the same five-service Compose topology.
+It starts one coordinator for the empty-baseline cohort, three TCP Raft voters
+for partition 7, and one voter for partition 8. Each has its own fresh volume.
+The containers run the ignored `compose_fixed::member` fixture from the
+Linux `managed_process` test executable. Build it with
+`cargo test --locked -p replicated-graph --test managed_process --no-run` on
+Linux and use the executable reported by Cargo. On a Mac, the same Linux
+binary is also available in the CoreHR lifecycle build handoff for the
+tested revision. Build the host gateway with
+`cargo build --locked -p replicated-graph --bin graph-service`.
+
+Use an existing local runtime image with a compatible Linux ABI (for example
+Ubuntu 24.04 for the Linux CI executable). The driver bind-mounts just that
+executable read-only. On an ARM Mac with an amd64 executable/image, set
+`DOCKER_DEFAULT_PLATFORM=linux/amd64`.
+
+```sh
+python3 scripts/raft-compose/fixed_read.py --member /path/to/linux/managed_process \
+  --gateway /path/to/host/graph-service --image IMAGE
+```
+
+The public HTTP gateway submits cross-shard edges and checks exact-version
+paths between two vertices with the same local ID. A bounded background writer
+keeps each request ID and payload across the outage. After SIGKILL and a
+higher-term election the driver starts a fresh host gateway on the same address,
+explicitly binding its member route to the new leader. It opens the old version,
+waits for two later visible write receipts, opens the old version again, and
+checks the complete ordered paths at the newer version. The 30-second bound
+starts at kill dispatch. The evidence directory retains the expected and actual
+pages, write receipts, serving identities, membership, timings, container IDs,
+binary digests and logs. This qualifies a single-host Compose fixture with
+explicit route rebinding.

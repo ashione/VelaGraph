@@ -68,6 +68,79 @@ async fn local_command(node: &NodeHandle, command: D1Command) -> anyhow::Result<
     Ok(())
 }
 
+async fn activate_fresh_member(
+    node: &NodeHandle,
+    shard: u64,
+    config: &ProcessConfig,
+) -> anyhow::Result<()> {
+    local_command(node, D1Command::Activate { shard, epoch: 1 }).await?;
+    local_command(
+        node,
+        D1Command::EnableManagedWrites {
+            shard,
+            epoch: 1,
+            expected_sequence: 0,
+            mode_id: target(shard).mode,
+        },
+    )
+    .await?;
+    if shard == 9 {
+        local_command(
+            node,
+            D1Command::EnableCoordinator {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+            },
+        )
+        .await?;
+        local_command(
+            node,
+            D1Command::Coordinator {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+                command: DecisionCommand::BindCohort {
+                    cohort: config.cohort.clone(),
+                },
+            },
+        )
+        .await?;
+    } else {
+        local_command(
+            node,
+            D1Command::EnableParticipant {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+                authority: authority(),
+            },
+        )
+        .await?;
+        if config.cohort.profile == CapacityProfile::ByteBound16MiBV1 {
+            activate_byte_bound_member(node, &authority(), &target(shard), &config.cohort).await?;
+        } else {
+            let mut journal = Journal::new(authority().mode).map_err(|e| anyhow!("{e:?}"))?;
+            journal
+                .apply(DecisionCommand::BindCohort {
+                    cohort: config.cohort.clone(),
+                })
+                .map_err(|e| anyhow!("{e:?}"))?;
+            local_command(
+                node,
+                D1Command::EnableVersionedReads {
+                    shard,
+                    epoch: 1,
+                    mode_id: target(shard).mode,
+                    journal,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Only the subprocess runs this ignored entrypoint; the ordinary suite cannot
 /// accidentally construct local handles in the gateway/client process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -94,72 +167,7 @@ async fn managed_node_child() -> anyhow::Result<()> {
     })
     .await?;
     if fresh {
-        local_command(&node, D1Command::Activate { shard, epoch: 1 }).await?;
-        local_command(
-            &node,
-            D1Command::EnableManagedWrites {
-                shard,
-                epoch: 1,
-                expected_sequence: 0,
-                mode_id: target(shard).mode,
-            },
-        )
-        .await?;
-        if shard == 9 {
-            local_command(
-                &node,
-                D1Command::EnableCoordinator {
-                    shard,
-                    epoch: 1,
-                    mode_id: target(shard).mode,
-                },
-            )
-            .await?;
-            local_command(
-                &node,
-                D1Command::Coordinator {
-                    shard,
-                    epoch: 1,
-                    mode_id: target(shard).mode,
-                    command: DecisionCommand::BindCohort {
-                        cohort: config.cohort.clone(),
-                    },
-                },
-            )
-            .await?;
-        } else {
-            local_command(
-                &node,
-                D1Command::EnableParticipant {
-                    shard,
-                    epoch: 1,
-                    mode_id: target(shard).mode,
-                    authority: authority(),
-                },
-            )
-            .await?;
-            if config.cohort.profile == CapacityProfile::ByteBound16MiBV1 {
-                activate_byte_bound_member(&node, &authority(), &target(shard), &config.cohort)
-                    .await?;
-            } else {
-                let mut journal = Journal::new(authority().mode).map_err(|e| anyhow!("{e:?}"))?;
-                journal
-                    .apply(DecisionCommand::BindCohort {
-                        cohort: config.cohort.clone(),
-                    })
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                local_command(
-                    &node,
-                    D1Command::EnableVersionedReads {
-                        shard,
-                        epoch: 1,
-                        mode_id: target(shard).mode,
-                        journal,
-                    },
-                )
-                .await?;
-            }
-        }
+        activate_fresh_member(&node, shard, &config).await?;
     }
     // Opt-in transport selection is a test fixture property, never negotiation
     // or fallback. Existing fixtures continue to use only their original TCP.

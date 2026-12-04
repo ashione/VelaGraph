@@ -40,6 +40,9 @@ use velagraph::{
 // Share only fixture helpers, never another target's acceptance tests.
 include!("support/managed_process_fixture.rs");
 
+#[path = "support/compose_fixed_member.rs"]
+mod compose_fixed;
+
 fn limit() -> ReadLimit {
     ReadLimit {
         rows: 1000,
