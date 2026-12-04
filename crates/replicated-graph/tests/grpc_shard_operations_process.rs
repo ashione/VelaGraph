@@ -919,7 +919,7 @@ async fn lose_write_reply(
 ) -> anyhow::Result<()> {
     let proxy = Proxy::start(endpoint).await?;
     let mut slow = Client::connect(proxy.address, identity, Duration::from_millis(500)).await?;
-    slow.probe(SHARD).await?;
+    slow.probe(request.shard).await?;
     proxy.paused.send(true)?;
     let before_gate = format!("{:?}", proxy.evidence);
     let pending_request = request.clone();
@@ -947,6 +947,20 @@ async fn lose_write_reply(
     );
     proxy.paused.send(false)?;
     Ok(())
+}
+
+/// First half of the Compose failover fixture. The Python driver keeps the original
+/// request file for graph-client to submit to the replacement leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the isolated scripts/raft-compose cluster"]
+async fn compose_withhold_write_response() -> anyhow::Result<()> {
+    let endpoint: SocketAddr = std::env::var("VELAGRAPH_COMPOSE_WRITE_ENDPOINT")?.parse()?;
+    ensure!(endpoint.ip().is_loopback(), "expected a local Compose port");
+    let identity: RemoteIdentity =
+        serde_json::from_str(&std::env::var("VELAGRAPH_COMPOSE_WRITE_IDENTITY")?)?;
+    let bytes = std::fs::read(std::env::var("VELAGRAPH_COMPOSE_WRITE_FILE")?)?;
+    let request = serde_json::from_slice(&bytes)?;
+    lose_write_reply(endpoint, identity, &request).await
 }
 
 async fn cached_adapter_unknown_outcome(

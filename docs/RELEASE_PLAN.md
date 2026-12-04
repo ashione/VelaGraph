@@ -153,12 +153,14 @@ and resource amplification. Separate multi-machine tests are required before
 any horizontal-throughput or HA claim. Research established systems before
 freezing uncertain designs; no workload-specific fast path.
 
-Fixed-membership failover acceptance has two planned stages.
+Fixed-membership failover acceptance spans two environments.
 
 - [#442](https://github.com/ashione/VelaGraph/issues/442) covers single-host
   Docker Compose. It pairs a three-voter partition with a second partition of
   the same graph to check labeled traversals across containers during leader
-  loss and quorum loss. See the [distributed-query verification scope](DISTRIBUTED_QUERY.md#verification-scope).
+  loss and quorum loss. Its optional D1 write check retries the original request
+  after a withheld reply and election. The certified read and sustained-load
+  gates remain open. See the [Compose regression](../scripts/raft-compose/README.md).
 - [#397](https://github.com/ashione/VelaGraph/issues/397) requires a three-voter
   group across at least two physical machines. Under load, measure time from
   leader loss to successful pinned-version reads and prepared write retries

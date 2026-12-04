@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 from graph_client_demo import expect_failure, invoke, run_client
+from write_retry import build_reply_gate, retry_original, submit_with_lost_reply, verify_retry_state
 
 # Service name, group, replica. Partitions 10 and 20 are assigned explicitly.
 NODES = [("meta", 1, 1), ("voter1", 2, 1), ("voter2", 2, 2), ("voter3", 2, 3), ("other", 3, 1)]
@@ -35,6 +36,7 @@ class Cluster:
         self.command = ["docker", "compose", "-p", self.project, "-f", str(HERE / "compose.yaml")]
         self.ctl = ctl
         self.control = {}
+        self.graph = {}
 
     def compose(self, *args, **options):
         return subprocess.run([*self.command, *args], env=self.env, check=True, **options)
@@ -43,9 +45,9 @@ class Cluster:
         return self.compose("port", service, str(port), capture_output=True,
                             text=True, timeout=10).stdout.strip()
 
-    def status(self, name):
+    def status(self, name, timeout=6):
         result = subprocess.run([self.ctl, self.control[name], "status"],
-                                capture_output=True, text=True, timeout=6, check=True)
+                                capture_output=True, text=True, timeout=timeout, check=True)
         return json.loads(result.stdout)["Status"]
 
     def kill(self, name):
@@ -62,23 +64,53 @@ def until(probe, description, deadline):
         else:
             if result and time.monotonic() <= deadline:
                 return result
-        time.sleep(0.1)
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     raise RuntimeError(f"timed out waiting for {description}: {last}")
 
 
-def elected(cluster, candidates):
+def elected(cluster, candidates, deadline, previous_term=0):
     for replica in candidates:
-        status = cluster.status(f"voter{replica}")
-        if status["id"] == status["leader"] == replica and status["raft"]["role"] == "Leader":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            status = cluster.status(f"voter{replica}", timeout=min(6, remaining))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if (status["id"] == status["leader"] == replica and status["raft"]["role"] == "Leader"
+                and status["raft"]["term"] > previous_term):
             return status
     return None
+
+
+def recover_leader(cluster, root, client, before, survivors, start, request_id):
+    deadline = start + 30
+    candidates = list(survivors)
+
+    def probe():
+        leader = elected(cluster, candidates, deadline, before["raft"]["term"])
+        if leader is None:
+            return None
+        if request_id is None:
+            return leader, {}
+        duplicate = retry_original(cluster, root, client, leader["id"], start, deadline, request_id)
+        if duplicate is not None:
+            return leader, {"write_retry": duplicate}
+        # A survivor can briefly still report itself as leader after rejecting a write.
+        candidates.remove(leader["id"])
+        candidates.append(leader["id"])
+        return None
+
+    return until(probe, "new leader and original write" if request_id is not None else "new leader",
+                 deadline)
 
 
 def prepare(cluster, root, client):
     routes = []
     for name, group, replica in NODES:
         cluster.control[name] = cluster.port(name, 7001)
-        routes.append(dict(group=group, node=replica, endpoint=cluster.port(name, 7002)))
+        cluster.graph[name] = cluster.port(name, 7002)
+        routes.append(dict(group=group, node=replica, endpoint=cluster.graph[name]))
         until(lambda: cluster.status(name)["id"] == replica, f"{name} control", time.monotonic() + 30)
 
     config = root / "client.json"
@@ -145,11 +177,11 @@ def unavailable(failure):
             and error.get("message", "").startswith("Route(Storage(Unavailable("))
 
 
-def verify(client, config, deadline=None):
+def verify(client, config, deadline=None, replicated_sequence=4):
     evidence = []
     # Each vertex advances its shard once, as does each incident edge. The
     # healthy-partition self-loop advances that shard only once.
-    stamps = [dict(group=2, shard=102, epoch=1, sequence=4),
+    stamps = [dict(group=2, shard=102, epoch=1, sequence=replicated_sequence),
               dict(group=3, shard=103, epoch=1, sequence=5)]
     for query, expected in CASES:
         def read():
@@ -170,20 +202,24 @@ def verify(client, config, deadline=None):
     return evidence
 
 
-def scenario(cluster, root, client):
+def scenario(cluster, root, client, reply_gate):
     config = prepare(cluster, root, client)
-    before = until(lambda: elected(cluster, [1, 2, 3]), "initial leader", time.monotonic() + 30)
+    deadline = time.monotonic() + 30
+    before = until(lambda: elected(cluster, [1, 2, 3], deadline), "initial leader", deadline)
     baseline = verify(client, config)
+    request_id = None
+    if reply_gate:
+        request_id = submit_with_lost_reply(cluster, root, reply_gate, before["id"])
     survivors = [n for n in (1, 2, 3) if n != before["id"]]
     start = time.monotonic()
     cluster.kill(f"voter{before['id']}")
-    after = until(lambda: elected(cluster, survivors), "new leader", start + 30)
-    if after["raft"]["term"] <= before["raft"]["term"]:
-        raise RuntimeError(f"term did not advance: {before} -> {after}")
-    recovered = verify(client, config, start + 30)
+    after, write_evidence = recover_leader(cluster, root, client, before, survivors, start, request_id)
+    recovered = verify(client, config, start + 30, replicated_sequence=5 if reply_gate else 4)
     elapsed = time.monotonic() - start
     if elapsed > 30:
         raise RuntimeError(f"cross-partition reads recovered in {elapsed:.3f}s, over 30s")
+    if reply_gate:
+        write_evidence["write_retry"].update(verify_retry_state(cluster, root, client, after["id"]))
     other = next(n for n in survivors if n != after["id"])
     cluster.kill(f"voter{other}")
     error = expect_failure(client, config, *query_args(CASES[0][0]))
@@ -201,7 +237,7 @@ def scenario(cluster, root, client):
         raise RuntimeError("surviving minority control endpoint disappeared")
     return dict(topology=NODES, vertices=[(P1, 1, "person"), (P2, 1, "team")], edges=EDGES,
                 before=before, after=after, baseline=baseline, recovered=recovered,
-                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy)
+                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy, **write_evidence)
 
 
 def sha256(path):
@@ -237,6 +273,8 @@ def node_image(args, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write-retry", action="store_true",
+                        help="withhold a Write RPC reply and retry its original identity after election")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--image", help="reuse a local image with graph-node on PATH")
     source.add_argument("--node-binary", type=Path, help="package a prebuilt Linux graph-node")
@@ -256,6 +294,7 @@ def main():
 
     root = Path(tempfile.mkdtemp(prefix="velagraph-compose-evidence-"))
     print(f"Evidence directory: {root}", flush=True)
+    reply_gate = build_reply_gate(ROOT, root) if args.write_retry else None
     image_id = node_image(args, root)
     cluster = Cluster(image_id, ctl)
     provenance = dict(
@@ -276,7 +315,7 @@ def main():
     (root / "environment.json").write_text(json.dumps(provenance, indent=2))
     try:
         cluster.compose("up", "-d", timeout=60)
-        evidence = scenario(cluster, root, client)
+        evidence = scenario(cluster, root, client, reply_gate)
         evidence.update(provenance)
         (root / "result.json").write_text(json.dumps(evidence, indent=2))
         elapsed = evidence["kill_to_verified_queries_seconds"]

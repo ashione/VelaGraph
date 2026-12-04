@@ -284,15 +284,13 @@ secondary ordering. This CI-scale fixture is not the 200,000-person capacity
 benchmark, production HR data, recursive Gremlin or an HA/performance guarantee.
 
 The [three-process Raft test](../crates/d2-raft/tests/multi_process.rs) exercises
-leader loss and restart on one host. The planned [Compose regression (#442)](https://github.com/ashione/VelaGraph/issues/442)
-will exercise a client query across two partitions of one graph while a required
-partition changes leader. Its fixture will record where vertices and edges are
-stored and include a path with edges owned by both partitions. Distinct edge
-labels and repeated local vertex IDs will exercise label filtering and qualified
-identity. The client will compare incoming and outgoing traversal results and
-multiplicities with the fixture at the same pinned version before leader loss
-and after recovery. If the required partition loses quorum, the affected query
-must fail even when the healthy partition holds matching rows.
+leader loss and restart on one host. The [Compose regression](../scripts/raft-compose/README.md)
+uses five containers to compare qualified paths and multiplicities across two
+partitions before and after leader loss. A required partition without quorum
+fails the query while the healthy partition still serves its local vertex.
+The optional write-retry run checks a committed D1 write with a withheld reply
+at the replacement leader. The graph reads use observed per-shard snapshots.
+Certified fixed-version reads under load remain part of [#442](https://github.com/ashione/VelaGraph/issues/442).
 
 ## Bounded vertex deduplication
 
