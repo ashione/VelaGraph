@@ -371,8 +371,8 @@ fn batch_report_only_contains_view_versions_that_coexisted() {
         .unwrap();
     // The writer always applies FIRST and then SECOND at each offset. At any
     // real snapshot FIRST can lead SECOND by exactly one step or tie it.
-    let (published, wait_for_first) = sync_channel(0);
-    let (resume, wait_for_reader) = sync_channel(0);
+    let (published, wait_for_first) = sync_channel(1);
+    let (resume, wait_for_reader) = sync_channel(1);
     std::thread::scope(|scope| {
         let replica = &replica;
         let control = &control;
