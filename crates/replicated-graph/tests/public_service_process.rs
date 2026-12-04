@@ -856,6 +856,14 @@ async fn conditional_source_delta_retry_after_ack_loss_and_gateway_restart() -> 
     // source event commits before the old request is explicitly resubmitted.
     let (status, receipt) = post(address, "/preview1/writes:status", first.clone()).await?;
     assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["result"]["external_id"], first["external_id"]);
+    let transaction = receipt["result"]["transaction_id"]
+        .as_str()
+        .expect("a committed mutation has a transaction ID");
+    assert_eq!(transaction.len(), 32);
+    assert!(transaction
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     assert_eq!(receipt, discarded);
     let (status, advanced) = post(
         address,
