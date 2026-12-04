@@ -699,39 +699,21 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
     Ok(())
 }
 
-/// Lose the public acknowledgement only after the real gateway completed Submit.
-/// Recovery uses the persisted request at another ingress, not a mutation retry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_write_ack_recovers_original_decision_through_other_gateway() -> anyhow::Result<()> {
+async fn submit_without_ack(
+    owner_address: SocketAddr,
+    original: &Value,
+) -> anyhow::Result<(u16, Value)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let (coordinator, a, b) = tokio::try_join!(
-        NodeProcess::start(9, true),
-        NodeProcess::start(7, true),
-        NodeProcess::start(8, true)
-    )?;
-    let directory = tempfile::tempdir()?;
-    let config = json!({"binding":binding(),"coordinator":{"endpoint":coordinator.ready.control,"identity":identity(9)},"members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},{"endpoint":b.ready.control,"identity":identity(8),"graph_endpoint":b.ready.graph}]});
-    let config_path = directory.path().join("service.json");
-    fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    let mut owner =
-        ServiceProcess::start(&config_path, directory.path().join("owner.stdout")).await?;
-    let mut other =
-        ServiceProcess::start(&config_path, directory.path().join("other.stdout")).await?;
-    assert_ne!(owner.child.id(), other.child.id());
-    let original = vertex(1, 7, "1");
-
     // One-shot fault ingress: consume exactly this bounded HTTP request, forward
     // it once, then discard the entire real response. No timing race or sleep
     // decides whether the write committed before the client loses its ACK.
-    let body = serde_json::to_vec(&original)?;
+    let body = serde_json::to_vec(original)?;
     let mut request = format!("POST /preview1/writes:submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
     request.extend_from_slice(&body);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let expected_request = request.clone();
     let forwarded = original.clone();
-    let owner_address = owner.address;
     let fault = tokio::spawn(async move {
         tokio::time::timeout(BUDGET, async move {
             let (mut client, _) = listener.accept().await?;
@@ -761,7 +743,30 @@ async fn lost_write_ack_recovers_original_decision_through_other_gateway() -> an
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let (status, discarded_ack) = fault.await??;
+    fault.await?
+}
+
+/// Lose the public acknowledgement only after the real gateway completed Submit.
+/// Recovery uses the persisted request at another ingress, not a mutation retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_write_ack_recovers_original_decision_through_other_gateway() -> anyhow::Result<()> {
+    let (coordinator, a, b) = tokio::try_join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true)
+    )?;
+    let directory = tempfile::tempdir()?;
+    let config = json!({"binding":binding(),"coordinator":{"endpoint":coordinator.ready.control,"identity":identity(9)},"members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},{"endpoint":b.ready.control,"identity":identity(8),"graph_endpoint":b.ready.graph}]});
+    let config_path = directory.path().join("service.json");
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let mut owner =
+        ServiceProcess::start(&config_path, directory.path().join("owner.stdout")).await?;
+    let mut other =
+        ServiceProcess::start(&config_path, directory.path().join("other.stdout")).await?;
+    assert_ne!(owner.child.id(), other.child.id());
+    let original = vertex(1, 7, "1");
+
+    let (status, discarded_ack) = submit_without_ack(owner.address, &original).await?;
     assert_eq!(status, 200, "{discarded_ack}");
     assert_eq!(
         discarded_ack["result"]["status"],
@@ -799,6 +804,159 @@ async fn lost_write_ack_recovers_original_decision_through_other_gateway() -> an
     );
     assert!(opened["result"]["page"]["next"].is_null());
     other.graceful_stop().await?;
+    Ok(())
+}
+
+/// Model one source stream mapped exclusively to one managed vertex. Its
+/// source offset is an ordinary guarded property, independent of the graph ordinal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_source_delta_retry_after_ack_loss_and_gateway_restart() -> anyhow::Result<()> {
+    let (coordinator, a, b) = tokio::try_join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true)
+    )?;
+    let directory = tempfile::tempdir()?;
+    let config = json!({"binding":binding(),"coordinator":{"endpoint":coordinator.ready.control,"identity":identity(9)},"members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},{"endpoint":b.ready.control,"identity":identity(8),"graph_endpoint":b.ready.graph}]});
+    let config_path = directory.path().join("service.json");
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let mut owner =
+        ServiceProcess::start(&config_path, directory.path().join("before.stdout")).await?;
+    let mut seed = vertex(1, 7, "1");
+    seed["mutation"]["vertex"]["properties"] =
+        json!({"label_value":{"type":"text","value":"seed"}});
+    let (status, body) = post(owner.address, "/preview1/writes:submit", seed).await?;
+    assert_eq!(status, 200, "{body}");
+
+    let integer = |offset: u64| json!({"type":"integer","value":offset.to_string()});
+    let delta = |id: u8, previous: Option<u64>, next: u64, value: &str| {
+        let predecessor = match previous {
+            Some(offset) => json!({"type":"value","value":integer(offset)}),
+            None => json!({"type":"missing"}),
+        };
+        json!({"external_id":format!("{id:02x}").repeat(16),"mutation":{
+            "type":"patch_vertex_if","vertex":{"partition":7,"id":"1"},
+            "conditions":{"source_offset":predecessor},
+            "patch":{"set":{"source_offset":integer(next),"label_value":{"type":"text","value":value}},"remove":[]}
+        }})
+    };
+    let first = delta(2, None, 17, "first");
+    let (status, discarded) = submit_without_ack(owner.address, &first).await?;
+    assert_eq!(status, 200, "{discarded}");
+    assert_eq!(
+        discarded["result"]["status"],
+        json!({"type":"committed","ordinal":"2","visible":true})
+    );
+    owner.graceful_stop().await?;
+    let mut replacement =
+        ServiceProcess::start(&config_path, directory.path().join("after.stdout")).await?;
+    let address = replacement.address;
+
+    // The recovering client has only its original ID and mutation. A later
+    // source event commits before the old request is explicitly resubmitted.
+    let (status, receipt) = post(address, "/preview1/writes:status", first.clone()).await?;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt, discarded);
+    let (status, advanced) = post(
+        address,
+        "/preview1/writes:submit",
+        delta(3, Some(17), 41, "second"),
+    )
+    .await?;
+    assert_eq!(status, 200, "{advanced}");
+    assert_eq!(
+        advanced["result"]["status"],
+        json!({"type":"committed","ordinal":"3","visible":true})
+    );
+    let (status, duplicate) = post(address, "/preview1/writes:submit", first).await?;
+    assert_eq!(status, 200, "{duplicate}");
+    assert_eq!(duplicate, receipt);
+
+    let conflicting = delta(2, None, 17, "conflicting");
+    for route in ["/preview1/writes:status", "/preview1/writes:submit"] {
+        let (status, error) = post(address, route, conflicting.clone()).await?;
+        assert_eq!(
+            (status, &error["error"]["code"]),
+            (409, &json!("identity_mismatch"))
+        );
+    }
+    for rejected in [
+        delta(4, None, 50, "missing"),
+        delta(5, Some(17), 60, "stale"),
+    ] {
+        let (status, error) = post(address, "/preview1/writes:submit", rejected.clone()).await?;
+        assert_eq!(
+            (status, &error["error"]["code"]),
+            (409, &json!("precondition_failed"))
+        );
+        let (status, lookup) = post(address, "/preview1/writes:status", rejected).await?;
+        assert_eq!(status, 200, "{lookup}");
+        assert_eq!(lookup["result"]["status"], json!({"type":"absent"}));
+    }
+
+    // The public fixed-session Traverse entry point supports selected valueMap.
+    // Read payload and source cursor together at every committed graph version.
+    let mut fixed = pb::fixed_session_service_client::FixedSessionServiceClient::new(
+        grpc_channel(replacement.grpc).await?,
+    );
+    for (version, expected_v, offset, value) in [
+        (Some(1), 1, None, "seed"),
+        (Some(2), 2, Some(17), "first"),
+        (None, 3, Some(41), "second"),
+    ] {
+        let session = fixed
+            .open(pb::FixedOpenRequest {
+                context: context(),
+                version,
+                ttl_millis: 60_000,
+            })
+            .await?
+            .into_inner()
+            .session
+            .unwrap();
+        assert_eq!(session.version, expected_v);
+        let response = fixed
+            .traverse(fixed_request(
+                &session,
+                "g.V(1).valueMap('label_value','source_offset')",
+            ))
+            .await?
+            .into_inner();
+        assert_eq!(response.session.as_ref(), Some(&session));
+        let property = |key: &str, kind| pb::SelectedProperty {
+            key: key.into(),
+            values: vec![pb::Scalar { kind: Some(kind) }],
+        };
+        let mut properties = vec![property(
+            "label_value",
+            pb::scalar::Kind::Text(value.into()),
+        )];
+        if let Some(offset) = offset {
+            properties.push(property("source_offset", pb::scalar::Kind::Integer(offset)));
+        }
+        let expected = pb::PropertyMap {
+            source: Some(pb::QualifiedElement {
+                kind: Some(pb::qualified_element::Kind::Vertex(pb::Entity {
+                    partition: 7,
+                    id: 1,
+                })),
+            }),
+            properties,
+        };
+        assert_eq!(
+            response.data.unwrap().rows,
+            vec![pb::Row {
+                kind: Some(pb::row::Kind::PropertyMap(expected))
+            }]
+        );
+        fixed
+            .close(pb::FixedCloseRequest {
+                context: context(),
+                session: Some(session),
+            })
+            .await?;
+    }
+    replacement.graceful_stop().await?;
     Ok(())
 }
 
