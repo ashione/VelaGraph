@@ -357,14 +357,18 @@ async fn public_submit_queue_expiry_preserves_admitted_write_and_skips_waiters()
                 ..
             }
         ));
-        assert_eq!(
-            client
-                .request(
-                    Operation::Submit(waiter.clone()),
-                    Duration::from_millis(500)
-                )
-                .await,
-            Err(Error::Unknown)
+        let timeout = Duration::from_millis(500);
+        let start = Instant::now();
+        let result = client
+            .request(Operation::Submit(waiter.clone()), timeout)
+            .await;
+        let elapsed = start.elapsed();
+        assert_eq!(result, Err(Error::Unknown));
+        // A premature disconnect can also return Unknown with only Queue reached.
+        // Allow slack for propagating the remaining budget in whole milliseconds.
+        assert!(
+            elapsed >= timeout - Duration::from_millis(50),
+            "{case} ended early after {elapsed:?}"
         );
         // The client can time out before the server drops the handler. Hold
         // the winner until the server reports exactly where this attempt ended.
