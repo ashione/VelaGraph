@@ -1402,3 +1402,99 @@ fn range_page_envelopes_enforce_explicit_full_result_cardinality() {
     })];
     assert_eq!(synthetic(operation, impossible), Err(Error::Identity));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_fixed_sessions_recover_distinct_cuts_on_the_elected_data_replica() {
+    let _test = TEST_GATE.lock().await;
+    let mut f = Fixture::new().await;
+    let group = f.cluster.in_group(7);
+    let initial = f.nodes[1].clone();
+    let mut survivors = Vec::new();
+    for id in [2, 3] {
+        let replica = Arc::new(group.start(id).await.unwrap());
+        initial
+            .raft
+            .add_learner(
+                id,
+                openraft::BasicNode {
+                    addr: format!("inproc://7/{id}"),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        survivors.push(replica);
+    }
+    initial
+        .raft
+        .change_membership(std::collections::BTreeSet::from([1, 2, 3]), false)
+        .await
+        .unwrap();
+    let gateway = f.gateway().await;
+    for write in [create(1, 7, 1), create(2, 8, 1)] {
+        committed(&call(&gateway, Operation::Submit(write)).await.unwrap());
+    }
+    let add_edge = |id, external| {
+        Operation::Submit(Write {
+            external_id: [external; 16],
+            mutation: Mutation::CreateEdge {
+                edge: EdgeData { id, ..edge() },
+            },
+        })
+    };
+    let path = |id| {
+        QueryRow::Path(vec![
+            Q::Vertex {
+                partition: 7,
+                id: 1,
+            },
+            Q::Edge { partition: 7, id },
+            Q::Vertex {
+                partition: 8,
+                id: 1,
+            },
+        ])
+    };
+    let text = "g.V(1).out('knows').path()";
+    let (_, old_v) = committed(&call(&gateway, add_edge(10, 3)).await.unwrap());
+    let old = open(&gateway, Some(old_v)).await;
+    assert_eq!(traverse(&gateway, &old, text).await.unwrap(), [path(10)]);
+    close(&gateway, old).await;
+    let (_, new_v) = committed(&call(&gateway, add_edge(20, 4)).await.unwrap());
+    assert!(new_v > old_v);
+    // Discard all gateway sessions. The new owner must capture the old cut again.
+    gateway.shutdown().await;
+    let term = initial.raft.metrics().borrow().current_term;
+    group.shutdown(&initial).await;
+    let elected = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for (index, replica) in survivors.iter().enumerate() {
+                let metrics = replica.raft.metrics().borrow().clone();
+                if metrics.current_leader == Some(replica.id)
+                    && metrics.current_term > term
+                    && replica.raft.ensure_linearizable().await.is_ok()
+                {
+                    return index;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a surviving voter must serve a quorum read");
+    // This fixture has static routes and explicitly binds the gateway to the successor.
+    f.nodes[1] = survivors.swap_remove(elected);
+    let recovered = f.gateway().await;
+    for (version, expected) in [(old_v, vec![path(10)]), (new_v, vec![path(10), path(20)])] {
+        let session = open(&recovered, Some(version)).await;
+        assert_eq!(session.version, version);
+        assert_eq!(
+            traverse(&recovered, &session, text).await.unwrap(),
+            expected
+        );
+        close(&recovered, session).await;
+    }
+    recovered.shutdown().await;
+    group.shutdown(&survivors[0]).await;
+    f.stop().await;
+}
