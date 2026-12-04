@@ -105,14 +105,32 @@ class UnsupportedBinlogGroup(ValueError):
     pass
 
 
+def dump_log(prefix, path, start, stop=None):
+    options = [f"--start-position={start}"]
+    if stop is not None:
+        options.append(f"--stop-position={stop}")
+    return subprocess.run([prefix / "bin/mariadb-binlog", "--no-defaults",
+                           "--verify-binlog-checksum", "--base64-output=DECODE-ROWS",
+                           "--verbose", *options, path],
+                          capture_output=True, text=True, check=True, timeout=30).stdout
+
+
 def decode_binlog(prefix, data, cut, end):
-    require(cut[0] == end[0] and cut[1] < end[1], f"unexpected log interval {cut} -> {end}")
-    require(re.fullmatch(r"probe-bin\.[0-9]+", cut[0]), "unexpected local binlog filename")
-    decoded = subprocess.run([prefix / "bin/mariadb-binlog", "--no-defaults",
-                              "--base64-output=DECODE-ROWS", "--verbose",
-                              f"--start-position={cut[1]}", f"--stop-position={end[1]}",
-                              data / cut[0]], capture_output=True, text=True, check=True,
-                             timeout=30).stdout
+    for name, offset in (cut, end):
+        require(re.fullmatch(r"probe-bin\.[0-9]{6}", name) and offset >= 4,
+                f"invalid fixture coordinate {(name, offset)}")
+    start = cut[1]
+    if cut[0] != end[0]:
+        # Only cross when the very next event at the durable offset is a real
+        # Rotate, ends at EOF, and names exactly the successor being opened.
+        old = data / cut[0]
+        tail = dump_log(prefix, old, start)
+        rotate = rf"^# at {start}\n#[^\n]*?end_log_pos {old.stat().st_size}\b[^\n]*?Rotate to {re.escape(end[0])}\s+pos:\s*4\s*$"
+        require(int(end[0][-6:]) == int(cut[0][-6:]) + 1 and re.search(rotate, tail, re.M),
+                "missing rotation at the acknowledged transaction boundary")
+        start = 4
+    require(start < end[1], f"empty or reversed interval {cut} -> {end}")
+    decoded = dump_log(prefix, data / end[0], start, end[1])
     # Parse only the complete ROW/FULL images supported by this fixture.
     image = re.compile(r"### UPDATE `probe`\.`balance`\n### WHERE\n###   @1=(\d+)\n"
                        r"###   @2=(-?\d+)\n### SET\n###   @1=(\d+)\n###   @2=(-?\d+)\n")
@@ -187,6 +205,21 @@ def probe(prefix, socket, user, data):
                     writer_commit=end, gtid=delivery["gtid"], xid=delivery["xid"])
 
 
+def rotate_and_commit(socket, user, cut):
+    with connect(socket, user) as conn, conn.cursor() as writer:
+        require(master_position(writer) == cut, "source moved before rotation")
+        writer.execute("FLUSH BINARY LOGS")
+        writer.execute("START TRANSACTION")
+        writer.execute("UPDATE probe.balance SET amount=70 WHERE id=1")
+        writer.execute("UPDATE probe.balance SET amount=130 WHERE id=2")
+        writer.execute("COMMIT")
+        end = master_position(writer)
+        require(end[0] != cut[0], "source did not rotate")
+        check_contents(query(writer, "SELECT id, amount FROM probe.balance ORDER BY id"),
+                       ((1, 70), (2, 130)))
+        return end
+
+
 def reject_ddl_span(prefix, socket, user, data, cut):
     # A DDL GTID has no row images or XID. It must not be swallowed by the next transaction.
     with connect(socket, user) as conn, conn.cursor() as writer:
@@ -198,7 +231,7 @@ def reject_ddl_span(prefix, socket, user, data, cut):
         writer.execute("COMMIT")
         end = master_position(writer)
     tail = decode_binlog(prefix, data, after_ddl, end)
-    check_contents(tail["rows"], [[1, 85, 110], [2, 115, 90]])
+    check_contents(tail["rows"], [[1, 70, 110], [2, 130, 90]])
     try:
         decode_binlog(prefix, data, cut, end)
     except UnsupportedBinlogGroup:
@@ -218,9 +251,10 @@ def main():
             evidence = probe(prefix, socket, user, data)
             if args.graph_probe:
                 from probe_innodb_replay import replay
+                evidence["rotated_commit"] = rotate_and_commit(socket, user, evidence["writer_commit"])
                 evidence["graph"] = replay(args.graph_probe.resolve(), Path(directory), prefix, data,
                                            evidence, decode_binlog)
-                reject_ddl_span(prefix, socket, user, data, evidence["writer_commit"])
+                reject_ddl_span(prefix, socket, user, data, evidence["rotated_commit"])
                 evidence["rejected_ddl_span"] = True
             print(json.dumps(evidence, sort_keys=True))
 

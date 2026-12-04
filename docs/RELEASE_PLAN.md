@@ -148,7 +148,11 @@ vertex updates and a receipt for the decoded GTID, XID, coordinates and images.
 The consumer exits after commit and before replacing its separate cursor file.
 Redelivery from that file verifies the stored receipt and acknowledges the
 transaction without advancing the local RocksDB sequence. This tests one source
-incarnation, one binlog file and one transaction in one partition. A continuous
+incarnation and two consecutive two-row commits in one graph partition. It
+rotates the binlog between commits and resumes from the persisted file and offset.
+The next event in the old file must rotate to the named successor at position 4.
+If that successor is missing, the graph receipt and cursor stay at the first commit.
+The fixture retains the latest receipt for crash recovery. A continuous
 CDC adapter, managed graph certification and multi-partition application remain open.
 
 Three linked missing-capability issues:

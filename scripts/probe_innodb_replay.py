@@ -1,5 +1,6 @@
-"""Exercise the single-transaction graph consumer against the disposable source's real log."""
+"""Exercise the graph consumer against the disposable source's real log."""
 import json
+import shutil
 import subprocess
 
 
@@ -25,9 +26,9 @@ def replay(binary, root, prefix, data, source, decode):
     def cursor():
         return json.loads((work / "cursor.json").read_text())
 
-    def read(directory):
+    def read(directory, target):
         # Every delivery (including retry) starts at the actual persisted consumer cursor.
-        return decode(prefix, directory, cursor(), end)
+        return decode(prefix, directory, cursor(), target)
 
     run("seed", {"cut": cut, "rows": source["frozen"]})
     initial = inspect()
@@ -43,14 +44,14 @@ def replay(binary, root, prefix, data, source, decode):
             with (data / cut[0]).open("rb") as log:
                 (broken / cut[0]).write_bytes(log.read(end[1] - 1))
         try:
-            read(broken)
+            read(broken, end)
         except (subprocess.CalledProcessError, ValueError):
             pass
         else:
             raise ValueError(f"accepted unavailable transaction (truncated={truncated})")
         check((inspect(), cursor()), (initial, list(cut)), "failed source read")
 
-    delivery = read(data)
+    delivery = read(data, end)
     check((delivery["gtid"], delivery["xid"]), (source["gtid"], source["xid"]), "source identity")
     # A bad second row must abort the first staged update and the receipt.
     invalid = json.loads(json.dumps(delivery))
@@ -58,23 +59,54 @@ def replay(binary, root, prefix, data, source, decode):
     run("apply", invalid, 1)
     check((inspect(), cursor()), (initial, list(cut)), "failed graph transaction")
 
-    run("crash-after-commit", delivery, 73)
-    committed = inspect()
-    check(committed["receipt"], delivery, "graph receipt after crash")
-    check(committed["rows"], [list(row) for row in source["fresh"]], "graph query after crash")
-    if committed["sequence"] <= initial["sequence"]:
-        raise ValueError("graph sequence did not advance")
-    check(cursor(), list(cut), "external offset after crash")
+    def commit_and_restart(event, expected_rows, previous):
+        run("crash-after-commit", event, 73)
+        committed = inspect()
+        check(committed["receipt"], event, "graph receipt after crash")
+        check(committed["rows"], expected_rows, "graph query after crash")
+        if committed["sequence"] <= previous["sequence"]:
+            raise ValueError("graph sequence did not advance")
+        check(cursor(), event["cut"], "external offset after crash")
 
-    # Same transaction identity with altered payload cannot acknowledge the source.
-    run("apply", invalid, 1)
-    check((inspect(), cursor()), (committed, list(cut)), "conflicting redelivery")
-    redelivery = read(data)
-    check(redelivery, delivery, "decoded transaction on restart")
-    run("apply", redelivery)
-    recovered = inspect()
-    check(recovered, committed, "rows, local graph sequence and receipt after restart")
-    check(cursor(), list(end), "acknowledged source commit")
-    return dict(seed_sequence=initial["sequence"], committed_sequence=committed["sequence"],
-                replayed_sequence=recovered["sequence"], rows=recovered["rows"],
-                receipt=recovered["receipt"], cursor_after_crash=cut, cursor_after_replay=cursor())
+        conflicting = json.loads(json.dumps(event))
+        conflicting["rows"][1][2] += 1
+        run("apply", conflicting, 1)
+        check((inspect(), cursor()), (committed, event["cut"]), "conflicting redelivery")
+        redelivery = read(data, event["end"])
+        check(redelivery, event, "decoded transaction on restart")
+        run("apply", redelivery)
+        check(inspect(), committed, "rows, local graph sequence and receipt after restart")
+        check(cursor(), event["end"], "acknowledged source commit")
+        return dict(seed_sequence=previous["sequence"], committed_sequence=committed["sequence"],
+                    replayed_sequence=inspect()["sequence"], rows=committed["rows"],
+                    receipt=committed["receipt"], cursor_after_crash=event["cut"],
+                    cursor_after_replay=cursor())
+
+    first = commit_and_restart(delivery, [list(row) for row in source["fresh"]], initial)
+    checkpoint = inspect()
+    rotated = source["rotated_commit"]
+    # Retain the complete predecessor (including its Rotate event), but omit the successor.
+    archive = root / "incomplete-archive"
+    archive.mkdir()
+    shutil.copyfile(data / end[0], archive / end[0])
+    try:
+        run("apply", read(archive, rotated))
+    except subprocess.CalledProcessError as error:
+        check(error.cmd[-1], archive / rotated[0], "missing successor during decoding")
+    else:
+        raise ValueError("accepted a missing rotated file")
+    check((inspect(), cursor()), (checkpoint, list(end)), "missing successor")
+
+    second_event = read(data, rotated)
+    check(second_event["rows"], [[1, 85, 70], [2, 115, 130]], "rotated before/after images")
+    # The coordinate alone cannot authorize a gap in this source's GTID sequence.
+    stream, counter = second_event["gtid"].rsplit("-", 1)
+    skipped = dict(second_event, gtid=f"{stream}-{int(counter) + 1}")
+    run("apply", skipped, 1)
+    check((inspect(), cursor()), (checkpoint, list(end)), "missing intervening GTID")
+    second = commit_and_restart(second_event, [[1, 70], [2, 130]], checkpoint)
+    # An old delivery must never rewind a cursor already in the second file.
+    final = inspect()
+    run("apply", delivery, 1)
+    check((inspect(), cursor()), (final, list(rotated)), "stale first delivery")
+    return dict(first=first, second=second, missing_successor_cursor=list(end))
