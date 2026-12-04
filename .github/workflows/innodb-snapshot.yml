@@ -32,8 +32,9 @@ jobs:
       - name: Build the local VelaGraph transaction consumer
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
-          export LIBCLANG_PATH=$(dirname "$(find /usr/lib/llvm-*/lib -maxdepth 1 -name 'libclang.so*' -print -quit)")
+          sudo apt-get install -y --no-install-recommends libclang-18-dev
+          export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+          test -r "$LIBCLANG_PATH/libclang.so"
           cargo build --locked -p velagraph --example innodb_replay_probe
       - name: Prepare MariaDB tools for the disposable local instance
         run: |
