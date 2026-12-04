@@ -106,6 +106,63 @@ fn allocated_files(paths: &[&Path]) -> u64 {
 }
 
 #[cfg(unix)]
+#[test]
+fn spool_initialization_can_retry_an_empty_directory() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("spool");
+    let limit = NonZeroUsize::MIN;
+    // State after mkdir succeeded and before the ownership marker was created.
+    fs::create_dir(&root).unwrap();
+    let mut spool = ProjectionSpool::create(&root, limit).unwrap();
+    spool.begin("first").unwrap();
+    assert!(ProjectionSpool::create(&root, limit).is_err());
+    assert!(ProjectionSpool::open(&root, limit).is_err());
+    drop(spool);
+    let reopened = ProjectionSpool::open(&root, limit).unwrap();
+    assert_eq!(reopened.pending().unwrap(), ["first"]);
+
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join(".retiring"), b"keep").unwrap();
+    assert!(ProjectionSpool::create(&foreign, limit).is_err());
+    assert!(ProjectionSpool::open(&foreign, limit).is_err());
+    assert_eq!(fs::read(foreign.join(".retiring")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(foreign).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spool_requires_the_exact_generation_before_upload() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("spool");
+    let mut spool = ProjectionSpool::create(&root, NonZeroUsize::MIN).unwrap();
+    let sealed = spool.begin("Foo").unwrap();
+    build_members(&sealed, 2);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    assert!(spool.pending_path("foo").is_err());
+    assert!(spool
+        .publish(&store, "foo", &plan, async |_| panic!("wrong generation"))
+        .await
+        .is_err());
+    assert!(matches!(
+        backend.head(&object("foo")).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(spool.pending().unwrap(), ["Foo"]);
+    assert_eq!(spool.pending_path("Foo").unwrap(), sealed);
+    let receipt = spool
+        .publish(&store, "Foo", &plan, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(receipt.checkpoint_id, "Foo");
+    assert!(spool.pending().unwrap().is_empty());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn bounded_spool_preserves_retries_and_drains_across_reopen() {
     use checkpoint_object_store::projection_spool::ProjectionSpool;

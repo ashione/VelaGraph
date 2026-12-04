@@ -203,11 +203,15 @@ the caller can discard it after the attempt ends. Continue serving the previous
 directory until the new replica passes replay and read admission.
 
 With the `projection-sets` feature on Unix, `projection_spool::ProjectionSpool`
-manages a dedicated publisher directory on a local filesystem. Create it once
-with a nonzero pending limit. A publisher holds its exclusive lock, calls
+manages a dedicated publisher directory on a local filesystem. Initialize it
+with `create` and a nonzero pending limit. If initialization stops before the
+ownership marker is created, retry `create` on the empty directory. Once the
+marker exists, use `open`. A publisher holds its exclusive lock, calls
 `begin(id)` before building, and finishes and syncs the checkpoints in the
 returned directory. On restart, `open`, `pending` and `pending_path` locate
-unfinished work. Keep the roster and build inputs immutable across upload retries.
+unfinished work. Use the exact generation ID returned by `pending` when resuming
+or publishing, including its case. Keep the roster and build inputs immutable
+across upload retries.
 
 Call `publish` with the store, generation ID, roster and an idempotent callback
 that durably records the verified receipt in an external catalog. Failed uploads

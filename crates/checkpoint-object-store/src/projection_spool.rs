@@ -21,15 +21,22 @@ pub struct ProjectionSpool {
 }
 
 impl ProjectionSpool {
-    /// Initialize a fresh directory on a local filesystem with file locking,
-    /// atomic rename and directory sync. Its parent must already exist.
+    /// Initialize a new or empty directory on a local filesystem with file
+    /// locking, atomic rename and directory sync. Its parent must already exist.
     pub fn create(root: &Path, limit: NonZeroUsize) -> Result<Self> {
-        fs::create_dir(root)?;
-        let root = fs::canonicalize(root)?;
-        File::create_new(root.join(LOCK))?.sync_all()?;
-        File::open(&root)?.sync_all()?;
-        File::open(root.parent().expect("fresh child directory"))?.sync_all()?;
-        Self::open(&root, limit)
+        match fs::create_dir(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(root)?.is_dir()
+                    || fs::read_dir(root)?.next().transpose()?.is_some()
+                {
+                    return Err(e.into());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        File::create_new(root.join(LOCK))?;
+        Self::open(root, limit)
     }
 
     /// Reopen a dedicated spool. Interrupted retirement is retried before
@@ -41,6 +48,14 @@ impl ProjectionSpool {
             .write(true)
             .open(root.join(LOCK))?;
         lock.try_lock().map_err(std::io::Error::from)?;
+        // The creator may have exited immediately after creating the marker.
+        // Make both directory entries durable before accepting work on reopen.
+        lock.sync_all()?;
+        File::open(&root)?.sync_all()?;
+        let parent = root
+            .parent()
+            .ok_or_else(|| Error::Invalid("expected a spool below a parent directory".into()))?;
+        File::open(parent)?.sync_all()?;
         let spool = Self {
             root,
             limit,
@@ -79,11 +94,12 @@ impl ProjectionSpool {
 
     /// Reserve one generation slot before starting a build.
     pub fn begin(&mut self, id: &str) -> Result<PathBuf> {
-        let path = self.pending_path(id)?;
+        safe_id(id)?;
         self.finish_retirement()?;
         if self.pending()?.len() >= self.limit.get() {
             return Err(Error::Limit);
         }
+        let path = self.root.join(format!("pending-{id}"));
         fs::create_dir(&path)?;
         File::open(&self.root)?.sync_all()?;
         Ok(path)
@@ -93,6 +109,14 @@ impl ProjectionSpool {
     /// starting its first publication attempt.
     pub fn pending_path(&self, id: &str) -> Result<PathBuf> {
         safe_id(id)?;
+        // A filesystem lookup can match a different spelling of the ID.
+        if !self.pending()?.iter().any(|pending| pending == id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no pending checkpoint with this exact ID",
+            )
+            .into());
+        }
         Ok(self.root.join(format!("pending-{id}")))
     }
 
