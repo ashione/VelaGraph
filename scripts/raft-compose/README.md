@@ -123,3 +123,12 @@ starts at kill dispatch. The evidence directory retains the expected and actual
 pages, write receipts, serving identities, membership, timings, container IDs,
 binary digests and logs. This qualifies a single-host Compose fixture with
 explicit route rebinding.
+
+After measuring recovery, the writer stops. A fresh exact-version query from
+shard 8 must return two `links` paths: one within shard 8 and one ending on
+shard 7. The fixture kills the remaining follower on shard 7 and repeats the
+same request through the live gateway. It checks the HTTP error body, probes
+the minority replica's graph port, and checks that the coordinator and shard 8
+still pass quorum barriers. The evidence records both complete baseline paths,
+the plausible local-only path, the error response and the two killed voter IDs.
+The preview1 deadline can surface as HTTP 503 `outcome_unknown`.

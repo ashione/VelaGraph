@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -42,20 +43,24 @@ def submit(address, external, mutation):
     return int(status["ordinal"])
 
 
-def edge(local_id):
-    return {"type": "create_edge", "edge": {"id": str(local_id), "from": SOURCE, "to": TARGET,
-                                            "label": "knows", "properties": {}}}
+def edge(local_id, origin=SOURCE, end=TARGET, label="knows"):
+    return {"type": "create_edge", "edge": {"id": str(local_id), "from": origin, "to": end,
+                                            "label": label, "properties": {}}}
 
 
-def paths(ids, origin, end):
+def paths(ids, origin, end, owner=7):
     return [dict(type="path", elements=[dict(type="vertex", **origin),
-                                        dict(type="edge", partition=7, id=str(i)),
+                                        dict(type="edge", partition=owner, id=str(i)),
                                         dict(type="vertex", **end)]) for i in ids]
 
 
+def open_query(address, version, query):
+    return post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
+                ttl_millis=60000, query=query, page_size=64))
+
+
 def read_query(address, version, query, expected):
-    reply = post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
-                 ttl_millis=60000, query=query, page_size=64))
+    reply = open_query(address, version, query)
     session, page = reply["session"], reply["page"]
     if (session["version"] != str(version) or reply["query"] != query
             or page != dict(rows=expected, total=len(expected), offset=0,
@@ -148,6 +153,50 @@ def committed_after(commits, start, deadline):
     raise RuntimeError("no visible write before recovery deadline")
 
 
+def verify_quorum_loss(address, topology, old_name, leader):
+    # Both edges are owned by shard 8. One full path is local and the other
+    # needs shard 7 to validate the endpoint and reverse record.
+    local_vertex = dict(partition=8, id="2")
+    submit(address, 110, dict(type="create_vertex", partition=8,
+                              vertex=dict(id="2", labels=["team"], properties={})))
+    submit(address, 111, edge(11, TARGET, local_vertex, "links"))
+    version = submit(address, 112, edge(12, TARGET, SOURCE, "links"))
+    query = dict(partition=8, text="g.V(1).out('links').path()")
+    local_path = paths([11], TARGET, local_vertex, owner=8)
+    cross_path = paths([12], TARGET, SOURCE, owner=8)
+    baseline = read_query(address, version, query, local_path + cross_path)
+
+    follower, = [name for name, shard, _ in MEMBERS if shard == 7 and name not in (old_name, leader)]
+    topology.kill(follower)
+    controls = {name: topology.ready(name) for name, shard, _ in MEMBERS if shard in (8, 9)}
+    if not all(controls.values()):
+        raise RuntimeError("coordinator or healthy participant has no quorum sample")
+    start = time.monotonic()
+    try:
+        returned = open_query(address, version, query)
+    except HTTPError as error:
+        body = json.load(error)
+        code = body.get("error", {}).get("code")
+        # The preview1 outer request timer can expire before the shard returns
+        # its query-specific status. Both paths must return only an error.
+        allowed = {(503, "outcome_unknown"), (503, "query_unavailable"), (504, "query_deadline")}
+        if ((error.code, code) not in allowed
+                or body != {"api": "velagraph.http.preview1", "error": {"code": code}}):
+            raise RuntimeError(f"unexpected quorum-loss response: HTTP {error.code} {body}") from error
+        rejected = dict(http=error.code, body=body, seconds=time.monotonic()-start)
+    else:
+        raise RuntimeError(f"fresh fixed query succeeded without a required quorum: {returned}")
+    deadline = time.monotonic() + 5
+    healthy = {name: until(lambda: find_live(topology, name, sample), f"{name} quorum", deadline)
+               for name, sample in controls.items()}
+    # The gateway's configured replica remains reachable; only its peer quorum was removed.
+    host, port = topology.port(leader, 7002).rsplit(":", 1)
+    with socket.create_connection((host, int(port)), timeout=2):
+        pass
+    return dict(version=version, query=query, baseline=baseline, healthy_path=local_path[0],
+                killed_follower=follower, minority=leader, healthy=healthy, rejected=rejected)
+
+
 def scenario(binary, root, topology):
     # topology returns the independently elected identity and its published endpoints.
     old_name, old_status, config = topology.routes(None, 0)
@@ -202,7 +251,8 @@ def scenario(binary, root, topology):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
-            return dict(before=before, first=first, reread=again, current=current, writes=attempts,
+            quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
+            return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
                         interrupted_write=failure,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
@@ -289,11 +339,14 @@ def main():
             raise RuntimeError(f"expected five distinct running containers: {containers}")
         result = scenario(args.gateway.resolve(), root, cluster)
         victim = containers[result["old_leader"][0]]
-        killed = json.loads(subprocess.check_output(["docker", "inspect", "--format",
-                            "{{json .State}}", victim], text=True))
-        if killed["Running"] or killed["ExitCode"] != 137:
-            raise RuntimeError(f"original leader did not exit on SIGKILL: {killed}")
-        result.update(containers=containers, killed_container=victim, exit_code=killed["ExitCode"])
+        follower = containers[result["quorum_loss"]["killed_follower"]]
+        for killed_id in (victim, follower):
+            state = json.loads(subprocess.check_output(["docker", "inspect", "--format",
+                               "{{json .State}}", killed_id], text=True))
+            if state["Running"] or state["ExitCode"] != 137:
+                raise RuntimeError(f"voter {killed_id} did not exit on SIGKILL: {state}")
+        result.update(containers=containers, killed_container=victim, exit_code=137)
+        result["quorum_loss"].update(killed_container=follower, exit_code=137)
         result.update(image=image_id, member_sha256=sha256(args.member), gateway_sha256=sha256(args.gateway),
                       revision=subprocess.check_output(["git", "-C", str(Path(__file__).resolve().parent),
                                                         "rev-parse", "HEAD"], text=True).strip(),
