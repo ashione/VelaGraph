@@ -139,7 +139,8 @@ def decode_binlog(prefix, data, cut, end):
         raise UnsupportedBinlogGroup("interval must contain exactly one transactional GTID")
     commits = list(re.finditer(r"^#.*?end_log_pos (\d+).*?\bXid = (\d+).*$", decoded, re.M))
     require(len(commits) == 1 and int(commits[0][1]) == end[1],
-            f"expected one transaction ending at {end}")
+            f"expected one transaction ending at {end}, decoded XIDs: {[(m[1], m[2]) for m in commits]}; "
+            f"event headers: {[line for line in decoded.splitlines() if 'end_log_pos' in line]}")
     body = decoded[groups[0].end():commits[0].start()]
     row_lines = [line for line in decoded.splitlines() if line.startswith("###")]
     body_lines = [line for line in body.splitlines() if line.startswith("###")]
@@ -213,11 +214,19 @@ def rotate_and_commit(socket, user, cut):
         writer.execute("UPDATE probe.balance SET amount=70 WHERE id=1")
         writer.execute("UPDATE probe.balance SET amount=130 WHERE id=2")
         writer.execute("COMMIT")
-        end = master_position(writer)
-        require(end[0] != cut[0], "source did not rotate")
+        watermark = master_position(writer)
+        require(watermark[0] != cut[0], "source did not rotate")
+        # SHOW MASTER STATUS can include a post-rotation Binlog_checkpoint
+        # after the XID. Take the actual commit end from server event metadata
+        # and independently require the offline row decoder to agree with it.
+        events = query(writer, "SHOW BINLOG EVENTS IN %s LIMIT 32", (watermark[0],))
+        xids = [row[4] for row in events if row[2] == "Xid"]
+        require(len(events) < 32 and len(xids) == 1 and xids[0] <= watermark[1],
+                f"ambiguous rotated commit: {[(row[2], row[4]) for row in events]}")
+        end = (watermark[0], xids[0])
         check_contents(query(writer, "SELECT id, amount FROM probe.balance ORDER BY id"),
                        ((1, 70), (2, 130)))
-        return end
+        return end, watermark
 
 
 def reject_ddl_span(prefix, socket, user, data, cut):
@@ -251,7 +260,8 @@ def main():
             evidence = probe(prefix, socket, user, data)
             if args.graph_probe:
                 from probe_innodb_replay import replay
-                evidence["rotated_commit"] = rotate_and_commit(socket, user, evidence["writer_commit"])
+                end, watermark = rotate_and_commit(socket, user, evidence["writer_commit"])
+                evidence.update(rotated_commit=end, rotated_watermark=watermark)
                 evidence["graph"] = replay(args.graph_probe.resolve(), Path(directory), prefix, data,
                                            evidence, decode_binlog)
                 reject_ddl_span(prefix, socket, user, data, evidence["rotated_commit"])
