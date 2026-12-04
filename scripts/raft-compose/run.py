@@ -19,11 +19,12 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
 from graph_client_demo import expect_failure, invoke, run_client
-from write_retry import build_reply_gate, retry_original, submit_with_lost_reply, verify_retry_state
+from write_retry import build_compose_helper, retry_original, submit_with_lost_reply, verify_retry_state
 
 # Service name, group, replica. Partitions 10 and 20 are assigned explicitly.
 NODES = [("meta", 1, 1), ("voter1", 2, 1), ("voter2", 2, 2), ("voter3", 2, 3), ("other", 3, 1)]
 P1, P2 = 10, 20
+VERTICES = [(P1, 1, "person"), (P2, 1, "team")]
 # Owner is the source partition. Local vertex 1 exists on both partitions.
 EDGES = [(P2, "knows", 7, P1), (P1, "returns", 7, P2),
          (P2, "ignores", 8, P1), (P2, "knows", 9, P2)]
@@ -141,9 +142,9 @@ def prepare(cluster, root, client):
         lookup = invoke(client, config, "catalog", "lookup", "--partition", str(partition))
         if lookup["placement"] != {k: v for k, v in placement.items() if k != "version"}:
             raise RuntimeError(f"incorrect partition placement: {lookup}")
-    for partition, label in [(P1, "person"), (P2, "team")]:
+    for partition, vertex, label in VERTICES:
         path = root / f"vertex-{partition}.json"
-        path.write_text(json.dumps(dict(version=1, id=1, labels=[label], properties={})))
+        path.write_text(json.dumps(dict(version=1, id=vertex, labels=[label], properties={})))
         invoke(client, config, "experimental", "vertex", "create", "--partition", str(partition), "--file", str(path))
     for source, label, edge, target in EDGES:
         invoke(client, config, "experimental", "edge", "create", "--from", f"{source}:1",
@@ -177,6 +178,10 @@ def unavailable(failure):
             and error.get("message", "").startswith("Route(Storage(Unavailable("))
 
 
+def row_counts(rows):
+    return Counter(json.dumps(row, sort_keys=True) for row in rows)
+
+
 def verify(client, config, deadline=None, replicated_sequence=4):
     evidence = []
     # Each vertex advances its shard once, as does each incident edge. The
@@ -193,32 +198,73 @@ def verify(client, config, deadline=None, replicated_sequence=4):
                 raise RuntimeError(f"query failed: {response}")
             return response
         response = read() if deadline is None else until(read, query, deadline)
-        rows = Counter(json.dumps(row, sort_keys=True) for row in response["rows"])
-        oracle = Counter(json.dumps(row, sort_keys=True) for row in expected)
         if (response.get("ok") is not True or response.get("completeness") != "Unverified"
-                or rows != oracle or response.get("snapshots") != stamps):
+                or row_counts(response["rows"]) != row_counts(expected) or response.get("snapshots") != stamps):
             raise RuntimeError(f"wrong result for {query}: {response}")
         evidence.append(dict(query=query, expected=expected, actual=response))
     return evidence
 
 
-def scenario(cluster, root, client, reply_gate):
+def verify_placement(cluster, root, client, config, helper, phase, leader, sequence):
+    from placement import verify_snapshot_keys
+
+    inventory = []
+    for partition, service, group, node, shard, expected_sequence in [
+        (P1, f"voter{leader}", 2, leader, 102, sequence),
+        (P2, "other", 3, 1, 103, 5),
+    ]:
+        stamp = dict(identity=dict(group=group, node=node), shard=shard, epoch=1, sequence=expected_sequence)
+        physical = verify_snapshot_keys(helper, root, phase, cluster.graph[service], stamp, partition,
+                                        VERTICES, EDGES)
+        query = "g.V().label()"
+        reply = invoke(client, config, "experimental", "server-query",
+                       "--group", str(group), "--node", str(node), "--shard", str(shard),
+                       "--partition", str(partition), "--query", query)
+        output = reply["output"]
+        expected = [{"Value": {"source": {"Vertex": {"partition": owner, "id": vertex}},
+                               "value": {"Text": label}}} for owner, vertex, label in VERTICES if owner == partition]
+        if (reply["scope"] != "single_partition" or reply["execution"] != "server"
+                or output["mode"] != "V2Observed" or output["completeness"] != "Unverified"
+                or output["partition"] != partition or output["snapshot"] != stamp
+                or row_counts(output["rows"]) != row_counts(expected)):
+            raise RuntimeError(f"{service} {query}: expected {expected} at {stamp}, got {reply}")
+        inventory.append(dict(service=service, endpoint=cluster.graph[service], partition=partition,
+                              physical=physical, vertex_labels=output))
+    # Resolving an edge also checks its target-side index, which can be on another shard.
+    edges = invoke(client, config, *query_args("g.E().label()"))
+    expected = [dict(type="value", source=dict(type="edge", partition=source, id=edge),
+                     value={"Text": label}) for source, label, edge, _ in EDGES]
+    stamps = [dict(group=2, shard=102, epoch=1, sequence=sequence), dict(group=3, shard=103, epoch=1, sequence=5)]
+    if (edges["completeness"] != "Unverified" or edges["snapshots"] != stamps
+            or row_counts(edges["rows"]) != row_counts(expected)):
+        raise RuntimeError(f"unexpected routed edge inventory: {edges}")
+    return dict(partitions=inventory, edge_labels=edges)
+
+
+def scenario(cluster, root, client, helper, write_retry, placement):
     config = prepare(cluster, root, client)
     deadline = time.monotonic() + 30
     before = until(lambda: elected(cluster, [1, 2, 3], deadline), "initial leader", deadline)
+    placement_evidence = {}
+    if placement:
+        placement_evidence["placement_before"] = verify_placement(
+            cluster, root, client, config, helper, "before", before["id"], 4)
     baseline = verify(client, config)
     request_id = None
-    if reply_gate:
-        request_id = submit_with_lost_reply(cluster, root, reply_gate, before["id"])
+    if write_retry:
+        request_id = submit_with_lost_reply(cluster, root, helper, before["id"])
     survivors = [n for n in (1, 2, 3) if n != before["id"]]
     start = time.monotonic()
     cluster.kill(f"voter{before['id']}")
     after, write_evidence = recover_leader(cluster, root, client, before, survivors, start, request_id)
-    recovered = verify(client, config, start + 30, replicated_sequence=5 if reply_gate else 4)
+    recovered = verify(client, config, start + 30, replicated_sequence=5 if write_retry else 4)
     elapsed = time.monotonic() - start
     if elapsed > 30:
         raise RuntimeError(f"cross-partition reads recovered in {elapsed:.3f}s, over 30s")
-    if reply_gate:
+    if placement:
+        placement_evidence["placement_after"] = verify_placement(
+            cluster, root, client, config, helper, "after", after["id"], 5 if write_retry else 4)
+    if write_retry:
         write_evidence["write_retry"].update(verify_retry_state(cluster, root, client, after["id"]))
     other = next(n for n in survivors if n != after["id"])
     cluster.kill(f"voter{other}")
@@ -235,9 +281,9 @@ def scenario(cluster, root, client, reply_gate):
         raise RuntimeError(f"wrong result from healthy partition: {healthy}")
     if cluster.status(f"voter{after['id']}")["id"] != after["id"]:
         raise RuntimeError("surviving minority control endpoint disappeared")
-    return dict(topology=NODES, vertices=[(P1, 1, "person"), (P2, 1, "team")], edges=EDGES,
+    return dict(topology=NODES, vertices=VERTICES, edges=EDGES,
                 before=before, after=after, baseline=baseline, recovered=recovered,
-                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy, **write_evidence)
+                kill_to_verified_queries_seconds=elapsed, minority_error=error, healthy_read=healthy, **write_evidence, **placement_evidence)
 
 
 def sha256(path):
@@ -275,6 +321,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-retry", action="store_true",
                         help="withhold a Write RPC reply and retry its original identity after election")
+    parser.add_argument("--placement", action="store_true",
+                        help="verify the physical graph keys and labels on each data partition")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--image", help="reuse a local image with graph-node on PATH")
     source.add_argument("--node-binary", type=Path, help="package a prebuilt Linux graph-node")
@@ -294,7 +342,7 @@ def main():
 
     root = Path(tempfile.mkdtemp(prefix="velagraph-compose-evidence-"))
     print(f"Evidence directory: {root}", flush=True)
-    reply_gate = build_reply_gate(ROOT, root) if args.write_retry else None
+    helper = build_compose_helper(ROOT, root) if args.write_retry or args.placement else None
     image_id = node_image(args, root)
     cluster = Cluster(image_id, ctl)
     provenance = dict(
@@ -315,7 +363,7 @@ def main():
     (root / "environment.json").write_text(json.dumps(provenance, indent=2))
     try:
         cluster.compose("up", "-d", timeout=60)
-        evidence = scenario(cluster, root, client, reply_gate)
+        evidence = scenario(cluster, root, client, helper, args.write_retry, args.placement)
         evidence.update(provenance)
         (root / "result.json").write_text(json.dumps(evidence, indent=2))
         elapsed = evidence["kill_to_verified_queries_seconds"]

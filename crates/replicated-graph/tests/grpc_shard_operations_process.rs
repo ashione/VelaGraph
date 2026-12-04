@@ -949,6 +949,41 @@ async fn lose_write_reply(
     Ok(())
 }
 
+/// Physical graph/v2 inventory of one addressed data shard in the small Compose fixture.
+#[tokio::test]
+#[ignore = "requires the Compose fixture endpoints"]
+async fn compose_graph_keys() -> anyhow::Result<()> {
+    let endpoint: SocketAddr = std::env::var("VELAGRAPH_COMPOSE_KEY_ENDPOINT")?.parse()?;
+    ensure!(endpoint.ip().is_loopback(), "expected a local Compose port");
+    let identity = serde_json::from_str(&std::env::var("VELAGRAPH_COMPOSE_KEY_IDENTITY")?)?;
+    let shard = std::env::var("VELAGRAPH_COMPOSE_KEY_SHARD")?.parse()?;
+    let client = SnapshotClient::connect(endpoint, identity, BUDGET).await?;
+    let descriptor = client.open(shard, BUDGET).await?;
+    let result = client.page(descriptor.clone(), None, BUDGET).await;
+    client.close(descriptor.clone(), BUDGET).await?;
+    let page = result?;
+    ensure!(
+        page.next.is_none() && page.entries.len() == descriptor.rows,
+        "small fixture must fit one complete snapshot page"
+    );
+    let keys: Vec<_> = page
+        .entries
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| key.starts_with(b"graph/v2/p/"))
+        .collect();
+    let evidence = serde_json::json!({
+        "keys": keys,
+        "snapshot": {"identity": descriptor.identity, "shard": descriptor.shard,
+                     "epoch": descriptor.epoch, "sequence": descriptor.sequence}
+    });
+    std::fs::write(
+        std::env::var("VELAGRAPH_COMPOSE_KEY_OUTPUT")?,
+        serde_json::to_vec(&evidence)?,
+    )?;
+    Ok(())
+}
+
 /// First half of the Compose failover fixture. The Python driver keeps the original
 /// request file for graph-client to submit to the replacement leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
