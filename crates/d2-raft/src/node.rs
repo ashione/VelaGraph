@@ -126,6 +126,20 @@ impl Node {
         registry: Registry,
         policy: Arc<DropPolicy>,
     ) -> anyhow::Result<NodeHandle> {
+        let network = NetworkFactory {
+            registry: registry.clone(),
+            policy,
+            from: id,
+        };
+        Self::durable_with_network(id, dir, registry, network).await
+    }
+
+    async fn durable_with_network(
+        id: NodeId,
+        dir: impl AsRef<Path>,
+        registry: Registry,
+        network: impl openraft::network::RaftNetworkFactory<crate::TypeConfig>,
+    ) -> anyhow::Result<NodeHandle> {
         let _startup = registry.reserve_startup(id).await?;
         let incarnation = new_incarnation()?;
         let dir = dir.as_ref();
@@ -143,11 +157,6 @@ impl Node {
             }
             .validate()?,
         );
-        let network = NetworkFactory {
-            registry: registry.clone(),
-            policy: policy.clone(),
-            from: id,
-        };
         let raft = openraft::Raft::new(id, config, network, log_store.clone(), worker).await?;
         log_store.worker_started();
         let registration = match registry.register(id, raft.clone()).await {
@@ -212,6 +221,31 @@ impl Cluster {
         dir: impl AsRef<Path>,
     ) -> anyhow::Result<NodeHandle> {
         Node::start_durable(id, dir, self.registry.clone(), self.policy.clone()).await
+    }
+
+    /// Start a group-bound durable fixture replica whose peers run in other processes.
+    #[cfg(feature = "test-hooks")]
+    pub async fn start_durable_grpc_for_test(
+        &self,
+        id: NodeId,
+        dir: impl AsRef<Path>,
+        listener: tokio::net::TcpListener,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<(NodeHandle, tokio::task::JoinHandle<()>)> {
+        let node = Node::durable_with_network(
+            id,
+            dir,
+            self.registry.clone(),
+            crate::raft_grpc::GrpcNetworkFactory,
+        )
+        .await?;
+        let server = tokio::spawn(crate::raft_grpc::serve(
+            listener,
+            id,
+            node.raft.clone(),
+            stop,
+        ));
+        Ok((node, server))
     }
 
     pub async fn shutdown(&self, handle: &NodeHandle) {

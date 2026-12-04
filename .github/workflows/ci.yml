@@ -144,6 +144,29 @@ jobs:
       - name: Verify explicit trusted-network HTTP listener
         run: cargo test --locked -p replicated-graph --test http_job_process http_jobs_explicit_trusted_network_independent_process -- --ignored --exact
 
+      - name: Verify fixed-version graph reads across a five-container Raft election
+        env:
+          TMPDIR: ${{ runner.temp }}/velagraph-fixed-compose
+          RUNTIME_IMAGE: ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
+        run: |
+          mkdir -p "$TMPDIR"
+          cargo test --locked --test managed_process --no-run --message-format=json > "$TMPDIR/cargo.jsonl"
+          member=$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "managed_process" and .executable != null) | .executable] | select(length == 1) | first' "$TMPDIR/cargo.jsonl")
+          docker pull "$RUNTIME_IMAGE"
+          python3 scripts/raft-compose/fixed_read.py --member "$member" \
+            --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
+
+      - name: Retain five-container election evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/result.json
+            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Retain ordinary remote process evidence
         if: always()
         uses: actions/upload-artifact@v4
