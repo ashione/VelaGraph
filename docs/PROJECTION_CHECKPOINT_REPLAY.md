@@ -186,3 +186,34 @@ fixture setup and verification. The OS page cache is uncontrolled. Keep build
 profile, host, dataset size and copy count fixed when comparing runs. Network
 latency, object-store throttling and application RPC overhead require a separate
 deployment benchmark.
+
+### Local disk admission and publisher retention
+
+On Unix, opt in with `reader.with_disk_reserve(bytes)` before calling
+`download` or `download_set`. The reader samples the target parent's available
+bytes after validating the pinned inventories. The payload includes each local
+file occurrence and each generated checkpoint manifest. A set needs space for
+all members together. Preflight reads one member manifest at a time, then
+reads it again by digest during download. Insufficient space returns an I/O
+error of kind `StorageFull` before creating the destination or fetching any blob.
+Use `with_space_probe` to supply a volume quota or an alternative filesystem
+probe. Allow headroom for allocation rounding, metadata and other writers.
+A late write failure can leave partial files in the fresh staging destination;
+the caller can discard it after the attempt ends. Continue serving the previous
+directory until the new replica passes replay and read admission.
+
+With the `projection-sets` feature on Unix, `projection_spool::ProjectionSpool`
+manages a dedicated publisher directory on a local filesystem. Create it once
+with a nonzero pending limit. A publisher holds its exclusive lock, calls
+`begin(id)` before building, and finishes and syncs the checkpoints in the
+returned directory. On restart, `open`, `pending` and `pending_path` locate
+unfinished work. Keep the roster and build inputs immutable across upload retries.
+
+Call `publish` with the store, generation ID, roster and an idempotent callback
+that durably records the verified receipt in an external catalog. Failed uploads
+and failed acknowledgments keep the input available. The limit rejects new builds
+while allowing publication retries. Successful acknowledgment permits a synced
+rename and removal; reopening the spool retries an interrupted retirement.
+Directory cleanup uses synchronous filesystem operations on the publisher worker.
+Keep serving replicas and other applications' files outside the spool. Choose
+the generation limit and byte reserve independently for the target volume.
