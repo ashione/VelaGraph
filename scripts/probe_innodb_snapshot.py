@@ -79,12 +79,16 @@ def query(cursor, sql, args=None):
     return cursor.fetchall()
 
 
-def begin_snapshot(cursor):
-    cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-    cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+def snapshot_position(cursor):
     status = dict(query(cursor, "SHOW SESSION STATUS WHERE Variable_name IN "
                         "('Binlog_snapshot_file','Binlog_snapshot_position')"))
     return status["Binlog_snapshot_file"], int(status["Binlog_snapshot_position"])
+
+
+def begin_snapshot(cursor):
+    cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+    return snapshot_position(cursor)
 
 
 def master_position(cursor):
@@ -143,6 +147,8 @@ def probe(prefix, socket, user, data):
         writer.execute("UPDATE probe.balance SET amount=115 WHERE id=2")
         writer.execute("COMMIT")
         end = master_position(writer)
+        pinned_cut = snapshot_position(pinned)
+        require(pinned_cut == cut and pinned_cut != end, "pinned binlog cut followed the writer")
         frozen = first + page(pinned, first[-1][0])
         check_contents(frozen, OLD)
         require(not page(pinned, 2), "unexpected third row")
@@ -160,7 +166,8 @@ def probe(prefix, socket, user, data):
         check_contents(fresh, NEW)
         gtid, xid = verify_binlog(prefix, data, cut, end)
         return dict(server=server, engine="InnoDB", frozen=frozen, rejected_mixed=mixed,
-                    fresh=fresh, snapshot_cut=cut, writer_commit=end, gtid=gtid, xid=xid)
+                    fresh=fresh, snapshot_cut=cut, pinned_cut_after_write=pinned_cut,
+                    writer_commit=end, gtid=gtid, xid=xid)
 
 
 def main():
