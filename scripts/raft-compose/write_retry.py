@@ -20,7 +20,7 @@ def read_witness(cluster, voter):
     return json.loads(result.stdout)
 
 
-def build_reply_gate(repo, root):
+def build_compose_helper(repo, root):
     target = "grpc_shard_operations_process"
     with (root / "reply-gate-build.log").open("w") as log:
         result = subprocess.run(["cargo", "test", "--locked", "-p", "replicated-graph",

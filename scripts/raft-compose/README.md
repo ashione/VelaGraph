@@ -61,6 +61,18 @@ the fixture checks catalog placement, exact forward and reverse paths and their
 qualified vertex/edge IDs. Each read must return the expected shard positions
 and Unverified completeness.
 
+Add `--placement` to either mode for a physical inventory before leader loss and
+again on the replacement leader after the timed reads. This option uses the
+same Cargo test helper as `--write-retry`. It opens a typed read-only snapshot
+on each data leader and compares the entire set of graph/v2 partition keys with
+the documented layout: canonical vertex and source-owned edge records, outgoing
+indexes on the source, and incoming indexes on the target. A repeated local ID
+is qualified by its partition. Direct `g.V().label()` queries verify vertex
+labels on each shard. The routed `g.E().label()` query verifies edge labels
+and can reach both endpoints of cross-partition edges. In `result.json`,
+`placement_before` and `placement_after` record serving services, endpoints,
+snapshot stamps, expected and actual key inventories, and graph query results.
+
 After terminating the elected leader, the two surviving voters must elect a
 leader at a higher term. The 30-second bound covers SIGKILL dispatch through
 completion of all three checked queries. After a second voter is terminated,
