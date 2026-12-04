@@ -806,12 +806,14 @@ async fn lost_write_ack_recovers_original_decision_through_other_gateway() -> an
 /// live node of the configured identity that has only applied version zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_uncertified_graph_cannot_serve_a_newer_version() -> anyhow::Result<()> {
-    let (coordinator, a, b, stale_b) = tokio::try_join!(
+    // Let each startup finish so a sibling error cannot cancel child cleanup.
+    let (coordinator, a, b, stale_b) = tokio::join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true),
         NodeProcess::start(8, true),
-    )?;
+    );
+    let (coordinator, a, b, stale_b) = (coordinator?, a?, b?, stale_b?);
     let directory = tempfile::tempdir()?;
     let start = |name: &str, graph_endpoint| {
         let config_path = directory.path().join(format!("{name}.json"));
@@ -829,10 +831,11 @@ async fn live_uncertified_graph_cannot_serve_a_newer_version() -> anyhow::Result
             ServiceProcess::start(&config_path, stdout).await
         }
     };
-    let (mut good, mut stale) = tokio::try_join!(
+    let (good, stale) = tokio::join!(
         start("good", b.ready.graph),
         start("stale", stale_b.ready.graph),
-    )?;
+    );
+    let (mut good, mut stale) = (good?, stale?);
     let (status, body) = post(stale.address, "/preview1/readiness", json!({})).await?;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["version"], 0);
