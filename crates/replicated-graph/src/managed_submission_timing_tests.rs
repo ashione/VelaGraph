@@ -137,16 +137,26 @@ async fn remote_submission_timing_preserves_success_and_original_id_retry() {
 
 use crate::managed_grpc_test_peer as rpc_peer;
 
-// Hold the first typed LookupTarget before forwarding. Admission and recovery
-// lookup have already completed; cancellation cannot dispatch the held read.
+// Hold the first LookupTarget after admission. Sending releases the read to
+// the real coordinator; dropping the release discards the held read.
 async fn hold_first_target(
-    upstream: SocketAddr,
-    reached: tokio::sync::oneshot::Sender<()>,
-    release: tokio::sync::oneshot::Receiver<()>,
-    stop: tokio::sync::oneshot::Receiver<()>,
-    listener: TcpListener,
+    config: &mut RemoteConfig,
+) -> (
+    rpc_peer::Peer,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
 ) {
-    let gate = Arc::new(std::sync::Mutex::new(Some((reached, release))));
+    let upstream = config.coordinator.address();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.coordinator = Client::new(
+        listener.local_addr().unwrap(),
+        identity(9),
+        Duration::from_secs(15),
+    )
+    .unwrap();
+    let (at_target, reached) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let gate = Arc::new(std::sync::Mutex::new(Some((at_target, resume))));
     let peer = rpc_peer::spawn(listener, move |wire| {
         let held = if matches!(
             wire.operation.as_ref().and_then(|v| v.kind.as_ref()),
@@ -159,14 +169,14 @@ async fn hold_first_target(
         async move {
             if let Some((reached, release)) = held {
                 reached.send(()).unwrap();
-                release.await.unwrap();
-                return Err(tonic::Status::cancelled("held read discarded"));
+                release
+                    .await
+                    .map_err(|_| tonic::Status::cancelled("held read discarded"))?;
             }
             rpc_peer::forward(upstream, wire).await
         }
     });
-    let _ = stop.await;
-    peer.finish().await;
+    (peer, reached, release)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -194,23 +204,7 @@ async fn submission_timing_cancellation_after_durable_admit_preserves_original_p
     }
     let f = Fixture { cluster, nodes };
     let (servers, mut config) = remote_config(&f).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    config.coordinator = Client::new(
-        listener.local_addr().unwrap(),
-        identity(9),
-        Duration::from_secs(15),
-    )
-    .unwrap();
-    let (reached, reached_rx) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    let (stop, stop_rx) = tokio::sync::oneshot::channel();
-    let proxy = tokio::spawn(hold_first_target(
-        servers[0].local_addr(),
-        reached,
-        release_rx,
-        stop_rx,
-        listener,
-    ));
+    let (proxy, reached_rx, release) = hold_first_target(&mut config).await;
     let (g, reports) = Gateway::bind_remote_with_timing(
         config,
         "127.0.0.1:0".parse().unwrap(),
@@ -290,7 +284,7 @@ async fn submission_timing_cancellation_after_durable_admit_preserves_original_p
     );
     // HTTP/2 may have already canceled and dropped the held handler. Either
     // way the held read is never forwarded; recovery checks below are unchanged.
-    let _ = release.send(());
+    drop(release);
     assert!(
         matches!(call(&g, Operation::Status(write.clone())).await.unwrap(),
         Reply::Write { transaction_id: Some(id), status: WriteStatus::Pending, .. } if id == original.id())
@@ -307,11 +301,120 @@ async fn submission_timing_cancellation_after_durable_admit_preserves_original_p
     assert_eq!(retry.phases[Phase::Snapshot as usize].calls, 0);
     assert_eq!(retry.phases[Phase::Visibility as usize].calls, 2);
     g.shutdown().await;
-    stop.send(()).unwrap();
-    proxy.await.unwrap();
+    proxy.finish().await;
     for server in servers {
         server.shutdown().await;
     }
     drop(local);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_submit_queue_expiry_preserves_admitted_write_and_skips_waiters() {
+    let _test = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let (servers, mut config) = remote_config(&f).await;
+    let (proxy, reached, release) = hold_first_target(&mut config).await;
+    let budget = Duration::from_secs(15);
+    let (g, reports) =
+        Gateway::bind_remote_with_timing(config, "127.0.0.1:0".parse().unwrap(), budget)
+            .await
+            .unwrap();
+    let accepted = create(63, 7, 1);
+    let independent = create(64, 8, 2);
+    let conflicting = create(65, 7, 1);
+    let first = tokio::spawn({
+        let client = GatewayClient::new(g.local_addr(), bound());
+        let op = Operation::Submit(accepted.clone());
+        async move { client.request(op, budget).await }
+    });
+    tokio::time::timeout(budget, reached)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = call(&g, Operation::Status(accepted.clone())).await.unwrap();
+    let Reply::Write {
+        transaction_id: Some(original),
+        status: WriteStatus::Pending,
+        ..
+    } = pending
+    else {
+        panic!("expected admitted pending write, got {pending:?}");
+    };
+
+    for (case, waiter) in [("independent", &independent), ("conflicting", &conflicting)] {
+        // An expired stream may close its physical connection. Warm a fresh
+        // channel per waiter so both timed submits start on a live connection.
+        let client = GatewayClient::new(g.local_addr(), bound());
+        assert!(matches!(
+            client
+                .request(Operation::Status(waiter.clone()), budget)
+                .await
+                .unwrap(),
+            Reply::Write {
+                transaction_id: None,
+                status: WriteStatus::Absent,
+                ..
+            }
+        ));
+        assert_eq!(
+            client
+                .request(
+                    Operation::Submit(waiter.clone()),
+                    Duration::from_millis(500)
+                )
+                .await,
+            Err(Error::Unknown)
+        );
+        // The client can time out before the server drops the handler. Hold
+        // the winner until the server reports exactly where this attempt ended.
+        let report = tokio::task::block_in_place(|| reports.recv_timeout(budget)).unwrap();
+        assert_eq!(report.external_id, waiter.external_id);
+        assert_eq!(report.completion, Completion::Interrupted);
+        assert_eq!(report.phases[Phase::Queue as usize].calls, 1);
+        assert_eq!(report.phases.iter().map(|p| p.calls).sum::<u64>(), 1);
+        eprintln!(
+            "{case}: queue={:?}, submit={:?}",
+            report.phases[Phase::Queue as usize].elapsed,
+            report.elapsed
+        );
+    }
+    release.send(()).unwrap();
+    let committed_reply = first.await.unwrap().unwrap();
+    assert_eq!(committed(&committed_reply), (original, 1));
+    assert_eq!(
+        call(&g, Operation::Submit(accepted)).await.unwrap(),
+        committed_reply
+    );
+    for waiter in [&independent, &conflicting] {
+        assert!(matches!(
+            call(&g, Operation::Status(waiter.clone())).await.unwrap(),
+            Reply::Write {
+                transaction_id: None,
+                status: WriteStatus::Absent,
+                ..
+            }
+        ));
+    }
+    let at_one = open(&g, Some(1)).await;
+    assert_eq!(read(&g, &at_one, query(7, "g.V(1)")).await, vec![v(7, 1)]);
+    assert!(read(&g, &at_one, query(8, "g.V(2)")).await.is_empty());
+    assert_eq!(
+        call(&g, Operation::Submit(conflicting)).await,
+        Err(Error::Rejected)
+    );
+    assert_eq!(
+        committed(&call(&g, Operation::Submit(independent)).await.unwrap()).1,
+        2
+    );
+    let at_two = open(&g, Some(2)).await;
+    assert_eq!(read(&g, &at_two, query(8, "g.V(2)")).await, vec![v(8, 2)]);
+    assert_eq!(journal(&f).await.resolved_prefix(), 2);
+
+    g.shutdown().await;
+    proxy.finish().await;
+    for server in servers {
+        server.shutdown().await;
+    }
     f.stop().await;
 }
