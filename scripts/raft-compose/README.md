@@ -99,9 +99,11 @@ python3 scripts/raft-compose/fixed_read.py --member /path/to/linux/managed_proce
 ```
 
 The public HTTP gateway submits cross-shard edges and checks exact-version
-paths between two vertices with the same local ID. A bounded background writer
-keeps each request ID and payload across the outage. After SIGKILL and a
-higher-term election the driver starts a fresh host gateway on the same address,
+forward and reverse paths between two vertices with the same local ID. A bounded background writer
+keeps each request ID and payload across the outage. The driver samples successive
+quorum barriers in one term before killing the leader. It waits for a write
+started after the kill to receive HTTP 503 from the still-running gateway. After
+a higher-term election it starts a fresh host gateway on the same address,
 explicitly binding its member route to the new leader. It opens the old version,
 waits for two later visible write receipts, opens the old version again, and
 checks the complete ordered paths at the newer version. The 30-second bound

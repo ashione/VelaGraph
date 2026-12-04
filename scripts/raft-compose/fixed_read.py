@@ -19,7 +19,8 @@ from run import Cluster, NODES, sha256, until
 
 # The managed gateway's fixed mapping is partition == shard. Group 9 coordinates 7 and 8.
 MEMBERS = [(name, {1: 9, 2: 7, 3: 8}[group], node) for name, group, node in NODES]
-QUERY = {"partition": 7, "text": "g.V(1).out('knows').path()"}
+OUTGOING = {"partition": 7, "text": "g.V(1).out('knows').path()"}
+INCOMING = {"partition": 8, "text": "g.V(1).in('knows').path()"}
 SOURCE = dict(partition=7, id="1")
 TARGET = dict(partition=8, id="1")
 
@@ -46,22 +47,30 @@ def edge(local_id):
                                             "label": "knows", "properties": {}}}
 
 
-def paths(ids):
-    return [dict(type="path", elements=[dict(type="vertex", **SOURCE),
+def paths(ids, origin, end):
+    return [dict(type="path", elements=[dict(type="vertex", **origin),
                                         dict(type="edge", partition=7, id=str(i)),
-                                        dict(type="vertex", **TARGET)]) for i in ids]
+                                        dict(type="vertex", **end)]) for i in ids]
 
 
-def read_cut(address, version, expected):
+def read_query(address, version, query, expected):
     reply = post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
-                 ttl_millis=60000, query=QUERY, page_size=64))
+                 ttl_millis=60000, query=query, page_size=64))
     session, page = reply["session"], reply["page"]
-    if (session["version"] != str(version) or reply["query"] != QUERY
+    if (session["version"] != str(version) or reply["query"] != query
             or page != dict(rows=expected, total=len(expected), offset=0,
                             next=None, completeness="unverified")):
         raise RuntimeError(f"wrong fixed cut at {version}: {reply}")
     post(address, "queries:close", dict(session=session))
     return dict(version=version, incarnation=session["incarnation"], expected=expected, actual=page)
+
+
+def read_cut(address, version, ids):
+    outgoing = read_query(address, version, OUTGOING, paths(ids, SOURCE, TARGET))
+    incoming = read_query(address, version, INCOMING, paths(ids, TARGET, SOURCE))
+    if incoming["incarnation"] != outgoing["incarnation"]:
+        raise RuntimeError("gateway changed during a paired read")
+    return dict(version=version, incarnation=outgoing["incarnation"], outgoing=outgoing, incoming=incoming)
 
 
 @contextmanager
@@ -90,16 +99,23 @@ def gateway(binary, config, root, phase, address):
                     proc.wait()
 
 
-def writer(address, commits, stop, attempts):
+def writer(address, commits, stop, attempts, errors):
     try:
         for local_id in range(20, 80):
             while not stop.is_set():
+                started = time.monotonic()
                 try:
                     version = submit(address, local_id, edge(local_id))
                 except HTTPError as error:
                     detail = json.load(error)["error"]["code"]
                     if error.code != 503 or detail != "outcome_unknown":
                         raise RuntimeError(f"unexpected write error {error.code} {detail}") from error
+                    failure = dict(edge=local_id, started=started, http=error.code, code=detail,
+                                   unavailable=time.monotonic())
+                    attempts.append(failure)
+                    errors.put(failure)
+                    stop.wait(0.05)
+                    continue
                 except (ConnectionResetError, http.client.RemoteDisconnected):
                     pass
                 except URLError as error:
@@ -135,7 +151,7 @@ def committed_after(commits, start, deadline):
 def scenario(binary, root, topology):
     # topology returns the independently elected identity and its published endpoints.
     old_name, old_status, config = topology.routes(None, 0)
-    stop, commits, attempts = threading.Event(), Queue(), []
+    stop, commits, attempts, errors = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
@@ -143,24 +159,39 @@ def scenario(binary, root, topology):
                 submit(address, external, dict(type="create_vertex", partition=partition,
                        vertex=dict(id="1", labels=["person"], properties={})))
             old_version = submit(address, 3, edge(10))
-            before = read_cut(address, old_version, paths([10]))
-            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts))
+            before = read_cut(address, old_version, [10])
+            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, errors))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
-        start = time.monotonic()
-        topology.kill(old_name)
+            sample = topology.ready(old_name)
+            if not sample or sample["term"] != old_status["term"]:
+                raise RuntimeError("original leader changed before fault injection")
+            victim = until(lambda: find_live(topology, old_name, sample), "original leader", time.monotonic() + 5)
+            if victim["identity"] != old_status["identity"]:
+                raise RuntimeError("original identity changed before fault injection")
+            start = time.monotonic()
+            topology.kill(old_name)
+            killed = time.monotonic()
+            # The old HTTP listener must observe the bad route before it is stopped.
+            while True:
+                try:
+                    failure = errors.get(timeout=max(0, start + 20 - time.monotonic()))
+                except Empty:
+                    raise RuntimeError("live gateway never reported an interrupted write") from None
+                if failure["started"] >= killed:
+                    break
         new_name, new_status, config = topology.routes(old_name, old_status["term"])
         with gateway(binary, config, root, "after", address) as recovered:
-            first = read_cut(recovered, old_version, paths([10]))
+            first = read_cut(recovered, old_version, [10])
             if before["incarnation"] == first["incarnation"]:
                 raise RuntimeError("gateway incarnation did not change")
             first_done = time.monotonic()
             committed_after(commits, first_done, start + 30)
             _, last, new_version = committed_after(commits, first_done, start + 30)
-            again = read_cut(recovered, old_version, paths([10]))
+            again = read_cut(recovered, old_version, [10])
             if new_version <= old_version:
                 raise RuntimeError("writer did not advance the certified version")
-            current = read_cut(recovered, new_version, paths([10, *range(20, last + 1)]))
+            current = read_cut(recovered, new_version, [10, *range(20, last + 1)])
             elapsed = time.monotonic() - start
             stop.set()
             worker.join(8)
@@ -171,15 +202,21 @@ def scenario(binary, root, topology):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
-            if not any(a.get("unavailable", 0) >= start for a in attempts):
-                raise RuntimeError("writer did not observe the service interruption")
             return dict(before=before, first=first, reread=again, current=current, writes=attempts,
-                        old_leader=[old_name, old_status], new_leader=[new_name, new_status],
+                        interrupted_write=failure,
+                        old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
         stop.set()
         if worker is not None:
             worker.join(8)
+
+
+def find_live(topology, name, previous):
+    current = topology.ready(name)
+    if (current and current["term"] == previous["term"] and current["identity"] == previous["identity"]
+            and current["sequence"] > previous["sequence"]):
+        return current
 
 
 class ManagedCompose(Cluster):
@@ -206,6 +243,7 @@ class ManagedCompose(Cluster):
 
     def routes(self, exclude, previous_term):
         deadline = time.monotonic() + 30
+        seen = {}
         def find(shard):
             for name, s, node in MEMBERS:
                 if shard != s or name == exclude:
@@ -217,7 +255,10 @@ class ManagedCompose(Cluster):
                 if (identity["group"] != shard or identity["node"] != node or status["leader"] != node
                         or status["voters"] != [i for _, group, i in MEMBERS if group == shard]):
                     raise RuntimeError(f"wrong serving replica: {name} {status}")
-                if shard != 7 or status["term"] > previous_term:
+                previous = seen.get(name)
+                seen[name] = status
+                if (previous and previous["term"] == status["term"] and status["sequence"] > previous["sequence"]
+                        and (shard != 7 or status["term"] > previous_term)):
                     return name, status
         roles = [until(lambda: find(shard), f"managed shard {shard}", deadline) for shard in (9, 7, 8)]
         endpoints = [dict(identity=status["identity"], endpoint=self.port(name, 7001))

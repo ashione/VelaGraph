@@ -61,16 +61,25 @@ async fn member() -> anyhow::Result<()> {
         std::env::var("FIXED_GRAPH")?.parse()?,
     )
     .await?;
-    node.raft.ensure_linearizable().await?;
-    let metrics = node.raft.metrics().borrow().clone();
-    anyhow::ensure!(metrics.current_leader == Some(id));
-    atomic_json(
-        &directory.join("serving.json"),
-        &serde_json::json!({
-            "identity": identity, "term": metrics.current_term, "leader": id,
-            "voters": metrics.membership_config.membership().voter_ids().collect::<Vec<_>>(),
-            "binding": binding(),
-        }),
-    )?;
-    std::future::pending().await
+    let ready = directory.join("serving.json");
+    // A probe must see the sequence advance within one term. A retired leader's
+    // last record alone cannot authorize the fault injection or the replacement route.
+    let mut sequence = 0_u64;
+    loop {
+        if node.raft.ensure_linearizable().await.is_ok() {
+            let metrics = node.raft.metrics().borrow().clone();
+            if metrics.current_leader == Some(id) {
+                sequence += 1;
+                atomic_json(
+                    &ready,
+                    &serde_json::json!({
+                        "identity": identity, "term": metrics.current_term, "leader": id,
+                        "voters": metrics.membership_config.membership().voter_ids().collect::<Vec<_>>(),
+                        "binding": binding(), "sequence": sequence,
+                    }),
+                )?;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
