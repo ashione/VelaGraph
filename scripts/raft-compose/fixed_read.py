@@ -227,6 +227,19 @@ def verify_quorum_loss(address, topology, old_name, leader):
                 killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
 
 
+def verify_fresh_fixture(address):
+    query = dict(partition=7, text="g.V(1)")
+    reply = post(address, "queries:open", dict(read=dict(type="latest"), ttl_millis=60000,
+                                               query=query, page_size=1))
+    session = reply["session"]
+    try:
+        empty = dict(rows=[], total=0, offset=0, next=None, completeness="unverified")
+        if session["version"] != "0" or reply["query"] != query or reply["page"] != empty:
+            raise RuntimeError(f"fixture must start at empty version 0, observed version {session['version']}")
+    finally:
+        post(address, "queries:close", dict(session=session))
+
+
 def scenario(binary, root, topology):
     # Discover the elected identity before constructing each gateway route.
     old_name, old_status, config = routes(topology, None, 0)
@@ -234,6 +247,7 @@ def scenario(binary, root, topology):
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
+            verify_fresh_fixture(address)
             for external, partition in [(1, 7), (2, 8)]:
                 submit(address, external, dict(type="create_vertex", partition=partition,
                        vertex=dict(id="1", labels=["person"], properties={})))

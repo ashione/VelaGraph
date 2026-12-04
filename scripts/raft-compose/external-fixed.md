@@ -1,7 +1,7 @@
 # Fixed-version recovery against an external test fixture
 
 Use a fresh, disposable managed fixture with the same membership as the
-five-container test. The operator provisions the members, starts local port
+five-container test. Reserve all members and forwards exclusively for this run. The operator provisions the members, starts local port
 forwards if needed, and tears them down after success or failure. The harness
 writes graph data, stops two voters, and runs both gateway processes locally.
 
@@ -35,8 +35,12 @@ transport or identity error. The scenario stops at that error.
 
 | Invocation | Required result |
 | --- | --- |
-| `fixture-controller ready RUN NODE` | Return `{"run_id":RUN,"node":NODE,"sample":SAMPLE}`. Read the member's atomic `serving.json` for SAMPLE. A live member awaiting its first successful quorum probe returns `null` as its sample. The harness checks successive samples and a higher-term replacement. |
+| `fixture-controller ready RUN NODE` | Return `{"run_id":RUN,"node":NODE,"endpoints":ENDPOINTS,"sample":SAMPLE}`. Return the gateway-facing endpoints from the controller's own fixture inventory, using canonical socket addresses. Read the member's atomic `serving.json` for SAMPLE. A live member awaiting its first successful quorum probe returns `null` as its sample. The harness checks successive samples and a higher-term replacement. |
 | `fixture-controller kill RUN NODE` | Stop the specified voter in shard 7 and wait for confirmation of its exit. Return `{"run_id":RUN,"node":NODE,"stopped":true}` only after observing that instance stop. The second call targets a distinct voter to remove quorum. |
+
+Before opening the writer, the harness checks the endpoint inventory for every member
+and uses the public gateway to verify that the latest certified version is zero
+and the initial query returns no rows. This prevents reusing previous write receipts.
 
 The CLI prints a new evidence directory under `TMPDIR`. On success, `result.json`
 includes the configured endpoints, harness revision, gateway digest, serving

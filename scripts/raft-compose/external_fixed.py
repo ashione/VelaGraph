@@ -24,13 +24,14 @@ def endpoint(address):
     raise ValueError(f"expected a loopback IP:port (use a local forward for remote members): {address}")
 
 
-def load_manifest(path):
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("duplicate manifest field")
-        return fields
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
 
+
+def load_manifest(path):
     manifest = json.loads(path.read_text(), object_pairs_hook=unique_fields)
     if set(manifest) != {"run_id", "nodes"} or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", manifest["run_id"]):
         raise ValueError("expected run_id and nodes for a disposable fixture")
@@ -66,13 +67,15 @@ class ExternalMembers:
                                capture_output=True, text=True, timeout=4)
         if reply.returncode:
             raise RuntimeError(f"controller {action} {name} exited {reply.returncode}: {reply.stderr.strip()}")
-        return json.loads(reply.stdout)
+        return json.loads(reply.stdout, object_pairs_hook=unique_fields)
 
     def ready(self, name):
         reply = self.call("ready", name)
-        if (not isinstance(reply, dict) or set(reply) != {"run_id", "node", "sample"}
+        if (not isinstance(reply, dict) or set(reply) != {"run_id", "node", "endpoints", "sample"}
                 or reply["run_id"] != self.run_id or reply["node"] != name):
             raise RuntimeError(f"controller returned readiness for the wrong fixture or node: {name}")
+        if reply["endpoints"] != self.nodes[name]:
+            raise RuntimeError(f"controller endpoints disagree with manifest for {name}")
         return reply["sample"]
 
     def kill(self, name):
@@ -102,7 +105,10 @@ def main():
         manifest = load_manifest(args.manifest)
         result.update(topology=manifest, gateway_sha256=sha256(args.gateway),
                       revision=subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip())
-        result.update(scenario(args.gateway.resolve(), root, ExternalMembers(manifest, args.control.resolve(), root)))
+        cluster = ExternalMembers(manifest, args.control.resolve(), root)
+        for name, _, _ in MEMBERS:
+            cluster.ready(name)
+        result.update(scenario(args.gateway.resolve(), root, cluster))
         result["status"] = "passed"
     except Exception as exc:
         result.update(status="failed", error=str(exc))
