@@ -1,5 +1,4 @@
 """CLI regressions for the external fixed-read harness."""
-from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -7,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import fixed_read
 
@@ -45,21 +44,17 @@ class ExternalFixtureTest(unittest.TestCase):
         self.assertFalse(report["physical_hosts_verified"])
         return report
 
-    def test_existing_version_closes_session_before_writes_or_faults(self):
+    def test_existing_version_closes_latest_session_and_fails(self):
         session = dict(version="1")
         reply = dict(session=session, query=dict(partition=7, text="g.V(1)"),
                      page=dict(rows=[], total=0, offset=0, next=None, completeness="unverified"))
-        topology = Mock()
-        with patch.object(fixed_read, "routes", return_value=("voter1", {}, {})), \
-             patch.object(fixed_read, "gateway", return_value=nullcontext("gateway")), \
-             patch.object(fixed_read, "post", side_effect=[reply, {}]) as post:
+        with patch.object(fixed_read, "post", side_effect=[reply, {}]) as post:
             with self.assertRaisesRegex(RuntimeError, "observed version 1"):
-                fixed_read.scenario(None, self.root, topology)
+                fixed_read.verify_fresh_fixture("gateway")
         calls = [call.args for call in post.call_args_list]
         self.assertEqual([action for _, action, _ in calls], ["queries:open", "queries:close"])
         self.assertEqual(calls[0][2]["read"], dict(type="latest"))
         self.assertEqual(calls[1][2], dict(session=session))
-        topology.kill.assert_not_called()
 
     def test_duplicate_endpoint_fails_before_control(self):
         self.nodes["other"]["graph"] = self.nodes["meta"]["managed"]

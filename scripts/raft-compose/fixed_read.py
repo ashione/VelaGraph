@@ -99,7 +99,10 @@ def gateway(binary, config, root, phase, address):
                     raise RuntimeError(f"{phase} gateway exited: see {err.name}")
                 line = ready.read_text()
                 return json.loads(line)["http"] if line.endswith("\n") else None
-            yield until(started, phase, time.monotonic() + 15)
+            bound = until(started, phase, time.monotonic() + 15)
+            if phase == "before":
+                verify_fresh_fixture(bound)
+            yield bound
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
@@ -247,7 +250,6 @@ def scenario(binary, root, topology):
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
-            verify_fresh_fixture(address)
             for external, partition in [(1, 7), (2, 8)]:
                 submit(address, external, dict(type="create_vertex", partition=partition,
                        vertex=dict(id="1", labels=["person"], properties={})))
