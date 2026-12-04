@@ -24,6 +24,14 @@ INCOMING = {"partition": 8, "text": "g.V(1).in('knows').path()"}
 SOURCE = dict(partition=7, id="1")
 TARGET = dict(partition=8, id="1")
 
+TEAM = dict(partition=7, id="2")
+# External write ID, qualified endpoints and source-owned edge IDs. The two
+# mentors edges represent distinct paths even though both end at the same team.
+LABEL_VERTICES = [(1, SOURCE, ["person"]), (2, TARGET, ["person"]), (4, TEAM, ["team"])]
+LABEL_EDGES = [(3, 10, SOURCE, TARGET, "knows"), (5, 11, SOURCE, TARGET, "ignores"),
+               (6, 10, TARGET, TEAM, "mentors"), (7, 14, TARGET, TEAM, "mentors"),
+               (8, 15, TARGET, TEAM, "ignores")]
+
 
 def post(address, action, body):
     request = Request(f"http://{address}/preview1/{action}", json.dumps(body).encode(),
@@ -73,7 +81,7 @@ def read_query(address, version, query, expected):
                             next=None, completeness="unverified")):
         raise RuntimeError(f"wrong fixed cut at {version}: {reply}")
     post(address, "queries:close", dict(session=session))
-    return dict(version=version, incarnation=session["incarnation"], expected=expected, actual=page)
+    return dict(version=version, incarnation=session["incarnation"], query=query, expected=expected, actual=page)
 
 
 def read_cut(address, version, ids):
@@ -82,6 +90,41 @@ def read_cut(address, version, ids):
     if incoming["incarnation"] != outgoing["incarnation"]:
         raise RuntimeError("gateway changed during a paired read")
     return dict(version=version, incarnation=outgoing["incarnation"], outgoing=outgoing, incoming=incoming)
+
+
+def seed_label_fixture(address):
+    for request_id, vertex, labels in LABEL_VERTICES:
+        submit(address, request_id, dict(type="create_vertex", partition=vertex["partition"],
+               vertex=dict(id=vertex["id"], labels=labels, properties={})))
+    for request_id, local_id, source, target, label in LABEL_EDGES:
+        version = submit(address, request_id, edge(local_id, source, target, label))
+    return version
+
+
+def read_label_paths(address, version):
+    evidence = {}
+    cases = [("matching", "knows", "mentors", 2), ("distractor", "ignores", "ignores", 1)]
+    for name, first_label, second_label, count in cases:
+        # Reverse traversal reverses the path, but retains the canonical edge owners.
+        expected = []
+        for _, first, source, via, label in LABEL_EDGES:
+            if source != SOURCE or label != first_label:
+                continue
+            for _, second, start, target, next_label in LABEL_EDGES:
+                if start == via and next_label == second_label and target == TEAM:
+                    expected.append([dict(type="vertex", **source),
+                                     dict(type="edge", partition=source["partition"], id=str(first)),
+                                     dict(type="vertex", **via),
+                                     dict(type="edge", partition=via["partition"], id=str(second)),
+                                     dict(type="vertex", **target)])
+        if len(expected) != count:
+            raise RuntimeError(f"{name} fixture requires {count} qualifying paths, found {len(expected)}")
+        outgoing = dict(partition=SOURCE["partition"], text=f"g.V(1).out('{first_label}').out('{second_label}').path()")
+        incoming = dict(partition=TEAM["partition"], text=f"g.V(2).in('{second_label}').in('{first_label}').path()")
+        evidence[name] = dict(
+            outgoing=read_query(address, version, outgoing, [dict(type="path", elements=p) for p in expected]),
+            incoming=read_query(address, version, incoming, [dict(type="path", elements=p[::-1]) for p in expected]))
+    return evidence
 
 
 @contextmanager
@@ -234,11 +277,9 @@ def scenario(binary, root, topology):
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
-            for external, partition in [(1, 7), (2, 8)]:
-                submit(address, external, dict(type="create_vertex", partition=partition,
-                       vertex=dict(id="1", labels=["person"], properties={})))
-            old_version = submit(address, 3, edge(10))
+            old_version = seed_label_fixture(address)
             before = read_cut(address, old_version, [10])
+            labels_before = read_label_paths(address, old_version)
             worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
@@ -295,8 +336,12 @@ def scenario(binary, root, topology):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
+            labels_after = read_label_paths(recovered, old_version)
             quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
             return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
+                        label_paths=dict(vertices=[dict(vertex=v, labels=labels) for _, v, labels in LABEL_VERTICES],
+                                         edges=[edge(i, s, t, label)["edge"] for _, i, s, t, label in LABEL_EDGES],
+                                         before=labels_before, after=labels_after),
                         interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
