@@ -29,6 +29,23 @@ and the projection checkpoint reader and writer in `checkpoint-object-store`.
    Each pair/view has its own ordered stream. An application requiring atomic
    changes across streams needs a separate coordination protocol.
 
+For a single pair/view, `checkpoint_partition_snapshot` binds the configured
+partition to one `FrozenPartitionSnapshot`. Its opening position is the last
+complete source transaction included by the frozen scan. The adapter emits
+bounded batches of full rows in strictly increasing row-ID order. On successful
+exhaustion it supplies a `SnapshotSeal` with the same position and an independent
+count of the projected rows at that cut. A mismatched seal, invalid batch,
+source error or observed cancellation before checkpointing leaves no validated
+baseline. Retry with a fresh working directory. A zero-row scan still needs
+a matching seal. Replay the first complete transaction whose predecessor is
+the returned cut using the existing replica API.
+
+The adapter owns the connection or snapshot fence, source incarnation, stable
+mapping and count. A row count cannot detect a substituted row or prove that an
+implementation used one database snapshot. The repository exercises the handoff
+with synthetic input and a native projection checkpoint; live MySQL snapshot
+capture and binlog decoding remain open in #354.
+
 ## Restoring, admitting reads and continuing updates
 
 Use `ProjectionCheckpointReader::download` with a read-only backend to restore

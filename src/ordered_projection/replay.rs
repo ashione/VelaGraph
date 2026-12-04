@@ -1,4 +1,7 @@
 //! Build an immutable source cut, then resume the same partitioned log for catch-up and live reads.
+mod snapshot;
+pub use snapshot::{checkpoint_partition_snapshot, FrozenPartitionSnapshot, SnapshotSeal};
+
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
