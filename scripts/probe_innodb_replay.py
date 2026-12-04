@@ -97,7 +97,23 @@ def replay(binary, root, prefix, data, source, decode):
         raise ValueError("accepted a missing rotated file")
     check((inspect(), cursor()), (checkpoint, list(end)), "missing successor")
 
-    second_event = read(data, rotated)
+    # Conversely, an intact successor is insufficient without the Rotate at the
+    # old cursor. Start from the same archive and remove just the old file's tail.
+    shutil.copyfile(data / rotated[0], archive / rotated[0])
+    with (archive / end[0]).open("r+b") as old:
+        old.truncate(end[1])
+    try:
+        run("apply", read(archive, rotated))
+    except ValueError as error:
+        check(str(error), "missing rotation at the acknowledged transaction boundary",
+              "absent Rotate rejection")
+    else:
+        raise ValueError("accepted a successor without its predecessor's Rotate event")
+    check((inspect(), cursor()), (checkpoint, list(end)), "missing predecessor Rotate")
+
+    shutil.copyfile(data / end[0], archive / end[0])
+    second_event = read(archive, rotated)
+    check(second_event, read(data, rotated), "restored complete archive")
     check(second_event["rows"], [[1, 85, 70], [2, 115, 130]], "rotated before/after images")
     # The coordinate alone cannot authorize a gap in this source's GTID sequence.
     stream, counter = second_event["gtid"].rsplit("-", 1)
@@ -109,4 +125,5 @@ def replay(binary, root, prefix, data, source, decode):
     final = inspect()
     run("apply", delivery, 1)
     check((inspect(), cursor()), (final, list(rotated)), "stale first delivery")
-    return dict(first=first, second=second, missing_successor_cursor=list(end))
+    return dict(first=first, second=second, missing_successor_cursor=list(end),
+                missing_rotate_cursor=list(end))
