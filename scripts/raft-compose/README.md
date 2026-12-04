@@ -114,7 +114,10 @@ The public HTTP gateway submits cross-shard edges and checks exact-version
 forward and reverse paths between two vertices with the same local ID. A bounded background writer
 keeps each request ID and payload across the outage. The driver samples successive
 quorum barriers in one term before killing the leader. It waits for a write
-started after the kill to receive HTTP 503 from the still-running gateway. After
+started after the kill to receive HTTP 503 from the still-running gateway. If
+the writer has a committed ordinal whose visibility is still pending, it retries
+the same request through recovery and requires the same ordinal to become
+visible. In that case a separate fresh write checks the old gateway's 503. After
 a higher-term election it starts a fresh host gateway on the same address,
 explicitly binding its member route to the new leader. It opens the old version,
 waits for two later visible write receipts, opens the old version again, and

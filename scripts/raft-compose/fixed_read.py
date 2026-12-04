@@ -32,14 +32,21 @@ def post(address, action, body):
         return json.load(response)["result"]
 
 
-def submit(address, external, mutation):
+def write_once(address, external, mutation):
     external_id = bytes([external] * 16).hex()
     reply = post(address, "writes:submit", dict(external_id=external_id, mutation=mutation))
     status = reply["status"]
     if (reply["external_id"] != external_id or status["type"] != "committed"
-            or status["visible"] is not True):
-        raise RuntimeError(f"expected visible commit: {reply}")
-    return int(status["ordinal"])
+            or not isinstance(status["visible"], bool)):
+        raise RuntimeError(f"expected a commit for the original request: {reply}")
+    return int(status["ordinal"]), status["visible"]
+
+
+def submit(address, external, mutation):
+    ordinal, visible = write_once(address, external, mutation)
+    if not visible:
+        raise RuntimeError(f"fixture write {external} committed at {ordinal} but is not visible")
+    return ordinal
 
 
 def edge(local_id, origin=SOURCE, end=TARGET, label="knows"):
@@ -103,40 +110,52 @@ def gateway(binary, config, root, phase, address):
                     proc.wait()
 
 
-def writer(address, commits, stop, attempts, errors):
+def unavailable_write(error, edge_id, started):
+    detail = json.load(error)["error"]["code"]
+    if error.code != 503 or detail != "outcome_unknown":
+        raise RuntimeError(f"unexpected write error {error.code} {detail}") from error
+    return dict(edge=edge_id, started=started, http=503, code=detail, unavailable=time.monotonic())
+
+
+def writer(address, commits, stop, attempts, interruptions):
     try:
         for local_id in range(20, 80):
+            decided = None
             while not stop.is_set():
                 started = time.monotonic()
                 try:
-                    version = submit(address, local_id, edge(local_id))
+                    version, visible = write_once(address, local_id, edge(local_id))
                 except HTTPError as error:
-                    detail = json.load(error)["error"]["code"]
-                    if error.code != 503 or detail != "outcome_unknown":
-                        raise RuntimeError(f"unexpected write error {error.code} {detail}") from error
-                    failure = dict(edge=local_id, started=started, http=error.code, code=detail,
-                                   unavailable=time.monotonic())
-                    attempts.append(failure)
-                    errors.put(failure)
-                    stop.wait(0.05)
-                    continue
+                    observation = unavailable_write(error, local_id, started)
                 except (ConnectionResetError, http.client.RemoteDisconnected):
-                    pass
+                    observation = None
                 except URLError as error:
                     if not isinstance(error.reason, (ConnectionRefusedError, ConnectionResetError)):
                         raise
+                    observation = None
                 else:
-                    stamp = time.monotonic()
-                    commits.put((stamp, local_id, version))
-                    attempts.append(dict(edge=local_id, version=version, received=stamp))
-                    break
-                attempts.append(dict(edge=local_id, unavailable=time.monotonic()))
+                    if decided is not None and decided != version:
+                        raise RuntimeError(f"retry of edge {local_id} changed ordinal {decided} to {version}")
+                    if visible:
+                        stamp = time.monotonic()
+                        commits.put((stamp, local_id, version))
+                        attempts.append(dict(edge=local_id, version=version, received=stamp))
+                        break
+                    decided = version
+                    observation = dict(edge=local_id, started=started, http=200,
+                                       ordinal=version, visible=False, received=time.monotonic())
+                if observation is not None:
+                    interruptions.put(observation)
+                    attempts.append(observation)
+                else:
+                    attempts.append(dict(edge=local_id, unavailable=time.monotonic()))
                 stop.wait(0.05)
             if stop.wait(0.1):
                 return
         raise RuntimeError("fixture write limit exhausted")
     except Exception as error:
         commits.put(error)
+        interruptions.put(error)
 
 
 def committed_after(commits, start, deadline):
@@ -211,7 +230,7 @@ def verify_quorum_loss(address, topology, old_name, leader):
 def scenario(binary, root, topology):
     # topology returns the independently elected identity and its published endpoints.
     old_name, old_status, config = topology.routes(None, 0)
-    stop, commits, attempts, errors = threading.Event(), Queue(), [], Queue()
+    stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
@@ -220,7 +239,7 @@ def scenario(binary, root, topology):
                        vertex=dict(id="1", labels=["person"], properties={})))
             old_version = submit(address, 3, edge(10))
             before = read_cut(address, old_version, [10])
-            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, errors))
+            worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
             sample = topology.ready(old_name)
@@ -235,11 +254,25 @@ def scenario(binary, root, topology):
             # The old HTTP listener must observe the bad route before it is stopped.
             while True:
                 try:
-                    failure = errors.get(timeout=max(0, start + 20 - time.monotonic()))
+                    failure = interruptions.get(timeout=max(0, start + 20 - time.monotonic()))
                 except Empty:
                     raise RuntimeError("live gateway never reported an interrupted write") from None
+                if isinstance(failure, Exception):
+                    raise failure
                 if failure["started"] >= killed:
                     break
+            unavailable = failure
+            if failure["http"] == 200:
+                # An already-decided write can report visible=false on the old
+                # route. Require a separate write with a fresh identity to get 503.
+                started = time.monotonic()
+                try:
+                    write_once(address, 113, edge(13, label="outage-probe"))
+                except HTTPError as error:
+                    unavailable = unavailable_write(error, 13, started)
+                    unavailable["external_id"] = 113
+                else:
+                    raise RuntimeError("fresh write succeeded through the dead route")
         new_name, new_status, config = topology.routes(old_name, old_status["term"])
         with gateway(binary, config, root, "after", address) as recovered:
             first = read_cut(recovered, old_version, [10])
@@ -264,7 +297,7 @@ def scenario(binary, root, topology):
                     raise item
             quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
             return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
-                        interrupted_write=failure,
+                        interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
