@@ -208,7 +208,34 @@ async fn scenario() -> anyhow::Result<()> {
                 id: 9
             })?
             .is_none());
-        let session_capture_started = std::time::Instant::now();
+        for text in ["g.V(7).out('K').simplePath().count()", "g.V(7).out('K').cyclicPath().count()"] {
+            let result = old.observed_gremlin_v3(1, text)?;
+            assert_eq!(result.rows, vec![ObservedRowV3::Count(0)]);
+            assert_eq!(result.snapshots, old.snapshots);
+            assert_eq!(result.metadata_sequence, old.metadata_sequence);
+            assert_eq!(result.completeness, AdjacencyCompleteness::Unverified);
+        }
+        assert_eq!(
+            old.observed_gremlin(1, "g.V(7).both().count()")?.rows,
+            vec![ObservedRow::Count(0)]
+        );
+        drop(old);
+
+        // Probe the complete cyclic graph before the later partial write. Give
+        // the work limit and the retained-view assertions separate deadlines.
+        {
+            let work_session = resolver.experimental_read_session(Duration::from_secs(60))?;
+            let query = "g.V(7).repeat(out('K')).times(32).dedup().limit(1)";
+            let result = work_session.observed_gremlin_v3(1, query);
+            assert!(
+                matches!(
+                    &result,
+                    Err(ExperimentalRouteError::Query(velagraph::Error::TraversalLimitExceeded(reason)))
+                        if reason == "v2 traversal exceeds 10000 work units"
+                ),
+                "{query}: {result:?}"
+            );
+        }
         let session = resolver.experimental_read_session(Duration::from_secs(60))?;
         assert_eq!(
             session
@@ -360,13 +387,6 @@ async fn scenario() -> anyhow::Result<()> {
         for text in ["g.V(999).simplePath()", "g.E(999).cyclicPath()"] {
             assert!(session.observed_gremlin(1, text).is_err(), "accepted legacy {text}");
             assert!(session.observed_gremlin_v2(1, text).is_err(), "accepted v2 {text}");
-        }
-        for text in ["g.V(7).out('K').simplePath().count()", "g.V(7).out('K').cyclicPath().count()"] {
-            let result = old.observed_gremlin_v3(1, text)?;
-            assert_eq!(result.rows, vec![ObservedRowV3::Count(0)]);
-            assert_eq!(result.snapshots, old.snapshots);
-            assert_eq!(result.metadata_sequence, old.metadata_sequence);
-            assert_eq!(result.completeness, AdjacencyCompleteness::Unverified);
         }
         // Independent explicit oracle: parallel edges 9/10, a cross-shard
         // cycle, and self-loop 12. Emission is level-major, never DFS order.
@@ -644,10 +664,6 @@ async fn scenario() -> anyhow::Result<()> {
                 ObservedRow::Path(vec![v(3), e(1, 11), v(1), e(1, 12), v(1)]),
             ]
         );
-        assert_eq!(
-            old.observed_gremlin(1, "g.V(7).both().count()")?.rows,
-            vec![ObservedRow::Count(0)]
-        );
         for text in [
             "g.E(9)",
             "g.V(7).id()",
@@ -908,25 +924,6 @@ async fn scenario() -> anyhow::Result<()> {
         for text in ["g.V(7).range(0,1)", "g.V(999).range(0,0)"] {
             assert!(session.observed_gremlin(1, text).is_err());
             assert!(session.observed_gremlin_v2(1, text).is_err());
-        }
-        // Run new expensive resource probes only after every pre-existing
-        // retained-view assertion. Their work must not consume those leases.
-        // One full-width resource case is sufficient at this transport layer;
-        // deterministic unit tests separately cover all round/emission charges.
-        {
-            let text = "g.V(7).repeat(out('K')).times(32).dedup().limit(1)";
-            let age_before_probe = session_capture_started.elapsed();
-            let result = session.observed_gremlin_v3(1, text);
-            assert!(
-                matches!(
-                    &result,
-                    Err(ExperimentalRouteError::Query(
-                        velagraph::Error::TraversalLimitExceeded(_)
-                    ))
-                ),
-                "query={text}, result={result:?}, age_before_probe={age_before_probe:?}, age_after_probe={:?} (ages include session capture)",
-                session_capture_started.elapsed()
-            );
         }
         let byte_heavy = format!(
             "g.V({}).has('blob').repeat(out('absent')).times(1).count()",
