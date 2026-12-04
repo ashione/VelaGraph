@@ -1460,40 +1460,102 @@ async fn fresh_fixed_sessions_recover_distinct_cuts_on_the_elected_data_replica(
     let old = open(&gateway, Some(old_v)).await;
     assert_eq!(traverse(&gateway, &old, text).await.unwrap(), [path(10)]);
     close(&gateway, old).await;
-    let (_, new_v) = committed(&call(&gateway, add_edge(20, 4)).await.unwrap());
-    assert!(new_v > old_v);
-    // Discard all gateway sessions. The new owner must capture the old cut again.
-    gateway.shutdown().await;
-    let term = initial.raft.metrics().borrow().current_term;
-    group.shutdown(&initial).await;
-    let elected = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            for (index, replica) in survivors.iter().enumerate() {
-                let metrics = replica.raft.metrics().borrow().clone();
-                if metrics.current_leader == Some(replica.id)
-                    && metrics.current_term > term
-                    && replica.raft.ensure_linearizable().await.is_ok()
-                {
-                    return index;
+    let address = gateway.local_addr();
+    let (progress, mut commits) = tokio::sync::watch::channel((0u8, old_v));
+    let (failures, mut observed_failures) = tokio::sync::watch::channel(0u32);
+    // One sequential writer keeps the same identity and payload across an unknown outcome.
+    // Only visible commits enter the path oracle. The finite ID range bounds fixture growth.
+    let writer = async move {
+        for id in 20u8..=120 {
+            let operation = add_edge(u64::from(id), id);
+            loop {
+                match request(address, bound(), operation.clone(), Duration::from_secs(5)).await {
+                    Ok(reply) => {
+                        let (_, version) = committed(&reply);
+                        if progress.send((id, version)).is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(Error::Unknown) => {
+                        failures.send_modify(|count| *count += 1);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("unexpected write outcome for edge {id}: {error:?}"),
                 }
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::select! {
+                _ = progress.closed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => (),
+            }
         }
-    })
-    .await
-    .expect("a surviving voter must serve a quorum read");
-    // This fixture has static routes and explicitly binds the gateway to the successor.
-    f.nodes[1] = survivors.swap_remove(elected);
-    let recovered = f.gateway().await;
-    for (version, expected) in [(old_v, vec![path(10)]), (new_v, vec![path(10), path(20)])] {
-        let session = open(&recovered, Some(version)).await;
-        assert_eq!(session.version, version);
+        panic!("bounded writer exhausted before verification");
+    };
+    let recover = async move {
+        commits.wait_for(|&(id, _)| id >= 20).await.unwrap();
+        gateway.shutdown().await;
+        let term = initial.raft.metrics().borrow().current_term;
+        group.shutdown(&initial).await;
+        let failures_at_shutdown = *observed_failures.borrow();
+        observed_failures
+            .wait_for(|count| *count > failures_at_shutdown)
+            .await
+            .unwrap();
+        let elected = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                for (index, replica) in survivors.iter().enumerate() {
+                    let metrics = replica.raft.metrics().borrow().clone();
+                    if metrics.current_leader == Some(replica.id)
+                        && metrics.current_term > term
+                        && replica.raft.ensure_linearizable().await.is_ok()
+                    {
+                        return index;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a surviving voter must serve a quorum read");
+        // This fixture has static routes and explicitly binds the gateway to the successor.
+        f.nodes[1] = survivors.swap_remove(elected);
+        let recovered = Gateway::bind(f.config(), address, Duration::from_secs(15))
+            .await
+            .unwrap();
+        let session = open(&recovered, Some(old_v)).await;
+        assert_eq!(session.version, old_v);
+        // Observe multiple further commits while the freshly captured historical cut is open.
+        let at_open = commits.borrow().0;
+        let (last_id, new_v) = *commits
+            .wait_for(|&(id, _)| id >= at_open + 2)
+            .await
+            .unwrap();
+        assert!(new_v > old_v);
         assert_eq!(
             traverse(&recovered, &session, text).await.unwrap(),
-            expected
+            [path(10)]
         );
         close(&recovered, session).await;
-    }
+        let latest = open(&recovered, Some(new_v)).await;
+        assert_eq!(latest.version, new_v);
+        let expected: Vec<_> = std::iter::once(path(10))
+            .chain((20..=last_id).map(|id| path(u64::from(id))))
+            .collect();
+        assert_eq!(traverse(&recovered, &latest, text).await.unwrap(), expected);
+        eprintln!(
+            "fixed-cut recovery: voter {} -> {}, old V={old_v} (1 path), new V={new_v} ({} paths), {} additional visible writes while the old cut was open",
+            initial.id, f.nodes[1].id, expected.len(), last_id - at_open,
+        );
+        close(&recovered, latest).await;
+        drop(commits);
+        (recovered, f, group, survivors)
+    };
+    let (_, (recovered, f, group, survivors)) =
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(writer, recover)
+        })
+        .await
+        .expect("bounded writer and fixed-version recovery must finish");
     recovered.shutdown().await;
     group.shutdown(&survivors[0]).await;
     f.stop().await;
