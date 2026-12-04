@@ -2,11 +2,14 @@
 
 import json
 from pathlib import Path
+from queue import Queue
+from threading import Event
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import fixed_read
 import run
 
 
@@ -143,6 +146,33 @@ class WriteRecoveryTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.recover()
         self.assertEqual(self.calls, [2])
+
+
+class FixedWriteVisibilityTest(unittest.TestCase):
+    def retry(self, final_ordinal):
+        stop, commits, interrupted = Event(), Queue(), Queue()
+        attempts = []
+        replies = iter([(5, False), (final_ordinal, True)])
+
+        def write(*args):
+            ordinal, visible = next(replies)
+            if visible:
+                stop.set()
+            return ordinal, visible
+
+        with patch.object(fixed_read, "write_once", side_effect=write) as submit:
+            fixed_read.writer("gateway", commits, stop, attempts, interrupted)
+        self.assertEqual(submit.call_count, 2)
+        self.assertEqual(submit.call_args_list[0], submit.call_args_list[1])
+        self.assertIs(interrupted.get_nowait()["visible"], False)
+        return commits.get_nowait()
+
+    def test_decided_write_waits_for_global_visibility(self):
+        _, edge_id, version = self.retry(5)
+        self.assertEqual((edge_id, version), (20, 5))
+
+    def test_retry_cannot_replace_the_decided_ordinal(self):
+        self.assertIsInstance(self.retry(6), RuntimeError)
 
 
 if __name__ == "__main__":
