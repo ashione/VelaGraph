@@ -371,10 +371,12 @@ fn batch_report_only_contains_view_versions_that_coexisted() {
         .unwrap();
     // The writer always applies FIRST and then SECOND at each offset. At any
     // real snapshot FIRST can lead SECOND by exactly one step or tie it.
-    let start = std::sync::Barrier::new(2);
+    let (published, wait_for_first) = sync_channel(0);
+    let (resume, wait_for_reader) = sync_channel(0);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            start.wait();
+        let replica = &replica;
+        let control = &control;
+        scope.spawn(move || {
             for offset in 11..=74 {
                 for position in marks(offset) {
                     replica
@@ -384,16 +386,31 @@ fn batch_report_only_contains_view_versions_that_coexisted() {
                                 previous: offset - 1,
                                 changes: vec![],
                             },
-                            &control,
+                            control,
                         )
                         .unwrap();
+                    if offset == 11 && position.partition == FIRST {
+                        published.send(()).unwrap();
+                        wait_for_reader
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
                 }
             }
         });
-        start.wait();
+        wait_for_first
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let intermediate = ready
+            .queryable_batch_at_least(ready.lineage(), &floors, control)
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(intermediate.positions[0].version, 1);
+        assert_eq!(intermediate.positions[1].version, 0);
         for _ in 0..256 {
             let report = ready
-                .queryable_batch_at_least(ready.lineage(), &floors, &control)
+                .queryable_batch_at_least(ready.lineage(), &floors, control)
                 .unwrap()
                 .unwrap();
             let first = report.positions[0];
