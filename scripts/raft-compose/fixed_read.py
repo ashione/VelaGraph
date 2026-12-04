@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import signal
-import socket
 import subprocess
 import tempfile
 import threading
@@ -153,6 +152,22 @@ def committed_after(commits, start, deadline):
     raise RuntimeError("no visible write before recovery deadline")
 
 
+def probe_fixed_handler(endpoint):
+    # The empty protobuf message reaches the fixed-read handler but cannot open
+    # a session. A published port, connection error or unimplemented RPC cannot pass.
+    method = "/velagraph.internal.query.v1.FixedQueryService/OpenFixed"
+    headers = subprocess.check_output(
+        ["curl", "--silent", "--show-error", "--noproxy", "*", "--http2-prior-knowledge", "--max-time", "3",
+         "--header", "content-type: application/grpc", "--header", "te: trailers", "--data-binary", "@-",
+         "--dump-header", "-", "--output", os.devnull, f"http://{endpoint}{method}"],
+        input=bytes(5), timeout=5).decode("ascii").lower().splitlines()
+    if not headers or headers[0].strip() != "http/2 200":
+        raise RuntimeError(f"minority endpoint returned unexpected HTTP status: {headers}")
+    if "grpc-status: 3" not in headers:
+        raise RuntimeError(f"minority fixed-read handler did not return INVALID_ARGUMENT: {headers}")
+    return dict(endpoint=endpoint, method=method, grpc_status="INVALID_ARGUMENT")
+
+
 def verify_quorum_loss(address, topology, old_name, leader):
     # Both edges are owned by shard 8. One full path is local and the other
     # needs shard 7 to validate the endpoint and reverse record.
@@ -168,9 +183,6 @@ def verify_quorum_loss(address, topology, old_name, leader):
 
     follower, = [name for name, shard, _ in MEMBERS if shard == 7 and name not in (old_name, leader)]
     topology.kill(follower)
-    controls = {name: topology.ready(name) for name, shard, _ in MEMBERS if shard in (8, 9)}
-    if not all(controls.values()):
-        raise RuntimeError("coordinator or healthy participant has no quorum sample")
     start = time.monotonic()
     try:
         returned = open_query(address, version, query)
@@ -186,15 +198,14 @@ def verify_quorum_loss(address, topology, old_name, leader):
         rejected = dict(http=error.code, body=body, seconds=time.monotonic()-start)
     else:
         raise RuntimeError(f"fresh fixed query succeeded without a required quorum: {returned}")
+    controls = {name: topology.ready(name) for name, shard, _ in MEMBERS if shard in (8, 9)}
+    if not all(controls.values()):
+        raise RuntimeError("coordinator or healthy participant has no quorum sample")
     deadline = time.monotonic() + 5
     healthy = {name: until(lambda: find_live(topology, name, sample), f"{name} quorum", deadline)
                for name, sample in controls.items()}
-    # The gateway's configured replica remains reachable; only its peer quorum was removed.
-    host, port = topology.port(leader, 7002).rsplit(":", 1)
-    with socket.create_connection((host, int(port)), timeout=2):
-        pass
     return dict(version=version, query=query, baseline=baseline, healthy_path=local_path[0],
-                killed_follower=follower, minority=leader, healthy=healthy, rejected=rejected)
+                killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
 
 
 def scenario(binary, root, topology):
@@ -345,6 +356,12 @@ def main():
                                "{{json .State}}", killed_id], text=True))
             if state["Running"] or state["ExitCode"] != 137:
                 raise RuntimeError(f"voter {killed_id} did not exit on SIGKILL: {state}")
+        survivor = containers[result["quorum_loss"]["minority"]]
+        running = subprocess.check_output(["docker", "inspect", "--format", "{{.State.Running}}", survivor],
+                                          text=True).strip()
+        if running != "true":
+            raise RuntimeError(f"minority voter {survivor} is no longer running")
+        result["quorum_loss"]["running_container"] = survivor
         result.update(containers=containers, killed_container=victim, exit_code=137)
         result["quorum_loss"].update(killed_container=follower, exit_code=137)
         result.update(image=image_id, member_sha256=sha256(args.member), gateway_sha256=sha256(args.gateway),
