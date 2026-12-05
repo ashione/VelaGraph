@@ -46,6 +46,15 @@ pub enum CatalogError {
     Corrupt(&'static str),
     /// An existing partition, shard, or group cannot be rebound in this format.
     BindingConflict,
+    /// A later snapshot from this metadata authority has already been accepted.
+    StaleSnapshot {
+        received: u64,
+        accepted: u64,
+    },
+    /// Two complete snapshots at the same authority sequence disagree.
+    SnapshotConflict {
+        sequence: u64,
+    },
     /// Preconfigured metadata identity disagrees with the persisted record.
     MetadataMismatch,
     Capacity,
@@ -58,6 +67,13 @@ impl fmt::Display for CatalogError {
             Self::InvalidArgument(s) => write!(f, "invalid catalog argument: {s}"),
             Self::Corrupt(s) => write!(f, "corrupt catalog: {s}"),
             Self::BindingConflict => f.write_str("immutable catalog binding conflict"),
+            Self::StaleSnapshot { received, accepted } => write!(
+                f,
+                "catalog sequence {received} precedes accepted sequence {accepted}"
+            ),
+            Self::SnapshotConflict { sequence } => {
+                write!(f, "inconsistent catalog at sequence {sequence}")
+            }
             Self::MetadataMismatch => f.write_str("metadata identity mismatch"),
             Self::Capacity => f.write_str("catalog capacity exceeded"),
             Self::Unsupported => f.write_str("catalog migration/ownership change is unsupported"),
@@ -81,7 +97,7 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 
 /// A historical catalog snapshot from one linearizable metadata read. Retaining
 /// this value does not turn subsequent local lookups into fresh quorum reads.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogSnapshot {
     sequence: u64,
     metadata: Placement,
@@ -106,6 +122,40 @@ impl CatalogSnapshot {
     }
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Compare complete CAT1 records from the same fixed metadata authority.
+    pub(crate) fn validate_successor(&self, next: &Self) -> Result<()> {
+        if self.metadata != next.metadata {
+            return Err(CatalogError::MetadataMismatch);
+        }
+        if next.sequence < self.sequence {
+            return Err(CatalogError::StaleSnapshot {
+                received: next.sequence,
+                accepted: self.sequence,
+            });
+        }
+        if next.sequence == self.sequence {
+            return if next == self {
+                Ok(())
+            } else {
+                Err(CatalogError::SnapshotConflict {
+                    sequence: self.sequence,
+                })
+            };
+        }
+        let partitions_intact = self
+            .partitions
+            .iter()
+            .all(|(partition, shard)| next.partitions.get(partition) == Some(shard));
+        let shards_intact = self
+            .shards
+            .iter()
+            .all(|(shard, placement)| next.shards.get(shard) == Some(placement));
+        if !partitions_intact || !shards_intact {
+            return Err(CatalogError::BindingConflict);
+        }
+        Ok(())
     }
 
     fn register(&mut self, partition: u32, placement: Placement) -> Result<()> {
@@ -441,6 +491,50 @@ mod tests {
             partitions: BTreeMap::new(),
         }
     }
+    #[test]
+    fn catalog_successors_preserve_authority_order_and_immutable_bindings() {
+        let mut first = empty();
+        first.register(1, p(1, 20)).unwrap();
+        first.sequence = 4;
+        let mut next = first.clone();
+        next.register(2, p(2, 21)).unwrap();
+        assert!(matches!(
+            first.validate_successor(&next),
+            Err(CatalogError::SnapshotConflict { sequence: 4 })
+        ));
+        first.validate_successor(&first).unwrap();
+        next.sequence = 7;
+        first.validate_successor(&next).unwrap();
+        assert!(matches!(
+            next.validate_successor(&first),
+            Err(CatalogError::StaleSnapshot {
+                received: 4,
+                accepted: 7
+            })
+        ));
+        let mut divergent = next.clone();
+        divergent.shards.get_mut(&1).unwrap().epoch += 1;
+        assert!(matches!(
+            next.validate_successor(&divergent),
+            Err(CatalogError::SnapshotConflict { sequence: 7 })
+        ));
+        divergent.sequence += 1;
+        assert!(matches!(
+            next.validate_successor(&divergent),
+            Err(CatalogError::BindingConflict)
+        ));
+        first.sequence = 8;
+        assert!(matches!(
+            next.validate_successor(&first),
+            Err(CatalogError::BindingConflict)
+        ));
+        first.metadata.group += 1;
+        assert!(matches!(
+            next.validate_successor(&first),
+            Err(CatalogError::MetadataMismatch)
+        ));
+    }
+
     #[test]
     fn golden_and_canonical_format() {
         let mut s = CatalogSnapshot {

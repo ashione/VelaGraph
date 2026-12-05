@@ -457,12 +457,7 @@ impl RouteResolver {
         timeout: Duration,
     ) -> ExperimentalResult<ExperimentalReadSession> {
         let op = self.start(timeout)?;
-        let catalog = select_read(&self.metadata.replicas, &op, None, |id| {
-            self.catalogs[&id]
-                .scoped(op.end, self.dispatches.clone())
-                .snapshot()
-                .map_err(Into::into)
-        })?;
+        let catalog = self.fresh_catalog(&op)?;
         if catalog.partition_count() > MAX_SCAN_PARTITIONS {
             return Err(scan_capacity().into());
         }

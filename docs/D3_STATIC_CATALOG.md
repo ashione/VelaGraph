@@ -114,6 +114,22 @@ returned only after a successful quorum read; no cached/empty fallback occurs.
 A retained `CatalogSnapshot` is explicitly historical, and its local `placement`
 lookups do not imply another quorum read.
 
+All clones of a D3 resolver share the last CAT1 snapshot accepted from their
+configured metadata group. Opening a routed view, starting a scan or experimental
+read session, and rechecking a prepared v1 commit each read the catalog through
+its quorum barrier. Reads and preparations on an already pinned view keep that
+view's original placement. A late lower sequence yields
+`StaleSnapshot`; different contents at the same sequence yield
+`SnapshotConflict`. A higher sequence must preserve all previously accepted
+partition and shard bindings. Rejection keeps the accepted snapshot intact and
+returns an error to the caller. The public gRPC point read reports these
+rejections as query unavailability. An already opened view retains its original
+data and metadata sequence.
+
+The version is the metadata shard's D1 sequence for one fixed authority. The
+host continues to configure GraphID, dataset generation, members and endpoints.
+Constructing a new resolver starts a separate in-memory history.
+
 `prepare_registration(request_id, partition, placement)` is read-only. It reads
 one snapshot, validates immutable bindings and capacity, and returns a private
 immutable `PreparedRegistration`: the exact catalog bytes, D1 identity, metadata

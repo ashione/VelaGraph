@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -23,7 +23,7 @@ use velagraph::{
 
 use crate::{
     adapter::Adapter,
-    catalog::{Catalog, CatalogError, Placement, MAX_REPLICAS, MAX_SHARDS},
+    catalog::{Catalog, CatalogError, CatalogSnapshot, Placement, MAX_REPLICAS, MAX_SHARDS},
     RemoteStorageNode, ReplicatedStorageNode,
 };
 
@@ -158,6 +158,7 @@ pub struct RemoteReplica {
 pub struct RouteResolver {
     metadata: Placement,
     catalogs: Arc<BTreeMap<u64, Catalog>>,
+    accepted_catalog: Arc<Mutex<Option<Arc<CatalogSnapshot>>>>,
     replicas: Arc<BTreeMap<(u64, u64), Adapter>>,
     operations: Arc<Semaphore>,
     dispatches: Arc<Semaphore>,
@@ -197,6 +198,7 @@ impl RouteResolver {
         Ok(Self {
             metadata,
             catalogs: Arc::new(catalogs),
+            accepted_catalog: Arc::default(),
             replicas: Arc::new(replicas),
             operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
             dispatches: Arc::new(Semaphore::new(MAX_OPERATIONS)),
@@ -259,6 +261,7 @@ impl RouteResolver {
         Ok(Self {
             metadata,
             catalogs: Arc::new(catalogs),
+            accepted_catalog: Arc::default(),
             replicas: Arc::new(replicas),
             operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
             dispatches: Arc::new(Semaphore::new(MAX_OPERATIONS)),
@@ -294,13 +297,31 @@ impl RouteResolver {
         }))
     }
 
-    fn placement(&self, partition: u32, op: &Operation) -> Result<(Placement, u64)> {
-        let found = select_read(&self.metadata.replicas, op, None, |id| {
+    fn fresh_catalog(&self, op: &Operation) -> Result<Arc<CatalogSnapshot>> {
+        let candidate = select_read(&self.metadata.replicas, op, None, |id| {
             self.catalogs[&id]
                 .scoped(op.end, self.dispatches.clone())
                 .snapshot()
                 .map_err(Into::into)
         })?;
+        let mut accepted = self.accepted_catalog.lock().map_err(|_| {
+            StorageNodeError::Unavailable("catalog publication lock poisoned".into())
+        })?;
+        op.check(None)?;
+        if let Some(previous) = accepted.as_ref() {
+            previous.validate_successor(&candidate)?;
+            op.check(None)?;
+            if previous.sequence() == candidate.sequence() {
+                return Ok(previous.clone());
+            }
+        }
+        let published = Arc::new(candidate);
+        *accepted = Some(published.clone());
+        Ok(published)
+    }
+
+    fn placement(&self, partition: u32, op: &Operation) -> Result<(Placement, u64)> {
+        let found = self.fresh_catalog(op)?;
         let placement = found
             .placement(partition)
             .cloned()
@@ -378,12 +399,7 @@ impl RouteResolver {
             ));
         }
         let op = self.start(timeout.min(velagraph::GREMLIN_DEADLINE))?;
-        let catalog = select_read(&self.metadata.replicas, &op, None, |id| {
-            self.catalogs[&id]
-                .scoped(op.end, self.dispatches.clone())
-                .snapshot()
-                .map_err(Into::into)
-        })?;
+        let catalog = self.fresh_catalog(&op)?;
         observer(None)?;
         op.check(None)?;
         let partitions = match scope {
