@@ -164,6 +164,13 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
                 .unwrap();
             assert!(row.version >= status.version);
             assert_eq!(row.ids, (row.version > 0).then(|| vec![row.version]));
+            let observed = ready
+                .observe_point_at_least_in_lineage(ready.lineage(), status.applied, 3, 7, &control)
+                .unwrap();
+            let row = observed.row.unwrap();
+            assert_eq!(observed.position.applied, position(row.version));
+            assert_eq!(observed.position.version, row.version);
+            assert_eq!(row.ids, (row.version > 0).then(|| vec![row.version]));
         }
     });
     assert_eq!(
@@ -173,6 +180,100 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
             version: 64
         }
     );
+}
+
+#[test]
+fn caller_observes_only_the_selected_replicas_published_offset_and_row() {
+    let root = tempfile::tempdir().unwrap();
+    let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(60)).unwrap();
+    let cut = Position {
+        partition: FIRST,
+        offset: 41,
+    };
+    let next = Position { offset: 44, ..cut };
+    let row = |value| RowChange::Set {
+        id: 7,
+        entries: vec![Entry {
+            id: value,
+            from: 0,
+            to: 10,
+        }],
+    };
+    let mut builder = ReplayBuilder::create(&root.path().join("build"), &[cut], false).unwrap();
+    builder.append(FIRST, &[row(100)], &ctl).unwrap();
+    builder.finish_partition(FIRST).unwrap();
+    let active_dir = root.path().join("active");
+    let ahead_dir = root.path().join("ahead");
+    builder.checkpoint(&active_dir).unwrap();
+    builder.checkpoint(&ahead_dir).unwrap();
+    fn admit<'a>(
+        replica: &'a ReplayReplica,
+        position: Position,
+        ctl: &ExecutionControl,
+    ) -> ServingProjection<'a> {
+        let mut source = Samples([vec![position]].into_iter());
+        replica.admit(&mut source, ctl).unwrap().unwrap()
+    }
+    let active = ReplayReplica::open(&active_dir, false).unwrap();
+    let serving = admit(&active, cut, &ctl);
+    let lineage = serving.lineage().clone();
+    let observe = |handle: &ServingProjection<'_>, floor, id| {
+        handle
+            .observe_point_at_least_in_lineage(&lineage, floor, 3, id, &ctl)
+            .unwrap()
+    };
+    let event = Event {
+        previous: cut.offset,
+        position: next,
+        changes: vec![row(200)],
+    };
+    let ahead = ReplayReplica::open(&ahead_dir, false).unwrap();
+    ahead.apply(&event, &ctl).unwrap();
+    let published = observe(&admit(&ahead, next, &ctl), next, 7);
+    assert_eq!(published.lineage, lineage);
+    assert_eq!(
+        published.position,
+        QueryablePosition {
+            applied: next,
+            version: 2
+        }
+    );
+    let actual = published.row.as_ref().unwrap();
+    assert_eq!(
+        (actual.version, actual.ids.as_deref()),
+        (2, Some([200].as_slice()))
+    );
+
+    let mut source_at_next = Samples([vec![next]].into_iter());
+    assert!(active.admit(&mut source_at_next, &ctl).unwrap().is_none());
+    let pending = observe(&serving, next, 7);
+    assert_eq!(pending.lineage, lineage);
+    assert_eq!(
+        pending.position,
+        QueryablePosition {
+            applied: cut,
+            version: 1
+        }
+    );
+    assert!(pending.row.is_none());
+    let previous = observe(&serving, cut, 7).row.unwrap();
+    assert_eq!(
+        (previous.version, previous.ids.as_deref()),
+        (1, Some([100].as_slice()))
+    );
+
+    active.apply(&event, &ctl).unwrap();
+    assert_eq!(observe(&serving, next, 7), published);
+    assert_eq!(observe(&serving, cut, 7), published);
+    let missing = observe(&serving, next, 99);
+    assert_eq!(missing.position, published.position);
+    let missing_row = missing.row.unwrap();
+    assert_eq!((missing_row.version, missing_row.ids), (2, None));
+
+    drop(active);
+    let reopened = ReplayReplica::open(&active_dir, false).unwrap();
+    reopened.apply(&event, &ctl).unwrap();
+    assert_eq!(observe(&admit(&reopened, next, &ctl), next, 7), published);
 }
 
 #[test]
@@ -241,6 +342,12 @@ fn position_floor_is_scoped_to_the_original_build_across_cutover() {
         Err(velagraph::Error::InvalidTraversal(_))
     ));
     assert!(read(&next, next.lineage(), future).unwrap().is_none());
+    for minimum in [floor, future] {
+        assert!(matches!(
+            next.observe_point_at_least_in_lineage(pinned, minimum, 3, 7, &control),
+            Err(velagraph::Error::InvalidTraversal(_))
+        ));
+    }
     assert_eq!(
         read(&first, pinned, floor).unwrap().unwrap().ids,
         Some(vec![100])
