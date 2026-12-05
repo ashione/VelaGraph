@@ -29,6 +29,23 @@ and the projection checkpoint reader and writer in `checkpoint-object-store`.
    Each pair/view has its own ordered stream. An application requiring atomic
    changes across streams needs a separate coordination protocol.
 
+For a single pair/view, `checkpoint_partition_snapshot` binds the configured
+partition to one `FrozenPartitionSnapshot`. Its opening position is the last
+complete source transaction included by the frozen scan. The adapter emits
+bounded batches of full rows in strictly increasing row-ID order. On successful
+exhaustion it supplies a `SnapshotSeal` with the same position and an independent
+count of the projected rows at that cut. A mismatched seal, invalid batch,
+source error or observed cancellation before checkpointing leaves no validated
+baseline. Retry with a fresh working directory. A zero-row scan still needs
+a matching seal. Replay the first complete transaction whose predecessor is
+the returned cut using the existing replica API.
+
+The adapter owns the connection or snapshot fence, source incarnation, stable
+mapping and count. A row count cannot detect a substituted row or prove that an
+implementation used one database snapshot. The repository exercises the handoff
+with synthetic input and a native projection checkpoint; live MySQL snapshot
+capture and binlog decoding remain open in #354.
+
 ## Restoring, admitting reads and continuing updates
 
 Use `ProjectionCheckpointReader::download` with a read-only backend to restore
@@ -88,6 +105,19 @@ opaque identity with the submitted position and pass both to
 `point_at_least_in_lineage` on each attempt. A different build returns an
 error even when the source, partition, offset and projection version match.
 Only a matching build can report a pending floor or return row data.
+
+To check a batch spanning several pair/views in one replica, pass the pinned
+lineage and one inclusive floor per affected partition to
+`queryable_batch_at_least`. Supply the complete list for the batch. The call
+samples one RocksDB snapshot and returns `Ok(None)` while any floor is
+pending. On success, the report contains the lineage and each partition's
+actual applied position and queryable version in caller order. Applied positions
+can exceed the requested floors. Empty or duplicate requests, unknown source
+partitions and a different build are errors even when another floor is pending.
+
+This status covers independent replay streams on one physical build. A row on
+one stream can already be visible while the batch check is pending. Atomic
+cross-stream writes and graph-wide generation publication require coordination.
 
 The identity comes from the persisted RocksDB database ID. Checkpoint copies
 of one build share it across restore and reopen. Independent builds start in
@@ -186,3 +216,38 @@ fixture setup and verification. The OS page cache is uncontrolled. Keep build
 profile, host, dataset size and copy count fixed when comparing runs. Network
 latency, object-store throttling and application RPC overhead require a separate
 deployment benchmark.
+
+### Local disk admission and publisher retention
+
+On Unix, opt in with `reader.with_disk_reserve(bytes)` before calling
+`download` or `download_set`. The reader samples the target parent's available
+bytes after validating the pinned inventories. The payload includes each local
+file occurrence and each generated checkpoint manifest. A set needs space for
+all members together. Preflight reads one member manifest at a time, then
+reads it again by digest during download. Insufficient space returns an I/O
+error of kind `StorageFull` before creating the destination or fetching any blob.
+Use `with_space_probe` to supply a volume quota or an alternative filesystem
+probe. Allow headroom for allocation rounding, metadata and other writers.
+A late write failure can leave partial files in the fresh staging destination;
+the caller can discard it after the attempt ends. Continue serving the previous
+directory until the new replica passes replay and read admission.
+
+With the `projection-sets` feature on Unix, `projection_spool::ProjectionSpool`
+manages a dedicated publisher directory on a local filesystem. Initialize it
+with `create` and a nonzero pending limit. If initialization stops before the
+ownership marker is created, retry `create` on the empty directory. Once the
+marker exists, use `open`. A publisher holds its exclusive lock, calls
+`begin(id)` before building, and finishes and syncs the checkpoints in the
+returned directory. On restart, `open`, `pending` and `pending_path` locate
+unfinished work. Use the exact generation ID returned by `pending` when resuming
+or publishing, including its case. Keep the roster and build inputs immutable
+across upload retries.
+
+Call `publish` with the store, generation ID, roster and an idempotent callback
+that durably records the verified receipt in an external catalog. Failed uploads
+and failed acknowledgments keep the input available. The limit rejects new builds
+while allowing publication retries. Successful acknowledgment permits a synced
+rename and removal; reopening the spool retries an interrupted retirement.
+Directory cleanup uses synchronous filesystem operations on the publisher worker.
+Keep serving replicas and other applications' files outside the spool. Choose
+the generation limit and byte reserve independently for the target volume.
