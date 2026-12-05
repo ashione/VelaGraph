@@ -130,10 +130,9 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
         partition: FIRST,
         offset: 10 + 5 * version,
     };
-    let start = std::sync::Barrier::new(2);
+    let (midpoint, paused) = sync_channel(0);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            start.wait();
             for version in 1..=64 {
                 replica
                     .apply(
@@ -152,9 +151,27 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
                         &control,
                     )
                     .unwrap();
+                if version == 32 {
+                    let (resume, wait) = sync_channel(0);
+                    midpoint.send(resume).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
             }
         });
-        start.wait();
+        let resume = paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let middle =
+            ready.observe_point_at_least_in_lineage(ready.lineage(), position(1), 3, 7, &control);
+        resume.send(()).unwrap();
+        let middle = middle.unwrap();
+        assert_eq!(
+            middle.position,
+            QueryablePosition {
+                applied: position(32),
+                version: 32
+            }
+        );
+        let row = middle.row.unwrap();
+        assert_eq!((row.version, row.ids), (32, Some(vec![32])));
         for _ in 0..256 {
             let status = ready.queryable_position(FIRST, &control).unwrap();
             assert_eq!(status.applied, position(status.version));
@@ -272,8 +289,10 @@ fn caller_observes_only_the_selected_replicas_published_offset_and_row() {
 
     drop(active);
     let reopened = ReplayReplica::open(&active_dir, false).unwrap();
+    let after_reopen = admit(&reopened, next, &ctl);
+    assert_eq!(observe(&after_reopen, next, 7), published);
     reopened.apply(&event, &ctl).unwrap();
-    assert_eq!(observe(&admit(&reopened, next, &ctl), next, 7), published);
+    assert_eq!(observe(&after_reopen, next, 7), published);
 }
 
 #[test]
