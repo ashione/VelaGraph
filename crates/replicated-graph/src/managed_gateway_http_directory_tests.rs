@@ -17,7 +17,11 @@ use tonic::Code;
 const BUDGET: Duration = Duration::from_secs(5);
 const PATH: &str = "/preview1/d3/vertices:get";
 
-async fn activated(cluster: &Cluster, group: u64) -> anyhow::Result<(NodeHandle, Placement)> {
+async fn activated(
+    cluster: &Cluster,
+    group: u64,
+    shard: u64,
+) -> anyhow::Result<(NodeHandle, Placement)> {
     let node = cluster.in_group(group).start(1).await?;
     node.raft
         .initialize(BTreeMap::from([(1, openraft::BasicNode::default())]))
@@ -31,19 +35,13 @@ async fn activated(cluster: &Cluster, group: u64) -> anyhow::Result<(NodeHandle,
         .await?;
     let placement = Placement {
         group,
-        shard: group,
+        shard,
         epoch: 1,
         replicas: vec![1],
     };
-    submit(
-        &node,
-        D1Command::Activate {
-            shard: group,
-            epoch: 1,
-        },
-    )
-    .await
-    .unwrap();
+    submit(&node, D1Command::Activate { shard, epoch: 1 })
+        .await
+        .unwrap();
     Ok((node, placement))
 }
 
@@ -51,10 +49,11 @@ async fn populate_partition(
     cluster: &Cluster,
     graph_id: u64,
     partition: u32,
+    data_shard: u64,
     vertices: Vec<Vertex>,
 ) -> anyhow::Result<(NodeHandle, NodeHandle, RouteResolver)> {
-    let (meta, mp) = activated(cluster, 100 + graph_id).await?;
-    let (data, dp) = activated(cluster, 200 + graph_id).await?;
+    let (meta, mp) = activated(cluster, 100 + graph_id, 100 + graph_id).await?;
+    let (data, dp) = activated(cluster, 200 + graph_id, data_shard).await?;
     let catalog = Catalog::new(&meta, mp.clone(), BUDGET)?;
     let route = RouteResolver::new(mp, std::slice::from_ref(&meta), std::slice::from_ref(&data))?;
     let writer = route.clone();
@@ -71,6 +70,38 @@ async fn populate_partition(
     })
     .await??;
     Ok((meta, data, route))
+}
+
+fn remote_entry(
+    graph_id: u64,
+    metadata_group: u64,
+    metadata_endpoint: std::net::SocketAddr,
+    data_group: u64,
+    data_endpoint: std::net::SocketAddr,
+) -> anyhow::Result<(GraphId, VertexPartitionsV1, RouteResolver)> {
+    let route = RouteResolver::new_remote(
+        Placement {
+            group: metadata_group,
+            shard: metadata_group,
+            epoch: 1,
+            replicas: vec![1],
+        },
+        &[RemoteReplica {
+            group: metadata_group,
+            node: 1,
+            endpoint: metadata_endpoint,
+        }],
+        &[RemoteReplica {
+            group: data_group,
+            node: 1,
+            endpoint: data_endpoint,
+        }],
+    )?;
+    Ok((
+        GraphId(graph_id.try_into()?),
+        VertexPartitionsV1::new(1)?,
+        route,
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -103,7 +134,8 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
             vertices.extend([large, oversized]);
         }
         // Both graphs contain only logical partition 2 of the two-partition layout.
-        let (meta, data, route) = populate_partition(&f.cluster, graph_id, 2, vertices).await?;
+        let (meta, data, route) =
+            populate_partition(&f.cluster, graph_id, 2, 200 + graph_id, vertices).await?;
         nodes.extend([meta, data]);
         entries.push((
             GraphId(graph_id.try_into()?),
@@ -296,7 +328,7 @@ async fn directory_remote_point_reads_check_epoch_and_report_deadlines() -> anyh
     let _gate = TEST_GATE.lock().await;
     let f = Fixture::new().await;
     let gateway = f.gateway().await;
-    let (meta, data, _) = populate_partition(&f.cluster, 1, 1, vec![Vertex::new(0)]).await?;
+    let (meta, data, _) = populate_partition(&f.cluster, 1, 1, 201, vec![Vertex::new(0)]).await?;
     let bind = "127.0.0.1:0".parse()?;
     let metadata_group = meta.group_id();
     let data_group = data.group_id();
@@ -311,29 +343,13 @@ async fn directory_remote_point_reads_check_epoch_and_report_deadlines() -> anyh
     let data_service =
         crate::remote::GraphService::start_managed(&data, bind, data_group, data_group, BUDGET)
             .await?;
-    let route = RouteResolver::new_remote(
-        Placement {
-            group: metadata_group,
-            shard: metadata_group,
-            epoch: 1,
-            replicas: vec![1],
-        },
-        &[RemoteReplica {
-            group: metadata_group,
-            node: 1,
-            endpoint: meta_service.local_addr(),
-        }],
-        &[RemoteReplica {
-            group: data_group,
-            node: 1,
-            endpoint: data_service.local_addr(),
-        }],
-    )?;
-    let directory = GraphDirectory::new(vec![(
-        GraphId(1.try_into()?),
-        VertexPartitionsV1::new(1)?,
-        route,
-    )])?;
+    let directory = GraphDirectory::new(vec![remote_entry(
+        1,
+        metadata_group,
+        meta_service.local_addr(),
+        data_group,
+        data_service.local_addr(),
+    )?])?;
     let grpc = gateway
         .bind_grpc_with_graph_directory(bind, BUDGET, Arc::new(directory))
         .await?;
@@ -399,6 +415,89 @@ async fn directory_remote_point_reads_check_epoch_and_report_deadlines() -> anyh
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_directory_rejects_a_live_wrong_group_until_the_binding_is_corrected(
+) -> anyhow::Result<()> {
+    use crate::remote::GraphService;
+
+    const DATA_SHARD: u64 = 200;
+
+    let _gate = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let gateway = f.gateway().await;
+    let bind = "127.0.0.1:0".parse()?;
+    let mut groups = Vec::new();
+    for (graph, label) in [(1, "first"), (2, "second")] {
+        let mut row = Vertex::new(0);
+        row.labels.push(label.into());
+        let (meta, data, _) =
+            populate_partition(&f.cluster, graph, 1, DATA_SHARD, vec![row]).await?;
+        let catalog =
+            GraphService::start_managed(&meta, bind, meta.group_id(), meta.group_id(), BUDGET)
+                .await?;
+        let storage =
+            GraphService::start_managed(&data, bind, data.group_id(), DATA_SHARD, BUDGET).await?;
+        groups.push((meta, data, catalog, storage));
+    }
+    let entry = |index: usize, endpoint| {
+        let (meta, data, catalog, _) = &groups[index];
+        remote_entry(
+            index as u64 + 1,
+            meta.group_id(),
+            catalog.local_addr(),
+            data.group_id(),
+            endpoint,
+        )
+    };
+    let first = groups[0].3.local_addr();
+    let second = groups[1].3.local_addr();
+    let request = |graph_id| DirectoryVertexRequest {
+        graph_id,
+        vertex_id: Some(0),
+        timeout_millis: 5000,
+    };
+    // Only graph 1's configured endpoint changes on the second bind. Both
+    // live replicas match on node, shard, epoch, sequence and vertex ID.
+    for (endpoint, corrected) in [(second, false), (first, true)] {
+        let directory = GraphDirectory::new(vec![entry(0, endpoint)?, entry(1, second)?])?;
+        let grpc = gateway
+            .bind_grpc_with_graph_directory(bind, BUDGET, Arc::new(directory))
+            .await?;
+        let mut client =
+            DirectoryServiceClient::connect(format!("http://{}", grpc.local_addr())).await?;
+        for (graph, label) in [(2, "second"), (1, "first")] {
+            let response = client.get_vertex(request(graph)).await;
+            if graph == 1 && !corrected {
+                let err = response.unwrap_err();
+                assert_eq!(
+                    (err.code(), decode_grpc_error_detail(&err)?.reason),
+                    (Code::Unavailable, Reason::QueryUnavailable as i32)
+                );
+            } else {
+                let hit = response?.into_inner();
+                assert_eq!(
+                    (hit.graph_id, hit.vertex_id, hit.shard_sequence),
+                    (graph, 0, 1)
+                );
+                let record = hit.vertex.expect("expected the graph-specific row");
+                assert_eq!(record.id, 0);
+                assert_eq!(record.labels, [label]);
+            }
+        }
+        grpc.shutdown().await;
+    }
+    for (meta, data, catalog, storage) in groups {
+        storage.shutdown().await;
+        catalog.shutdown().await;
+        for node in [meta, data] {
+            f.cluster.in_group(node.group_id()).shutdown(&node).await;
+        }
+    }
+    gateway.shutdown().await;
+    f.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires VELAGRAPH_GO_INTEROP_BIN; mandatory in Go interoperability CI"]
 async fn go_client_against_directory_service() -> anyhow::Result<()> {
     let binary = std::env::var("VELAGRAPH_GO_INTEROP_BIN")?;
@@ -407,7 +506,7 @@ async fn go_client_against_directory_service() -> anyhow::Result<()> {
     let gateway = f.gateway().await;
     let mut zero = Vertex::new(0);
     zero.labels.push("GoDirectory".into());
-    let (meta, data, route) = populate_partition(&f.cluster, 1, 1, vec![zero]).await?;
+    let (meta, data, route) = populate_partition(&f.cluster, 1, 1, 201, vec![zero]).await?;
     let directory = GraphDirectory::new(vec![(
         GraphId(1.try_into()?),
         VertexPartitionsV1::new(1)?,
