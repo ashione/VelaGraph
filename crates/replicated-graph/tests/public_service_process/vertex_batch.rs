@@ -200,14 +200,21 @@ async fn conditional_batch_recovers_one_receipt_for_all_rows() -> anyhow::Result
         grpc.request(Operation::Submit(command), BUDGET).await?,
         receipt
     );
-    let mut conflicting = first;
+    let mut conflicting = first.clone();
     conflicting["mutation"]["rows"][3]["patch"]["set"]["amount"] = integer(300);
-    for route in ["/preview1/writes:status", "/preview1/writes:submit"] {
-        let (code, error) = post(replacement.address, route, conflicting.clone()).await?;
-        assert_eq!(
-            (code, &error["error"]["code"]),
-            (409, &json!("identity_mismatch"))
-        );
+    let mut reordered = first;
+    reordered["mutation"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    for changed in [conflicting, reordered] {
+        for route in ["/preview1/writes:status", "/preview1/writes:submit"] {
+            let (code, error) = post(replacement.address, route, changed.clone()).await?;
+            assert_eq!(
+                (code, &error["error"]["code"]),
+                (409, &json!("identity_mismatch"))
+            );
+        }
     }
     let mut fixed = pb::fixed_session_service_client::FixedSessionServiceClient::new(
         grpc_channel(replacement.grpc).await?,
