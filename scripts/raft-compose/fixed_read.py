@@ -142,7 +142,10 @@ def gateway(binary, config, root, phase, address):
                     raise RuntimeError(f"{phase} gateway exited: see {err.name}")
                 line = ready.read_text()
                 return json.loads(line)["http"] if line.endswith("\n") else None
-            yield until(started, phase, time.monotonic() + 15)
+            bound = until(started, phase, time.monotonic() + 15)
+            if phase == "before":
+                verify_fresh_fixture(bound)
+            yield bound
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
@@ -270,9 +273,22 @@ def verify_quorum_loss(address, topology, old_name, leader):
                 killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
 
 
+def verify_fresh_fixture(address):
+    query = dict(partition=7, text="g.V(1)")
+    reply = post(address, "queries:open", dict(read=dict(type="latest"), ttl_millis=60000,
+                                               query=query, page_size=1))
+    session = reply["session"]
+    try:
+        empty = dict(rows=[], total=0, offset=0, next=None, completeness="unverified")
+        if session["version"] != "0" or reply["query"] != query or reply["page"] != empty:
+            raise RuntimeError(f"fixture must start at empty version 0, observed version {session['version']}")
+    finally:
+        post(address, "queries:close", dict(session=session))
+
+
 def scenario(binary, root, topology):
-    # topology returns the independently elected identity and its published endpoints.
-    old_name, old_status, config = topology.routes(None, 0)
+    # Discover the elected identity before constructing each gateway route.
+    old_name, old_status, config = routes(topology, None, 0)
     stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
@@ -314,7 +330,7 @@ def scenario(binary, root, topology):
                     unavailable["external_id"] = 113
                 else:
                     raise RuntimeError("fresh write succeeded through the dead route")
-        new_name, new_status, config = topology.routes(old_name, old_status["term"])
+        new_name, new_status, config = routes(topology, old_name, old_status["term"])
         with gateway(binary, config, root, "after", address) as recovered:
             first = read_cut(recovered, old_version, [10])
             if before["incarnation"] == first["incarnation"]:
@@ -380,31 +396,32 @@ class ManagedCompose(Cluster):
                              env=self.env, capture_output=True, text=True, timeout=5)
         return json.loads(res.stdout) if res.returncode == 0 else None
 
-    def routes(self, exclude, previous_term):
-        deadline = time.monotonic() + 30
-        seen = {}
-        def find(shard):
-            for name, s, node in MEMBERS:
-                if shard != s or name == exclude:
-                    continue
-                status = self.ready(name)
-                if status is None:
-                    continue
-                identity = status["identity"]
-                if (identity["group"] != shard or identity["node"] != node or status["leader"] != node
-                        or status["voters"] != [i for _, group, i in MEMBERS if group == shard]):
-                    raise RuntimeError(f"wrong serving replica: {name} {status}")
-                previous = seen.get(name)
-                seen[name] = status
-                if (previous and previous["term"] == status["term"] and status["sequence"] > previous["sequence"]
-                        and (shard != 7 or status["term"] > previous_term)):
-                    return name, status
-        roles = [until(lambda: find(shard), f"managed shard {shard}", deadline) for shard in (9, 7, 8)]
-        endpoints = [dict(identity=status["identity"], endpoint=self.port(name, 7001))
-                     for name, status in roles]
-        for item, (name, _) in zip(endpoints[1:], roles[1:]):
-            item["graph_endpoint"] = self.port(name, 7002)
-        return roles[1][0], roles[1][1], dict(binding=roles[0][1]["binding"], coordinator=endpoints[0], members=endpoints[1:])
+
+def routes(topology, exclude, previous_term):
+    deadline = time.monotonic() + 30
+    seen = {}
+    def find(shard):
+        for name, s, node in MEMBERS:
+            if shard != s or name == exclude:
+                continue
+            status = topology.ready(name)
+            if status is None:
+                continue
+            identity = status["identity"]
+            if (identity["group"] != shard or identity["node"] != node or status["leader"] != node
+                    or status["voters"] != [i for _, group, i in MEMBERS if group == shard]):
+                raise RuntimeError(f"wrong serving replica: {name} {status}")
+            previous = seen.get(name)
+            seen[name] = status
+            if (previous and previous["term"] == status["term"] and status["sequence"] > previous["sequence"]
+                    and (shard != 7 or status["term"] > previous_term)):
+                return name, status
+    roles = [until(lambda: find(shard), f"managed shard {shard}", deadline) for shard in (9, 7, 8)]
+    endpoints = [dict(identity=status["identity"], endpoint=topology.port(name, 7001))
+                 for name, status in roles]
+    for item, (name, _) in zip(endpoints[1:], roles[1:]):
+        item["graph_endpoint"] = topology.port(name, 7002)
+    return roles[1][0], roles[1][1], dict(binding=roles[0][1]["binding"], coordinator=endpoints[0], members=endpoints[1:])
 
 
 def main():

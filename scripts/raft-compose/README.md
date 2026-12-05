@@ -110,6 +110,9 @@ python3 scripts/raft-compose/fixed_read.py --member /path/to/linux/managed_proce
   --gateway /path/to/host/graph-service --image IMAGE
 ```
 
+For a separately provisioned test fixture, supply its endpoints and lifecycle
+controller using the [external fixture instructions](external-fixed.md).
+
 The public HTTP gateway submits cross-shard edges and checks exact-version
 forward and reverse paths between two vertices with the same local ID. A bounded background writer
 keeps each request ID and payload across the outage. The driver samples successive
