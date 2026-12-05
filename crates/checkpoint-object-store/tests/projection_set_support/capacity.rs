@@ -1,0 +1,254 @@
+use super::*;
+
+#[tokio::test]
+async fn capacity_preflight_charges_all_members_before_any_blob_get() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("input");
+    build(&input, 13);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    let receipt = store.upload_set(&input, "base", &plan).await.unwrap();
+    let set: Value = serde_json::from_slice(
+        &backend
+            .get(&object("base"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let read = reader(backend.clone(), Limits::default());
+    let mut sizes = vec![];
+    for member in set["members"].as_object().unwrap().values() {
+        let member: Receipt = serde_json::from_value(member.clone()).unwrap();
+        let key = Key::from(format!(
+            "fixture/projections/{}/checkpoint.json",
+            member.checkpoint_id
+        ));
+        let inventory: Value =
+            serde_json::from_slice(&backend.get(&key).await.unwrap().bytes().await.unwrap())
+                .unwrap();
+        let payload = inventory["physical_manifest"].as_str().unwrap().len() as u64
+            + inventory["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["size"].as_u64().unwrap())
+                .sum::<u64>();
+        read.clone()
+            .with_space_probe(128, move |_| Ok(payload + 128))
+            .download(&member, &tmp.path().join(&member.checkpoint_id))
+            .await
+            .unwrap();
+        sizes.push(payload);
+    }
+    let available = *sizes.iter().max().unwrap() + 128;
+    let total: u64 = sizes.iter().sum();
+    let destination = tmp.path().join("next");
+    let before = backend.blob_gets.load(std::sync::atomic::Ordering::Relaxed);
+    let parent = tmp.path().to_owned();
+    let err = read
+        .clone()
+        .with_space_probe(128, move |dir| {
+            assert_eq!(dir, parent);
+            Ok(available)
+        })
+        .download_set(&receipt, &plan, &destination)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+    assert_eq!(
+        backend.blob_gets.load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
+    assert!(!destination.exists());
+    read.clone()
+        .with_space_probe(128, move |_| Ok(total + 128))
+        .download_set(&receipt, &plan, &destination)
+        .await
+        .unwrap();
+    // A check is a sample. Refuse a late filesystem error after payload
+    // transfer has started, preserving the independently serving generation.
+    let next = tmp.path().join("late-failure");
+    *backend.obstruct_during_blob.lock().unwrap() =
+        Some(next.join(".pending/alpha/.checkpoint-pending"));
+    let failed = read
+        .with_space_probe(0, |_| Ok(u64::MAX))
+        .download_set(&receipt, &plan, &next)
+        .await;
+    assert!(matches!(failed, Err(Error::Io(_))));
+    assert!(!next.join("ready").exists());
+    read_checked(&destination.join("ready"), 13, 0, 2);
+}
+
+// Allocated file bytes in these tiny synthetic directories. Count RocksDB
+// hard links once; exclude directory metadata and unrelated volume users.
+#[cfg(unix)]
+fn allocated_files(paths: &[&Path]) -> u64 {
+    use std::{collections::HashSet, os::unix::fs::MetadataExt};
+    let mut pending = paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    while let Some(path) = pending.pop() {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if seen.insert((meta.dev(), meta.ino())) {
+                bytes += meta.blocks() * 512;
+            }
+        }
+    }
+    bytes
+}
+
+#[cfg(unix)]
+#[test]
+fn spool_initialization_can_retry_an_empty_directory() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("spool");
+    let limit = NonZeroUsize::MIN;
+    // State after mkdir succeeded and before the ownership marker was created.
+    fs::create_dir(&root).unwrap();
+    let mut spool = ProjectionSpool::create(&root, limit).unwrap();
+    spool.begin("first").unwrap();
+    assert!(ProjectionSpool::create(&root, limit).is_err());
+    assert!(ProjectionSpool::open(&root, limit).is_err());
+    drop(spool);
+    let reopened = ProjectionSpool::open(&root, limit).unwrap();
+    assert_eq!(reopened.pending().unwrap(), ["first"]);
+
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join(".retiring"), b"keep").unwrap();
+    assert!(ProjectionSpool::create(&foreign, limit).is_err());
+    assert!(ProjectionSpool::open(&foreign, limit).is_err());
+    assert_eq!(fs::read(foreign.join(".retiring")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(foreign).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spool_requires_the_exact_generation_before_upload() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("spool");
+    let mut spool = ProjectionSpool::create(&root, NonZeroUsize::MIN).unwrap();
+    let sealed = spool.begin("Foo").unwrap();
+    build_members(&sealed, 2);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    assert!(spool.pending_path("foo").is_err());
+    assert!(spool
+        .publish(&store, "foo", &plan, async |_| panic!("wrong generation"))
+        .await
+        .is_err());
+    assert!(matches!(
+        backend.head(&object("foo")).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(spool.pending().unwrap(), ["Foo"]);
+    assert_eq!(spool.pending_path("Foo").unwrap(), sealed);
+    let receipt = spool
+        .publish(&store, "Foo", &plan, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(receipt.checkpoint_id, "Foo");
+    assert!(spool.pending().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_spool_preserves_retries_and_drains_across_reopen() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("spool");
+    let limit = NonZeroUsize::new(2).unwrap();
+    let mut spool = ProjectionSpool::create(&path, limit).unwrap();
+    assert!(ProjectionSpool::open(&path, limit).is_err());
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    let first = spool.begin("first").unwrap();
+    build_members(&first, 7);
+    *backend.fail_before.lock().unwrap() = Some(object("first"));
+    assert!(spool
+        .publish(&store, "first", &plan, async |_| panic!(
+            "unexpected acknowledgment"
+        ))
+        .await
+        .is_err());
+    let second = spool.begin("second").unwrap();
+    build_members(&second, 2);
+    assert!(matches!(spool.begin("overflow"), Err(Error::Limit)));
+    drop(spool);
+    let mut spool = ProjectionSpool::open(&path, limit).unwrap();
+    assert_eq!(spool.pending().unwrap(), ["first", "second"]);
+    *backend.fail_before.lock().unwrap() = None;
+    assert!(spool
+        .publish(&store, "first", &plan, async |_| Err(Error::Invalid(
+            "catalog unavailable".into()
+        )))
+        .await
+        .is_err());
+    assert!(first.is_dir());
+    let receipt = spool
+        .publish(&store, "first", &plan, async |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(!first.exists());
+    let dst = tmp.path().join("serving");
+    reader(backend.clone(), Limits::default())
+        .with_disk_reserve(0)
+        .download_set(&receipt, &plan, &dst)
+        .await
+        .unwrap();
+
+    // Model process death after durable catalog acknowledgment and retirement
+    // rename, but before removal of the directory contents.
+    store.upload_set(&second, "second", &plan).await.unwrap();
+    fs::rename(second, path.join(".retiring")).unwrap();
+    drop(spool);
+    let mut spool = ProjectionSpool::open(&path, limit).unwrap();
+    assert!(!path.join(".retiring").exists());
+    let mut serving = dst;
+    let mut scale = 7;
+    for i in 0..12 {
+        let id = format!("round-{i}");
+        let volume = rustix::fs::statvfs(tmp.path()).unwrap();
+        let free_before = volume.f_bavail * volume.f_frsize;
+        let dir = spool.begin(&id).unwrap();
+        build_members(&dir, 2);
+        assert_eq!(spool.pending().unwrap(), [id.as_str()]);
+        let next = tmp.path().join(&id);
+        spool
+            .publish(&store, &id, &plan, async |receipt| {
+                reader(backend.clone(), Limits::default())
+                    .with_disk_reserve(0)
+                    .download_set(receipt, &plan, &next)
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        read_checked(&serving.join("ready"), scale, 0, 2);
+        read_checked(&next.join("ready"), 2, 0, 2);
+        let overlap = allocated_files(&[&serving, &next]);
+        assert!(!dir.exists());
+        assert!(spool.pending().unwrap().is_empty());
+        // The host owns the two reader directories and retires the previous
+        // one after its last read; spool cleanup cannot reach either one.
+        fs::remove_dir_all(serving).unwrap();
+        serving = next;
+        scale = 2;
+        let remaining = allocated_files(&[&serving]);
+        assert!(remaining < overlap);
+        println!("{id} free_before={free_before} overlap_bytes={overlap} retained_bytes={remaining} pending=0");
+    }
+    read_checked(&serving.join("ready"), 2, 0, 2);
+}

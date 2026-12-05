@@ -1,4 +1,7 @@
 //! Build an immutable source cut, then resume the same partitioned log for catch-up and live reads.
+mod snapshot;
+pub use snapshot::{checkpoint_partition_snapshot, FrozenPartitionSnapshot, SnapshotSeal};
+
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +46,13 @@ pub struct ProjectionLineage(Vec<u8>);
 pub struct QueryablePosition {
     pub applied: Position,
     pub version: u64,
+}
+
+/// Applied positions and their individual queryable versions on one snapshot of one build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QueryableBatch {
+    pub lineage: ProjectionLineage,
+    pub positions: Vec<QueryablePosition>,
 }
 
 /// One immutable log event. Explicit predecessor offsets permit sparse source sequences.
@@ -388,10 +398,48 @@ impl ServingProjection<'_> {
         id: u64,
         control: &ExecutionControl,
     ) -> Result<Option<PointRead>> {
+        self.require_lineage(expected)?;
+        self.point_at_least(minimum, time, id, control)
+    }
+
+    fn require_lineage(&self, expected: &ProjectionLineage) -> Result<()> {
         if expected != self.lineage() {
             return Err(invalid("projection checkpoint lineage differs"));
         }
-        self.point_at_least(minimum, time, id, control)
+        Ok(())
+    }
+
+    /// Check all supplied inclusive floors on the same admitted physical build.
+    /// Return None until every floor is covered. Successful positions follow caller order.
+    pub fn queryable_batch_at_least(
+        &self,
+        expected: &ProjectionLineage,
+        minimums: &[Position],
+        control: &ExecutionControl,
+    ) -> Result<Option<QueryableBatch>> {
+        self.require_lineage(expected)?;
+        control.check()?;
+        if minimums.is_empty() || minimums.len() > self.replica.cuts.len() {
+            return Err(invalid("invalid batch partition count"));
+        }
+        let snapshot = self.replica.store.db.snapshot();
+        let mut seen = HashSet::with_capacity(minimums.len());
+        let mut positions = Vec::with_capacity(minimums.len());
+        let mut covered = true;
+        for minimum in minimums {
+            control.check()?;
+            if !seen.insert(minimum.partition.key()) {
+                return Err(invalid("duplicate batch partition"));
+            }
+            let status = self.position_in(&snapshot, minimum.partition)?;
+            covered &= status.applied.offset >= minimum.offset;
+            positions.push(status);
+        }
+        control.check()?;
+        Ok(covered.then(|| QueryableBatch {
+            lineage: expected.clone(),
+            positions,
+        }))
     }
 
     /// Sample both the applied source position and the queryable head of this partition.
@@ -410,12 +458,17 @@ impl ServingProjection<'_> {
         control: &ExecutionControl,
     ) -> Result<(Snapshot<'_>, QueryablePosition)> {
         control.check()?;
-        let cut = bound(&self.replica.cuts, part)?;
         let snapshot = self.replica.store.db.snapshot();
-        let applied = self.replica.position_in(&snapshot, cut)?;
-        let version = head(&snapshot, part.pair, part.view)?;
+        let status = self.position_in(&snapshot, part)?;
         control.check()?;
-        Ok((snapshot, QueryablePosition { applied, version }))
+        Ok((snapshot, status))
+    }
+
+    fn position_in(&self, snapshot: &Snapshot<'_>, part: Partition) -> Result<QueryablePosition> {
+        let cut = bound(&self.replica.cuts, part)?;
+        let applied = self.replica.position_in(snapshot, cut)?;
+        let version = head(snapshot, part.pair, part.view)?;
+        Ok(QueryablePosition { applied, version })
     }
 
     /// Return None if this admitted partition has not yet applied the source position.

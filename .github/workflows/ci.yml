@@ -67,8 +67,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s scripts -p 'test_managed_timing_compare.py'
 
-      - name: Test Compose write recovery decisions
-        run: python3 -m unittest discover -s scripts/raft-compose -p test_write_recovery.py
+      - name: Test Raft fixture controllers and write recovery
+        run: python3 -m unittest discover -s scripts/raft-compose -p 'test_*.py'
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

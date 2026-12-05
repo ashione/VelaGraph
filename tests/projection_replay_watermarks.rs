@@ -246,3 +246,178 @@ fn position_floor_is_scoped_to_the_original_build_across_cutover() {
         Some(vec![100])
     );
 }
+
+#[test]
+fn batch_status_waits_for_both_views_and_survives_reopen() {
+    let (dir, first_replica, control) = replica();
+    let event = |partition, previous, offset, value| Event {
+        position: Position { partition, offset },
+        previous,
+        changes: vec![RowChange::Set {
+            id: 7,
+            entries: vec![Entry {
+                id: value,
+                from: 0,
+                to: 10,
+            }],
+        }],
+    };
+    let prior = event(FIRST, 10, 21, 99);
+    let first = event(FIRST, 21, 37, 101);
+    let second = event(SECOND, 10, 19, 202);
+    // Caller order deliberately differs from the catalog. The first floor is
+    // already surpassed once FIRST applies its sparse-offset event.
+    let floors = [
+        second.position,
+        Position {
+            partition: FIRST,
+            offset: 30,
+        },
+    ];
+    let lineage = {
+        let ready = first_replica
+            .admit(&mut Samples([marks(10)].into_iter()), &control)
+            .unwrap()
+            .unwrap();
+        let lineage = ready.lineage().clone();
+        first_replica.apply(&prior, &control).unwrap();
+        first_replica.apply(&first, &control).unwrap();
+        assert_eq!(
+            ready.point(FIRST, 3, 7, &control).unwrap().ids,
+            Some(vec![101])
+        );
+        assert!(ready.point(SECOND, 3, 7, &control).unwrap().ids.is_none());
+        assert!(ready
+            .queryable_batch_at_least(&lineage, &floors, &control)
+            .unwrap()
+            .is_none());
+        lineage
+    };
+    drop(first_replica);
+    let reopened = ReplayReplica::open(&dir.path().join("db"), false).unwrap();
+    let targets = || Samples([vec![first.position, second.position]].into_iter());
+    assert!(reopened.admit(&mut targets(), &control).unwrap().is_none());
+    reopened.apply(&first, &control).unwrap(); // duplicate delivery on restart
+    reopened.apply(&second, &control).unwrap();
+    let ready = reopened.admit(&mut targets(), &control).unwrap().unwrap();
+    let report = ready
+        .queryable_batch_at_least(&lineage, &floors, &control)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.lineage, lineage);
+    assert_eq!(
+        report.positions,
+        [
+            QueryablePosition {
+                applied: second.position,
+                version: 1
+            },
+            QueryablePosition {
+                applied: first.position,
+                version: 2
+            },
+        ]
+    );
+    for (status, id) in report.positions.iter().zip([202, 101]) {
+        let row = ready
+            .point_at_least_in_lineage(&report.lineage, status.applied, 3, 7, &control)
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.version, row.ids), (status.version, Some(vec![id])));
+    }
+
+    let (_other_dir, replacement, _) = replica();
+    let other = replacement
+        .admit(&mut Samples([marks(10)].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    assert!(other
+        .queryable_batch_at_least(&lineage, &floors, &control)
+        .is_err());
+}
+
+#[test]
+fn pending_batch_component_cannot_mask_invalid_input() {
+    let (_dir, replica, control) = replica();
+    let ready = replica
+        .admit(&mut Samples([marks(10)].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    let pending = Position {
+        partition: FIRST,
+        offset: 20,
+    };
+    let wrong_source = Position {
+        partition: Partition {
+            source: [3; 16],
+            ..SECOND
+        },
+        offset: 10,
+    };
+    for invalid in [&[][..], &[pending, pending], &[pending, wrong_source]] {
+        assert!(ready
+            .queryable_batch_at_least(ready.lineage(), invalid, &control)
+            .is_err());
+    }
+}
+
+#[test]
+fn batch_report_only_contains_view_versions_that_coexisted() {
+    let (_dir, replica, control) = replica();
+    let floors = marks(10);
+    let ready = replica
+        .admit(&mut Samples([floors.clone()].into_iter()), &control)
+        .unwrap()
+        .unwrap();
+    // The writer always applies FIRST and then SECOND at each offset. At any
+    // real snapshot FIRST can lead SECOND by exactly one step or tie it.
+    let (published, wait_for_first) = sync_channel(1);
+    let (resume, wait_for_reader) = sync_channel(1);
+    std::thread::scope(|scope| {
+        let replica = &replica;
+        let control = &control;
+        scope.spawn(move || {
+            for offset in 11..=74 {
+                for position in marks(offset) {
+                    replica
+                        .apply(
+                            &Event {
+                                position,
+                                previous: offset - 1,
+                                changes: vec![],
+                            },
+                            control,
+                        )
+                        .unwrap();
+                    if offset == 11 && position.partition == FIRST {
+                        published.send(()).unwrap();
+                        wait_for_reader
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                }
+            }
+        });
+        wait_for_first
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let intermediate = ready
+            .queryable_batch_at_least(ready.lineage(), &floors, control)
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(intermediate.positions[0].version, 1);
+        assert_eq!(intermediate.positions[1].version, 0);
+        for _ in 0..256 {
+            let report = ready
+                .queryable_batch_at_least(ready.lineage(), &floors, control)
+                .unwrap()
+                .unwrap();
+            let first = report.positions[0];
+            let second = report.positions[1];
+            assert_eq!(first.applied.offset, 10 + first.version);
+            assert_eq!(second.applied.offset, 10 + second.version);
+            assert!((second.version..=second.version + 1).contains(&first.version));
+        }
+    });
+}

@@ -24,6 +24,14 @@ INCOMING = {"partition": 8, "text": "g.V(1).in('knows').path()"}
 SOURCE = dict(partition=7, id="1")
 TARGET = dict(partition=8, id="1")
 
+TEAM = dict(partition=7, id="2")
+# External write ID, qualified endpoints and source-owned edge IDs. The two
+# mentors edges represent distinct paths even though both end at the same team.
+LABEL_VERTICES = [(1, SOURCE, ["person"]), (2, TARGET, ["person"]), (4, TEAM, ["team"])]
+LABEL_EDGES = [(3, 10, SOURCE, TARGET, "knows"), (5, 11, SOURCE, TARGET, "ignores"),
+               (6, 10, TARGET, TEAM, "mentors"), (7, 14, TARGET, TEAM, "mentors"),
+               (8, 15, TARGET, TEAM, "ignores")]
+
 
 def post(address, action, body):
     request = Request(f"http://{address}/preview1/{action}", json.dumps(body).encode(),
@@ -73,7 +81,7 @@ def read_query(address, version, query, expected):
                             next=None, completeness="unverified")):
         raise RuntimeError(f"wrong fixed cut at {version}: {reply}")
     post(address, "queries:close", dict(session=session))
-    return dict(version=version, incarnation=session["incarnation"], expected=expected, actual=page)
+    return dict(version=version, incarnation=session["incarnation"], query=query, expected=expected, actual=page)
 
 
 def read_cut(address, version, ids):
@@ -82,6 +90,41 @@ def read_cut(address, version, ids):
     if incoming["incarnation"] != outgoing["incarnation"]:
         raise RuntimeError("gateway changed during a paired read")
     return dict(version=version, incarnation=outgoing["incarnation"], outgoing=outgoing, incoming=incoming)
+
+
+def seed_label_fixture(address):
+    for request_id, vertex, labels in LABEL_VERTICES:
+        submit(address, request_id, dict(type="create_vertex", partition=vertex["partition"],
+               vertex=dict(id=vertex["id"], labels=labels, properties={})))
+    for request_id, local_id, source, target, label in LABEL_EDGES:
+        version = submit(address, request_id, edge(local_id, source, target, label))
+    return version
+
+
+def read_label_paths(address, version):
+    evidence = {}
+    cases = [("matching", "knows", "mentors", 2), ("distractor", "ignores", "ignores", 1)]
+    for name, first_label, second_label, count in cases:
+        # Reverse traversal reverses the path, but retains the canonical edge owners.
+        expected = []
+        for _, first, source, via, label in LABEL_EDGES:
+            if source != SOURCE or label != first_label:
+                continue
+            for _, second, start, target, next_label in LABEL_EDGES:
+                if start == via and next_label == second_label and target == TEAM:
+                    expected.append([dict(type="vertex", **source),
+                                     dict(type="edge", partition=source["partition"], id=str(first)),
+                                     dict(type="vertex", **via),
+                                     dict(type="edge", partition=via["partition"], id=str(second)),
+                                     dict(type="vertex", **target)])
+        if len(expected) != count:
+            raise RuntimeError(f"{name} fixture requires {count} qualifying paths, found {len(expected)}")
+        outgoing = dict(partition=SOURCE["partition"], text=f"g.V(1).out('{first_label}').out('{second_label}').path()")
+        incoming = dict(partition=TEAM["partition"], text=f"g.V(2).in('{second_label}').in('{first_label}').path()")
+        evidence[name] = dict(
+            outgoing=read_query(address, version, outgoing, [dict(type="path", elements=p) for p in expected]),
+            incoming=read_query(address, version, incoming, [dict(type="path", elements=p[::-1]) for p in expected]))
+    return evidence
 
 
 @contextmanager
@@ -99,7 +142,10 @@ def gateway(binary, config, root, phase, address):
                     raise RuntimeError(f"{phase} gateway exited: see {err.name}")
                 line = ready.read_text()
                 return json.loads(line)["http"] if line.endswith("\n") else None
-            yield until(started, phase, time.monotonic() + 15)
+            bound = until(started, phase, time.monotonic() + 15)
+            if phase == "before":
+                verify_fresh_fixture(bound)
+            yield bound
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
@@ -227,18 +273,29 @@ def verify_quorum_loss(address, topology, old_name, leader):
                 killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
 
 
+def verify_fresh_fixture(address):
+    query = dict(partition=7, text="g.V(1)")
+    reply = post(address, "queries:open", dict(read=dict(type="latest"), ttl_millis=60000,
+                                               query=query, page_size=1))
+    session = reply["session"]
+    try:
+        empty = dict(rows=[], total=0, offset=0, next=None, completeness="unverified")
+        if session["version"] != "0" or reply["query"] != query or reply["page"] != empty:
+            raise RuntimeError(f"fixture must start at empty version 0, observed version {session['version']}")
+    finally:
+        post(address, "queries:close", dict(session=session))
+
+
 def scenario(binary, root, topology):
-    # topology returns the independently elected identity and its published endpoints.
-    old_name, old_status, config = topology.routes(None, 0)
+    # Discover the elected identity before constructing each gateway route.
+    old_name, old_status, config = routes(topology, None, 0)
     stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
         with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
-            for external, partition in [(1, 7), (2, 8)]:
-                submit(address, external, dict(type="create_vertex", partition=partition,
-                       vertex=dict(id="1", labels=["person"], properties={})))
-            old_version = submit(address, 3, edge(10))
+            old_version = seed_label_fixture(address)
             before = read_cut(address, old_version, [10])
+            labels_before = read_label_paths(address, old_version)
             worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
@@ -273,7 +330,7 @@ def scenario(binary, root, topology):
                     unavailable["external_id"] = 113
                 else:
                     raise RuntimeError("fresh write succeeded through the dead route")
-        new_name, new_status, config = topology.routes(old_name, old_status["term"])
+        new_name, new_status, config = routes(topology, old_name, old_status["term"])
         with gateway(binary, config, root, "after", address) as recovered:
             first = read_cut(recovered, old_version, [10])
             if before["incarnation"] == first["incarnation"]:
@@ -295,8 +352,12 @@ def scenario(binary, root, topology):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
+            labels_after = read_label_paths(recovered, old_version)
             quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
             return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
+                        label_paths=dict(vertices=[dict(vertex=v, labels=labels) for _, v, labels in LABEL_VERTICES],
+                                         edges=[edge(i, s, t, label)["edge"] for _, i, s, t, label in LABEL_EDGES],
+                                         before=labels_before, after=labels_after),
                         interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
@@ -335,31 +396,32 @@ class ManagedCompose(Cluster):
                              env=self.env, capture_output=True, text=True, timeout=5)
         return json.loads(res.stdout) if res.returncode == 0 else None
 
-    def routes(self, exclude, previous_term):
-        deadline = time.monotonic() + 30
-        seen = {}
-        def find(shard):
-            for name, s, node in MEMBERS:
-                if shard != s or name == exclude:
-                    continue
-                status = self.ready(name)
-                if status is None:
-                    continue
-                identity = status["identity"]
-                if (identity["group"] != shard or identity["node"] != node or status["leader"] != node
-                        or status["voters"] != [i for _, group, i in MEMBERS if group == shard]):
-                    raise RuntimeError(f"wrong serving replica: {name} {status}")
-                previous = seen.get(name)
-                seen[name] = status
-                if (previous and previous["term"] == status["term"] and status["sequence"] > previous["sequence"]
-                        and (shard != 7 or status["term"] > previous_term)):
-                    return name, status
-        roles = [until(lambda: find(shard), f"managed shard {shard}", deadline) for shard in (9, 7, 8)]
-        endpoints = [dict(identity=status["identity"], endpoint=self.port(name, 7001))
-                     for name, status in roles]
-        for item, (name, _) in zip(endpoints[1:], roles[1:]):
-            item["graph_endpoint"] = self.port(name, 7002)
-        return roles[1][0], roles[1][1], dict(binding=roles[0][1]["binding"], coordinator=endpoints[0], members=endpoints[1:])
+
+def routes(topology, exclude, previous_term):
+    deadline = time.monotonic() + 30
+    seen = {}
+    def find(shard):
+        for name, s, node in MEMBERS:
+            if shard != s or name == exclude:
+                continue
+            status = topology.ready(name)
+            if status is None:
+                continue
+            identity = status["identity"]
+            if (identity["group"] != shard or identity["node"] != node or status["leader"] != node
+                    or status["voters"] != [i for _, group, i in MEMBERS if group == shard]):
+                raise RuntimeError(f"wrong serving replica: {name} {status}")
+            previous = seen.get(name)
+            seen[name] = status
+            if (previous and previous["term"] == status["term"] and status["sequence"] > previous["sequence"]
+                    and (shard != 7 or status["term"] > previous_term)):
+                return name, status
+    roles = [until(lambda: find(shard), f"managed shard {shard}", deadline) for shard in (9, 7, 8)]
+    endpoints = [dict(identity=status["identity"], endpoint=topology.port(name, 7001))
+                 for name, status in roles]
+    for item, (name, _) in zip(endpoints[1:], roles[1:]):
+        item["graph_endpoint"] = topology.port(name, 7002)
+    return roles[1][0], roles[1][1], dict(binding=roles[0][1]["binding"], coordinator=endpoints[0], members=endpoints[1:])
 
 
 def main():
