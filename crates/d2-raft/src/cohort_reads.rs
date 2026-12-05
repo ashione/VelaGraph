@@ -962,7 +962,7 @@ mod tests {
                 ],
                 Some(version),
                 limit(),
-                budget,
+                Duration::from_secs(20),
             )
         };
 
@@ -1006,6 +1006,44 @@ mod tests {
         assert_eq!(session.version().unwrap(), 1);
         assert_eq!(session.shard(7).unwrap().version, 1);
         assert_eq!(session.shard(8).unwrap().version, 1);
+        // Stall the participant's state read on the live endpoint. A refresh
+        // must return within the 3 s guard, before the ordinary 5 s RPC deadline.
+        let paused = b.state_machine.pause_state().await;
+        let refresh =
+            tokio::time::timeout(Duration::from_secs(3), client.observe_read_visibility())
+                .await
+                .expect("stalled observation waited for the ordinary RPC deadline");
+        assert!(matches!(refresh, Err(managed_rpc::Error::Unavailable)));
+        assert_eq!(
+            client.read_eligibility(Some(&sample), 1, Some(generation)),
+            Unknown
+        );
+        assert_eq!(client.read_eligibility(Some(&sample), 1, None), Unknown);
+        // The previously materialized session needs no successful new poll.
+        assert_eq!(
+            session
+                .shard(7)
+                .unwrap()
+                .entries
+                .get(b"x".as_slice())
+                .unwrap(),
+            b"v1"
+        );
+        assert!(session.shard(8).unwrap().entries.is_empty());
+        drop(paused);
+
+        let recovered = read(1).await.unwrap();
+        for shard in [7, 8] {
+            assert_eq!(
+                recovered.shard(shard).unwrap(),
+                session.shard(shard).unwrap()
+            );
+        }
+        let fresh = client.observe_read_visibility().await.unwrap();
+        assert_eq!(
+            client.read_eligibility(Some(&fresh), 1, Some(generation)),
+            Candidate
+        );
         // Leave the gRPC endpoint running while consensus stops. The prior positive
         // hint cannot make either a new quorum barrier or a complete capture succeed.
         crate::Node::shutdown(&b, &cluster.registry).await;
@@ -1046,8 +1084,6 @@ mod tests {
             reconnected.read_eligibility(Some(&next), 1, None),
             Ineligible
         );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(client.read_eligibility(Some(&sample), 1, None), Unknown);
         replacement_server.shutdown().await;
         for node in [&coordinator, &a, &replacement] {
             node.raft.shutdown().await.unwrap();
