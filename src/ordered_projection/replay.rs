@@ -215,6 +215,14 @@ impl ReplayReplica {
         })
     }
 
+    /// Check a pinned physical build before resuming its cursor or applying a delivery.
+    pub fn require_lineage(&self, expected: &ProjectionLineage) -> Result<()> {
+        if expected != &self.lineage {
+            return Err(invalid("projection checkpoint lineage differs"));
+        }
+        Ok(())
+    }
+
     /// Read the last durable, inclusive acknowledgement for this source partition.
     pub fn position(&self, part: Partition) -> Result<Position> {
         let cut = bound(&self.cuts, part)?;
@@ -407,15 +415,8 @@ impl ServingProjection<'_> {
         id: u64,
         control: &ExecutionControl,
     ) -> Result<Option<PointRead>> {
-        self.require_lineage(expected)?;
+        self.replica.require_lineage(expected)?;
         self.point_at_least(minimum, time, id, control)
-    }
-
-    fn require_lineage(&self, expected: &ProjectionLineage) -> Result<()> {
-        if expected != self.lineage() {
-            return Err(invalid("projection checkpoint lineage differs"));
-        }
-        Ok(())
     }
 
     /// Check all supplied inclusive floors on the same admitted physical build.
@@ -426,7 +427,7 @@ impl ServingProjection<'_> {
         minimums: &[Position],
         control: &ExecutionControl,
     ) -> Result<Option<QueryableBatch>> {
-        self.require_lineage(expected)?;
+        self.replica.require_lineage(expected)?;
         control.check()?;
         if minimums.is_empty() || minimums.len() > self.replica.cuts.len() {
             return Err(invalid("invalid batch partition count"));
@@ -503,9 +504,7 @@ impl ServingProjection<'_> {
         id: u64,
         control: &ExecutionControl,
     ) -> Result<PointObservation> {
-        if expected != self.lineage() {
-            return Err(invalid("projection checkpoint lineage differs"));
-        }
+        self.replica.require_lineage(expected)?;
         let (position, row) = self.point_with_position(minimum, time, id, control)?;
         Ok(PointObservation {
             lineage: self.lineage().clone(),

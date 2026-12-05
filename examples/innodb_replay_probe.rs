@@ -1,4 +1,7 @@
 //! Test-only consumer for the two-row transactions in probe_innodb_snapshot.py.
+#[path = "innodb_replay_probe/projection.rs"]
+mod projection;
+
 use std::{env, error::Error, fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
@@ -148,10 +151,14 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().collect();
     if args.len() != 3 {
         return Err(
-            "usage: innodb_replay_probe seed|inspect|apply|crash-after-commit DIRECTORY".into(),
+            "usage: innodb_replay_probe seed|inspect|apply|crash-after-commit|projection DIRECTORY"
+                .into(),
         );
     }
     let root = Path::new(&args[2]);
+    if args[1] == "projection" {
+        return projection::run(root);
+    }
     let graph = GraphEngine::open(root.join("graph"))?;
     match args[1].to_str() {
         Some("seed") => seed(&graph, root, serde_json::from_reader(io::stdin().lock())?),

@@ -5,6 +5,9 @@ on:
       - 'scripts/probe_innodb_snapshot.py'
       - 'scripts/probe_innodb_replay.py'
       - 'examples/innodb_replay_probe.rs'
+      - 'examples/innodb_replay_probe/**'
+      - 'src/ordered_projection/replay.rs'
+      - 'src/ordered_projection/replay/**'
       - '.github/workflows/innodb-snapshot.yml'
   push:
     branches: [main]
@@ -12,6 +15,9 @@ on:
       - 'scripts/probe_innodb_snapshot.py'
       - 'scripts/probe_innodb_replay.py'
       - 'examples/innodb_replay_probe.rs'
+      - 'examples/innodb_replay_probe/**'
+      - 'src/ordered_projection/replay.rs'
+      - 'src/ordered_projection/replay/**'
       - '.github/workflows/innodb-snapshot.yml'
   workflow_dispatch:
 permissions:

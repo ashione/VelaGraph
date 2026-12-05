@@ -42,9 +42,16 @@ the returned cut using the existing replica API.
 
 The adapter owns the connection or snapshot fence, source incarnation, stable
 mapping and count. A row count cannot detect a substituted row or prove that an
-implementation used one database snapshot. The repository exercises the handoff
-with synthetic input and a native projection checkpoint; live MySQL snapshot
-capture and binlog decoding remain open in #354.
+implementation used one database snapshot. The InnoDB fixture reads the opening and closing binlog coordinates, ordered
+rows and independent count from one MariaDB snapshot. Its test client seals a
+native checkpoint, opens a private replica, and applies two decoded two-row
+transactions separated by a binlog rotation. The fixture maps each account ID
+to a row with its amount as the single entry ID. It packs the six-digit binlog
+file number and 32-bit byte position into an ordered offset for that disposable
+source incarnation. Reopened reads check the physical build, cursor, partition
+version and values against SQL. A missing successor keeps the new read pending.
+See the [command in the release plan](RELEASE_PLAN.md). Continuous CDC
+and an atomic switch of the active graph generation remain open in #354.
 
 ## Restoring, admitting reads and continuing updates
 
