@@ -23,7 +23,7 @@ Spans close on errors and cancellation too, so a count does not certify success.
 | Slot | Boundary | Nesting |
 | --- | --- | --- |
 | Queue | Await existing submission mutex | Submit |
-| Canonical | Deadline check, canonical command, external ID check | Submit |
+| Canonical | Under the mutex: deadline check, input-check result, bounded canonical encoding and external ID check | Submit |
 | Recovery | Recover and check original request/Plan | Submit |
 | Snapshot | Capture and materialize certified cohort snapshot | Submit |
 | Validation | Prepare mutation, including blocking-pool queue | Submit |
@@ -85,8 +85,10 @@ coordinator target lookup. Each waiting client confirms its ID is absent on a
 fresh connection before submitting. The gRPC deadline watchdog can close an
 entire physical connection, so each attempt uses its own channel. A create on
 another shard and a create for the same vertex each exhaust their client budget.
-Both reports contain one Queue call and zero calls to all later phases. After
-the first write commits at V=1, both waiting IDs are absent, and retrying the
+A third waiter has an empty condition set. Its deadline takes precedence while
+queued. Retrying it after the mutex is released returns a protocol error. All
+three interrupted reports contain one Queue call and zero calls to later phases.
+After the first write commits at V=1, all three waiting IDs are absent. Retrying the
 admitted ID returns its original decision. An explicit retry of the independent
 create commits at V=2. The conflicting create fails validation. This same-build
 comparison checks admission and recovery behavior under the existing submit mutex.
@@ -199,11 +201,28 @@ disjoint, conflicting, conflicting, disjoint.
 
 Each line reports visible commits per second over the client-side window and
 per-request server durations in microseconds (nearest-rank p50/p95/p99).
-`queue_us` is the Submit mutex wait. `post_queue_us` is handler elapsed time
-minus that wait. Snapshot, admission and execute are included in the latter.
+`queue_us` is the Submit mutex wait. `non_queue_us` is handler elapsed time
+minus that wait, including input checks before requesting the mutex.
+`locked_canonical_us` measures the Canonical slot. Snapshot, admission and
+execute also contribute to non-queue time.
 The client window excludes setup and readback. With 32 observations per trial,
 p99 is the maximum. A deadline, other error, missing report, noncontiguous
 ordinal or incorrect fixed-version read fails the comparison. Both partitions
-are checked after every committed patch at its exact version. The output
-characterizes this two-in-flight fixture with timing enabled; production
-throughput, remote CPU/I/O attribution and scheduling changes remain open.
+are checked after every committed patch at its exact version. Replaying the first
+patch with the original ID must return its original ordinal and leave the latest
+version unchanged. Results characterize this two-in-flight fixture with timing
+enabled. Production throughput and remote CPU/I/O attribution remain open.
+
+Run both the original comparison and its conditional variant with the filter
+`contention_comparison` in the command above. The conditional variant adds 128
+missing-property conditions to each patch. Both variants use the same topology,
+client concurrency, order of trials and exact-version checks.
+
+Submit checks finite property values and condition shape/size on its owned input
+before waiting for the mutex. That scan allocates no command buffer. The handler
+observes the result after acquiring the mutex and checking its deadline. Only the
+lock holder encodes the bounded canonical bytes and looks up the original ID.
+Preparing a patch against certified graph state, durable admission, execution
+and visibility still follow that lookup under the same mutex. An invalid v2
+request that times out waiting therefore has the same queue outcome as a valid
+waiter. Input checks that run before the mutex are included in total elapsed time.
