@@ -650,17 +650,17 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
     assert_reason(&wrong_rpc, pb::error_detail::Reason::SessionUnavailable);
 
     // Writes through another ingress do not advance the owner's pinned result.
-    let (status, added) =
-        post(other.address, "/preview1/writes:submit", edge(6, "12", "2")).await?;
+    // Insert before both existing edges so the second row itself changes at V6.
+    let (status, added) = post(other.address, "/preview1/writes:submit", edge(6, "9", "2")).await?;
     assert_eq!(status, 200, "{added}");
     let (status, continued) = post(owner.address, "/preview1/queries:fetch", fetch.clone()).await?;
     assert_eq!(status, 200, "{continued}");
     assert_eq!(continued["result"]["session"], session);
-    let expected_path = |edge_id: &str, to: &str| json!([{"type":"path","elements":[{"type":"vertex","partition":7,"id":"1"},{"type":"edge","partition":7,"id":edge_id},{"type":"vertex","partition":7,"id":to}]}]);
-    assert_eq!(page["rows"], expected_path("10", "2"));
+    let expected_path = |edge_id: &str, to: &str| json!({"type":"path","elements":[{"type":"vertex","partition":7,"id":"1"},{"type":"edge","partition":7,"id":edge_id},{"type":"vertex","partition":7,"id":to}]});
+    assert_eq!(page["rows"], json!([expected_path("10", "2")]));
     assert_eq!(
         continued["result"]["page"]["rows"],
-        expected_path("11", "3")
+        json!([expected_path("11", "3")])
     );
     assert_eq!(continued["result"]["page"]["total"], 2);
     assert!(continued["result"]["page"]["next"].is_null());
@@ -671,6 +671,57 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
         continued
     );
 
+    // Hold the old page inside A's HTTP handler while both of its listeners
+    // close. B is an explicitly selected ingress for a separate, fresh read.
+    #[cfg(unix)]
+    {
+        let (release, held) = tokio::sync::oneshot::channel();
+        let admitted = Arc::new(tokio::sync::Notify::new());
+        let (http, grpc) = (owner.address, owner.grpc);
+        let pending = held_owner_fetch(http, &fetch, admitted.clone(), held);
+        let drain = async {
+            admitted.notified().await;
+            tokio::try_join!(owner.graceful_stop(), async {
+                wait_ingress_closed(http, grpc).await?;
+                let (status, foreign) =
+                    post(other.address, "/preview1/queries:fetch", fetch.clone()).await?;
+                assert_eq!(status, 410, "{foreign}");
+                assert_eq!(foreign["error"]["code"], "session_unavailable");
+
+                let mut all_rows = open.clone();
+                all_rows["page_size"] = json!(3);
+                let (status, fresh) =
+                    post(other.address, "/preview1/queries:open", all_rows).await?;
+                assert_eq!(status, 200, "{fresh}");
+                let result = &fresh["result"];
+                assert_ne!(result["session"]["incarnation"], session["incarnation"]);
+                assert_eq!(result["session"]["version"], "6");
+                assert_eq!(result["page"]["total"], 3);
+                assert!(result["page"]["next"].is_null());
+                assert_eq!(
+                    result["page"]["rows"],
+                    json!([
+                        expected_path("9", "2"),
+                        expected_path("10", "2"),
+                        expected_path("11", "3")
+                    ])
+                );
+
+                release
+                    .send(())
+                    .map_err(|()| anyhow!("admitted owner fetch was dropped"))?;
+                Ok(())
+            })?;
+            Ok(())
+        };
+        let (completed, ()) =
+            tokio::time::timeout(BUDGET, async { tokio::try_join!(pending, drain) }).await??;
+        assert_eq!(
+            completed, continued,
+            "drained fetch must retain the V5 page"
+        );
+    }
+    #[cfg(not(unix))]
     owner.graceful_stop().await?;
     let (status, unavailable) =
         post(other.address, "/preview1/queries:fetch", fetch.clone()).await?;
@@ -1178,6 +1229,45 @@ async fn fixed_readiness_observes_graph_listener_failure() -> anyhow::Result<()>
     Ok(())
 }
 
+/// Send real fetch headers, holding the body until the other gateway has
+/// served its fresh view. Hyper decodes the owner's streamed page response.
+#[cfg(unix)]
+async fn held_owner_fetch(
+    address: SocketAddr,
+    fetch: &Value,
+    admitted: Arc<tokio::sync::Notify>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<Value> {
+    let payload = serde_json::to_vec(fetch)?;
+    let len = payload.len();
+    let body = Body::from_stream(futures::stream::once(async move {
+        release.await.map(|()| payload)
+    }));
+    let mut request = axum::http::Request::post("/preview1/queries:fetch")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("content-length", len)
+        .header("expect", "100-continue")
+        .header("connection", "close")
+        .body(body)?;
+    hyper::ext::on_informational(&mut request, move |response| {
+        if response.status() == axum::http::StatusCode::CONTINUE {
+            admitted.notify_one();
+        }
+    });
+    let socket = tokio::net::TcpStream::connect(address).await?;
+    let (mut client, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+    let read = async {
+        let response = client.send_request(request).await?;
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024).await?;
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+    };
+    let (page, ()) = tokio::try_join!(read, async { Ok(connection.await?) })?;
+    Ok(page)
+}
+
 /// A real HTTP/1 100-continue exchange is a barrier: the service has entered
 /// the request handler and polled its body before the termination signal.
 #[cfg(unix)]
@@ -1206,13 +1296,11 @@ async fn admitted_partial_probe_with_timeout(
 }
 
 #[cfg(unix)]
-async fn wait_ingress_closed(service: &ServiceProcess) -> anyhow::Result<()> {
+async fn wait_ingress_closed(http: SocketAddr, grpc: SocketAddr) -> anyhow::Result<()> {
     tokio::time::timeout(BUDGET, async {
         loop {
-            let http_closed = tokio::net::TcpStream::connect(service.address)
-                .await
-                .is_err();
-            let grpc_closed = tokio::net::TcpStream::connect(service.grpc).await.is_err();
+            let http_closed = tokio::net::TcpStream::connect(http).await.is_err();
+            let grpc_closed = tokio::net::TcpStream::connect(grpc).await.is_err();
             if http_closed && grpc_closed {
                 return;
             }
@@ -1253,7 +1341,7 @@ async fn process_drain_finishes_admitted_request_and_bounds_stalled_body() -> an
     )?;
     // Do not release the admitted request until both listeners have actually
     // stopped accepting. This is not a sleep-based guess about signal delivery.
-    wait_ingress_closed(&owner).await?;
+    wait_ingress_closed(owner.address, owner.grpc).await?;
     assert!(
         owner.child.try_wait()?.is_none(),
         "admitted request was aborted at drain start"
