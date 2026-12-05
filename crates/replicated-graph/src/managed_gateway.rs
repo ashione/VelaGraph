@@ -377,6 +377,10 @@ impl Mutation {
 /// canonical encoding. Tagged Value preserves Integer(1) versus Real(1.0).
 fn canonical(binding: &Binding, mutation: &Mutation) -> Result<Vec<u8>> {
     mutation.validate()?;
+    encode_command(binding, mutation)
+}
+
+fn encode_command(binding: &Binding, mutation: &Mutation) -> Result<Vec<u8>> {
     encode(
         &("managed-graph-command-v1", binding, mutation),
         MAX_REQUEST_BYTES,
@@ -863,12 +867,17 @@ impl State {
                 let result = async {
                     // Only admitted connections wait for this lock; no detached write
                     // queues. Status, Abort and reads never acquire this mutex.
+                    // Scan request-owned values before queuing. Defer the result so
+                    // waiting deadlines retain precedence even for malformed writes.
+                    let input_check = write.mutation.validate();
                     let queue = trace.span(Phase::Queue);
                     let _serial = self.submit.lock().await;
                     drop(queue);
                     let canonical_span = trace.span(Phase::Canonical);
                     before_deadline(end)?;
-                    let bytes = canonical(&self.config.binding, &write.mutation)?;
+                    input_check?;
+                    // Allocate canonical bytes only for the lock holder.
+                    let bytes = encode_command(&self.config.binding, &write.mutation)?;
                     if write.external_id == [0; 16] {
                         return Err(Error::Identity);
                     }
