@@ -315,3 +315,6 @@ async fn submission_timing_cancellation_after_durable_admit_preserves_original_p
     drop(local);
     f.stop().await;
 }
+
+#[path = "managed_submit_comparison_tests.rs"]
+mod comparison;
