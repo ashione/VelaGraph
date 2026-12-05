@@ -378,6 +378,15 @@ impl ReplayReplica {
     }
 }
 
+/// One point lookup and its publication evidence on a single admitted replica.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PointObservation {
+    pub lineage: ProjectionLineage,
+    pub position: QueryablePosition,
+    /// None while the requested offset is pending. A covered missing row has PointRead::ids == None.
+    pub row: Option<PointRead>,
+}
+
 /// Read admission at the sampled barrier. Continue polling after admission; hosts should
 /// recheck admission for a fresh serving decision and drop prior handles when demoting.
 pub struct ServingProjection<'a> {
@@ -480,12 +489,44 @@ impl ServingProjection<'_> {
         id: u64,
         control: &ExecutionControl,
     ) -> Result<Option<PointRead>> {
+        self.point_with_position(minimum, time, id, control)
+            .map(|(_, row)| row)
+    }
+
+    /// Read the actual cursor and partition head even when the requested floor is pending.
+    /// A covered floor includes the point at that very snapshot; a foreign build is an error.
+    pub fn observe_point_at_least_in_lineage(
+        &self,
+        expected: &ProjectionLineage,
+        minimum: Position,
+        time: i64,
+        id: u64,
+        control: &ExecutionControl,
+    ) -> Result<PointObservation> {
+        if expected != self.lineage() {
+            return Err(invalid("projection checkpoint lineage differs"));
+        }
+        let (position, row) = self.point_with_position(minimum, time, id, control)?;
+        Ok(PointObservation {
+            lineage: self.lineage().clone(),
+            position,
+            row,
+        })
+    }
+
+    fn point_with_position(
+        &self,
+        minimum: Position,
+        time: i64,
+        id: u64,
+        control: &ExecutionControl,
+    ) -> Result<(QueryablePosition, Option<PointRead>)> {
         let part = minimum.partition;
         let (snapshot, status) = self.position_snapshot(part, control)?;
         if status.applied.offset < minimum.offset {
-            return Ok(None);
+            return Ok((status, None));
         }
-        point_at_version(
+        let row = point_at_version(
             &snapshot,
             part.pair,
             part.view,
@@ -493,8 +534,8 @@ impl ServingProjection<'_> {
             time,
             id,
             control,
-        )
-        .map(Some)
+        )?;
+        Ok((status, Some(row)))
     }
 
     /// Read the latest atomically published state for an admitted partition.

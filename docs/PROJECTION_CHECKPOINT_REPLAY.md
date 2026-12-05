@@ -126,6 +126,16 @@ log. The token identifies one physical projection lineage. Graph-wide generation
 publication, verifying the object-store receipt, and admission against fresh
 watermarks are separate operations.
 
+For a row and its publication status in one call, use
+`observe_point_at_least_in_lineage(expected, minimum, time, id, control)` on
+the admitted Rust handle. The response identifies the selected build and
+reports the partition's inclusive applied offset and queryable version. Both
+come from the same RocksDB snapshot used for the row lookup. While the
+minimum is pending, the response contains the actual local position and
+`row: None`. Once covered, `row: Some(PointRead { ids: None, .. })` identifies
+a missing or deleted row. The reported offset can exceed the requested floor.
+A different build is an error in either case.
+
 ## Storage and validation
 
 Replay-managed databases use projection format byte 2, retaining the original
