@@ -539,6 +539,7 @@ mod tests {
             "g.V().count()",
             "g.V().outE().inV().count()",
             "g.E().bothV().count()",
+            "g.V(7).repeat(out('K')).times(32).dedup().limit(1)",
         ] {
             assert!(matches!(
                 session.observed_gremlin_v3(1, q),
