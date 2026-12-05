@@ -962,7 +962,7 @@ mod tests {
                 ],
                 Some(version),
                 limit(),
-                budget,
+                Duration::from_secs(20),
             )
         };
 
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(session.shard(7).unwrap().version, 1);
         assert_eq!(session.shard(8).unwrap().version, 1);
         // Stall the participant's state read on the live endpoint. A refresh
-        // must expire on the observation budget, before the 5 s RPC deadline.
+        // must return within the 3 s guard, before the ordinary 5 s RPC deadline.
         let paused = b.state_machine.pause_state().await;
         let refresh =
             tokio::time::timeout(Duration::from_secs(3), client.observe_read_visibility())
@@ -1018,6 +1018,7 @@ mod tests {
             client.read_eligibility(Some(&sample), 1, Some(generation)),
             Unknown
         );
+        assert_eq!(client.read_eligibility(Some(&sample), 1, None), Unknown);
         // The previously materialized session needs no successful new poll.
         assert_eq!(
             session
