@@ -24,6 +24,8 @@ mod conditions;
 pub(crate) use conditions::validate as validate_property_conditions;
 pub use conditions::{PropertyCondition, PropertyConditions};
 
+pub(crate) const MAX_VERTEX_PATCH_ROWS: usize = 4;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("cohort snapshot: {0:?}")]
@@ -286,14 +288,52 @@ impl GraphSnapshot {
         conditions: &PropertyConditions,
         patch: &velagraph::experimental_graph::VertexPropertyPatch,
     ) -> Result<Plan> {
+        self.plan(vec![
+            self.conditional_vertex_patch(vertex, conditions, patch)?
+        ])
+    }
+
+    pub(crate) fn prepare_vertex_patches_if<'a>(
+        &self,
+        rows: impl ExactSizeIterator<
+            Item = (
+                VertexRef,
+                &'a PropertyConditions,
+                velagraph::experimental_graph::VertexPropertyPatch,
+            ),
+        >,
+    ) -> Result<Plan> {
+        if rows.len() == 0 || rows.len() > MAX_VERTEX_PATCH_ROWS {
+            return Err(Error::Capacity);
+        }
+        let mut batches = Vec::with_capacity(rows.len());
+        let mut partition = None;
+        for (vertex, conditions, patch) in rows {
+            if partition
+                .replace(vertex.partition)
+                .is_some_and(|p| p != vertex.partition)
+            {
+                return Err(Error::Identity);
+            }
+            batches.push(self.conditional_vertex_patch(vertex, conditions, &patch)?);
+        }
+        self.plan(batches)
+    }
+
+    fn conditional_vertex_patch(
+        &self,
+        vertex: VertexRef,
+        conditions: &PropertyConditions,
+        patch: &velagraph::experimental_graph::VertexPropertyPatch,
+    ) -> Result<PreparedBatch> {
         conditions::validate(conditions)?;
         let current = self
             .vertex(vertex)?
             .ok_or(ExperimentalError::MissingEndpoint(vertex))?;
         conditions::check(conditions, &current.properties)?;
-        self.plan(vec![self
+        Ok(self
             .store(vertex.partition)?
-            .prepare_vertex_properties(vertex, &current, patch)?])
+            .prepare_vertex_properties(vertex, &current, patch)?)
     }
     pub fn prepare_edge_properties(
         &self,
@@ -428,7 +468,7 @@ impl GraphSnapshot {
         // Every batch was validated against this immutable snapshot. Coalesce
         // all contributions for a shard before allocating one intent, enforcing
         // exact epoch/sequence equality and rejecting duplicate operation keys.
-        // At most four batches reach this private helper; no user-supplied list.
+        // At most four validated contributions reach this helper.
         let mut by_shard: BTreeMap<u64, PreparedBatch> = BTreeMap::new();
         for batch in batches {
             match by_shard.entry(batch.shard()) {
