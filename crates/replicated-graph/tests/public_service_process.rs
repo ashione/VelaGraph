@@ -968,6 +968,87 @@ async fn conditional_source_delta_retry_after_ack_loss_and_gateway_restart() -> 
     Ok(())
 }
 
+/// Both gateways share the write authority. One routes shard 8 reads to a
+/// live node of the configured identity that has only applied version zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_uncertified_graph_cannot_serve_a_newer_version() -> anyhow::Result<()> {
+    // Let each startup finish so a sibling error cannot cancel child cleanup.
+    let (coordinator, a, b, stale_b) = tokio::join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true),
+        NodeProcess::start(8, true),
+    );
+    let (coordinator, a, b, stale_b) = (coordinator?, a?, b?, stale_b?);
+    let directory = tempfile::tempdir()?;
+    let start = |name: &str, graph_endpoint| {
+        let config_path = directory.path().join(format!("{name}.json"));
+        let stdout = directory.path().join(format!("{name}.stdout"));
+        let config = json!({
+            "binding": binding(),
+            "coordinator": {"endpoint": coordinator.ready.control, "identity": identity(9)},
+            "members": [
+                {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
+                {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": graph_endpoint}
+            ]
+        });
+        async move {
+            fs::write(&config_path, serde_json::to_vec(&config)?)?;
+            ServiceProcess::start(&config_path, stdout).await
+        }
+    };
+    let (good, stale) = tokio::join!(
+        start("good", b.ready.graph),
+        start("stale", stale_b.ready.graph),
+    );
+    let (mut good, mut stale) = (good?, stale?);
+    let (status, body) = post(stale.address, "/preview1/readiness", json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], 0);
+
+    let (status, body) = post(good.address, "/preview1/writes:submit", vertex(1, 8, "42")).await?;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(good.address, "/preview1/readiness", json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], 1);
+    let open = |version| {
+        json!({
+            "read": {"type":"exact", "version":version},
+            "ttl_millis":60000, "query":{"partition":8, "text":"g.V(42).path()"}, "page_size":1
+        })
+    };
+    let query = "/preview1/queries:open";
+    let (status, body) = post(good.address, query, open("1")).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["session"]["version"], "1");
+    assert_eq!(
+        body["result"]["page"]["rows"],
+        json!([
+            {"type":"path","elements":[{"type":"vertex","partition":8,"id":"42"}]}
+        ])
+    );
+
+    // post bounds the entire exchange; an elapsed deadline or a transport
+    // failure is a test failure, not a successful application rejection.
+    for (path, request) in [("/preview1/readiness", json!({})), (query, open("1"))] {
+        let (status, body) = post(stale.address, path, request).await?;
+        assert_eq!(status, 503, "{path}: {body}");
+        assert_eq!(
+            body["error"]["code"], "rejected_outcome_uncertain",
+            "{path}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{body}");
+    }
+
+    let (status, body) = post(stale.address, query, open("0")).await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["session"]["version"], "0");
+    assert_eq!(body["result"]["page"]["rows"], json!([]));
+    good.graceful_stop().await?;
+    stale.graceful_stop().await?;
+    Ok(())
+}
+
 /// The control listener being alive is insufficient: acquisition also needs
 /// every separately configured graph-query listener and its retained proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
