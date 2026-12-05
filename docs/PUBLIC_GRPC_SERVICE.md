@@ -152,6 +152,27 @@ The library Gateway now binds this typed service instead of JSON/TCP; #218
 remains open for cross-language, compatibility and service-surface evidence;
 graph library transport retirement is complete in #279.
 
+### Guarding a caller-owned generation pointer
+
+A host can model the published route in one managed vertex with four properties:
+generation, complete source transaction position, mapping version and certified
+data version. In the [synthetic cutover regression](../crates/replicated-graph/src/managed_gateway_cutover_tests.rs),
+each generation uses distinct data records in the same cohort. The host reads
+the candidate at an exact graph version and compares both rows with its source
+transaction oracle. It publishes that verified version using `PatchVertexIf`
+conditioned on the entire previously observed route. Active writers advance
+the same pointer with the same conditions. If the active cut advances while
+a candidate is being verified, the old conditional write fails. The host must
+read the route again and validate the candidate against the new frontier.
+
+A reader obtains the published tuple, opens its exact data version and keeps
+that fixed session and generation for the request. A later pointer change
+is visible to route selections at or beyond the publication ordinal. A latest
+safe read retains its usual certified-prefix semantics. This fixture assumes a single source, retained
+versions and exclusive use of the pointer protocol by participating readers
+and writers. Source snapshot/CDC capture, verifying arbitrary transactions
+and switching a live D3 directory remain separate work under #354.
+
 ## Errors and ownership
 
 Application errors use gRPC status with a typed `ErrorDetail` reason. Preserve
