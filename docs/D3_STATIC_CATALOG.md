@@ -115,8 +115,10 @@ A retained `CatalogSnapshot` is explicitly historical, and its local `placement`
 lookups do not imply another quorum read.
 
 All clones of a D3 resolver share the last CAT1 snapshot accepted from their
-configured metadata group. Every new routed point read, scan or write preparation
-still reads the catalog through its quorum barrier. A late lower sequence yields
+configured metadata group. Opening a routed view, starting a scan or experimental
+read session, and rechecking a prepared v1 commit each read the catalog through
+its quorum barrier. Reads and preparations on an already pinned view keep that
+view's original placement. A late lower sequence yields
 `StaleSnapshot`; different contents at the same sequence yield
 `SnapshotConflict`. A higher sequence must preserve all previously accepted
 partition and shard bindings. Rejection keeps the accepted snapshot intact and
