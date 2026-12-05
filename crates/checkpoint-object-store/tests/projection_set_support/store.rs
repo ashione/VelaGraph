@@ -15,6 +15,8 @@ pub struct Meter {
     // Test source appends its retained suffix at the first successful restore GET.
     pub advance_on_get: Mutex<Option<std::sync::Arc<AtomicU64>>>,
     pub fail_before: Mutex<Option<Path>>,
+    // Withhold one blob body while a specific member is being restored.
+    pub stall_blob_after: Mutex<Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<()>)>>,
 }
 impl Meter {
     pub fn counts(&self) -> [u64; 4] {
@@ -54,6 +56,18 @@ impl ObjectStore for Meter {
         }
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.read.fetch_add(result.meta.size, Ordering::Relaxed);
+        if p.as_ref().contains("/blobs/") {
+            let stall = self
+                .stall_blob_after
+                .lock()
+                .unwrap()
+                .take_if(|(dir, _)| dir.is_dir());
+            if let Some((_, started)) = stall {
+                if started.send(()).await.is_ok() {
+                    started.closed().await;
+                }
+            }
+        }
         Ok(result)
     }
     fn delete_stream(
