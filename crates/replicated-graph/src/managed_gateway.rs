@@ -255,6 +255,15 @@ pub struct Patch {
     pub set: BTreeMap<String, Value>,
     pub remove: BTreeSet<String>,
 }
+/// One guarded row in a same-partition property batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalVertexPatch {
+    pub vertex: Entity,
+    pub conditions: PropertyConditions,
+    pub patch: Patch,
+}
+
 /// No raw Plan, keys, routing list, or participant list is accepted remotely.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +292,9 @@ pub enum Mutation {
         edge: Entity,
         conditions: PropertyConditions,
         patch: Patch,
+    },
+    PatchVerticesIf {
+        rows: Vec<ConditionalVertexPatch>,
     },
     DeleteEdge {
         edge: Entity,
@@ -319,6 +331,18 @@ impl Mutation {
                     remove: patch.remove.clone(),
                 },
             ),
+            Self::PatchVerticesIf { rows } => {
+                snapshot.prepare_vertex_patches_if(rows.iter().map(|row| {
+                    (
+                        row.vertex.vertex(),
+                        &row.conditions,
+                        VertexPropertyPatch {
+                            set: row.patch.set.clone(),
+                            remove: row.patch.remove.clone(),
+                        },
+                    )
+                }))
+            }
             Self::DeleteEdge { edge } => snapshot.prepare_edge_delete(edge.edge()),
             Self::ReplaceEdge { edge, replacement } => {
                 snapshot.prepare_edge_replace(edge.edge(), &replacement.graph())
@@ -358,13 +382,27 @@ impl Mutation {
             | Self::PatchEdge { patch, .. }
             | Self::PatchVertexIf { patch, .. }
             | Self::PatchEdgeIf { patch, .. } => Some(&patch.set),
+            Self::PatchVerticesIf { rows } => {
+                if rows.is_empty() || rows.len() > managed_graph::MAX_VERTEX_PATCH_ROWS {
+                    return Err(Error::Capacity);
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    if row.vertex.partition != rows[0].vertex.partition
+                        || rows[..i]
+                            .iter()
+                            .any(|prior| prior.vertex.id == row.vertex.id)
+                    {
+                        return Err(Error::Protocol);
+                    }
+                    validate_values(&row.patch.set)?;
+                    managed_graph::validate_property_conditions(&row.conditions)?;
+                }
+                None
+            }
             Self::DeleteEdge { .. } => None,
         };
-        if values.is_some_and(|m| {
-            m.values()
-                .any(|v| matches!(v, Value::Real(f) if !f.is_finite()))
-        }) {
-            return Err(Error::Protocol);
+        if let Some(values) = values {
+            validate_values(values)?;
         }
         if let Self::PatchVertexIf { conditions, .. } | Self::PatchEdgeIf { conditions, .. } = self
         {
@@ -372,6 +410,15 @@ impl Mutation {
         }
         Ok(())
     }
+}
+fn validate_values(values: &BTreeMap<String, Value>) -> Result<()> {
+    if values
+        .values()
+        .any(|v| matches!(v, Value::Real(f) if !f.is_finite()))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(())
 }
 /// JSON serialization of these fixed structs/enums/maps is the versioned
 /// canonical encoding. Tagged Value preserves Integer(1) versus Real(1.0).

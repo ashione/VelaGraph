@@ -100,7 +100,7 @@ Example vertex write body:
 ```
 
 Mutation tags cover the existing managed `create_vertex`, `create_edge`,
-`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`,
+`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`, batched `patch_vertices_if`,
 `delete_edge`, and `replace_edge`. This is not arbitrary graph transactions,
 vertex deletion, temporal editing or Gremlin update scripts. Missing property
 and `{"type":"null"}` are distinct. Integer values are strings, Real values
@@ -119,7 +119,29 @@ explicit replay, even after a later source event has updated the vertex.
 A different payload under that ID returns HTTP 409 `identity_mismatch`.
 A fresh ID with an unsatisfied predecessor returns HTTP 409
 `precondition_failed`. Source offsets are scoped to that vertex in this
-example. A batch spanning multiple vertices requires a separate protocol.
+example.
+
+For a source transaction mapped to **one to four existing vertices in one
+partition**, submit `patch_vertices_if` with one external ID. Each row has a
+qualified vertex, a nonempty condition map and its own property patch. For
+example, this mutation checks both predecessor offsets and advances both in a
+single graph version:
+
+```json
+{"type":"patch_vertices_if","rows":[
+  {"vertex":{"partition":7,"id":"1"},"conditions":{"source_offset":{"type":"value","value":{"type":"integer","value":"17"}}},"patch":{"set":{"source_offset":{"type":"integer","value":"41"}},"remove":[]}},
+  {"vertex":{"partition":7,"id":"2"},"conditions":{"source_offset":{"type":"value","value":{"type":"integer","value":"17"}}},"patch":{"set":{"source_offset":{"type":"integer","value":"41"}},"remove":[]}}
+]}
+```
+
+All rows use one certified snapshot. A failed condition on any row rejects the
+whole batch before admission. Status or replay after a lost response requires
+the original external ID, row order, conditions and patches. A changed command
+under an admitted ID returns `identity_mismatch`. Duplicate vertices,
+mixed partitions and edge or entity-deletion operations are rejected. Each
+patch can still remove individual properties. The adapter owns the dataset and
+source-position mapping, including the choice of an external ID unique to the
+source transaction within this managed binding.
 
 Example query body for a gateway configured with data-local graph routes:
 

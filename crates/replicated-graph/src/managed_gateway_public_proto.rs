@@ -189,7 +189,7 @@ pub struct ReplaceEdge {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Mutation {
-    #[prost(oneof = "mutation::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "mutation::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub kind: ::core::option::Option<mutation::Kind>,
 }
 /// Nested message and enum types in `Mutation`.
@@ -213,6 +213,8 @@ pub mod mutation {
         DeleteEdge(super::Entity),
         #[prost(message, tag = "8")]
         ReplaceEdge(super::ReplaceEdge),
+        #[prost(message, tag = "9")]
+        PatchVerticesIf(super::ConditionalVertexBatch),
     }
 }
 /// Reuse the same nonzero 16-byte external_id AND exact domain mutation after
@@ -893,6 +895,12 @@ pub struct DirectoryVertexResponse {
     /// Absent only on a successfully verified miss.
     #[prost(message, optional, tag = "4")]
     pub vertex: ::core::option::Option<Vertex>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConditionalVertexBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<ConditionalPatch>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

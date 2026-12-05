@@ -77,12 +77,15 @@ Version-2 identified library requests may explicitly select the existing bounded
 Parity2MiBV1 or LocalRead8MiBV1 capture profile; this does not raise any budget.
 Limits are unchanged from the existing managed execution path.
 
-All eight currently supported managed mutation forms are typed. Scalar presence
+The managed mutation forms are typed. Scalar presence
 is mandatory: Null, absent properties, integer/real and finite values remain
 distinct. Properties/conditions reject duplicate keys, and semantic validation
 still uses the existing domain rules. In particular, an empty conditional patch
 is invalid rather than an unconditional write. The canonical durable command is
 computed from the domain mutation, never from protobuf field order/bytes.
+`Mutation.patch_vertices_if` accepts one to four ordered `ConditionalPatch` rows
+on distinct vertices in one partition. Submit, Status and Abort share the same
+batch identity with the [HTTP preview](PUBLIC_HTTP_PREVIEW.md).
 
 ## GraphService.Execute
 

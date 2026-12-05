@@ -54,6 +54,7 @@ message Mutation {
     ConditionalPatch patch_edge_if = 6;
     Entity delete_edge = 7;
     ReplaceEdge replace_edge = 8;
+    ConditionalVertexBatch patch_vertices_if = 9;
   }
 }
 // Reuse the same nonzero 16-byte external_id AND exact domain mutation after
@@ -212,3 +213,5 @@ message DirectoryVertexResponse {
   uint64 shard_sequence = 3;
   Vertex vertex = 4; // Absent only on a successfully verified miss.
 }
+
+message ConditionalVertexBatch { repeated ConditionalPatch rows = 1; }
