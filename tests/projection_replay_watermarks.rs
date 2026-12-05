@@ -130,7 +130,8 @@ fn serving_position_and_row_follow_atomic_replay_during_writes() {
         partition: FIRST,
         offset: 10 + 5 * version,
     };
-    let (midpoint, paused) = sync_channel(0);
+    // The writer can reach its bounded reply wait even if the reader has timed out.
+    let (midpoint, paused) = sync_channel(1);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for version in 1..=64 {
