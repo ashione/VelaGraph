@@ -650,8 +650,8 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
     assert_reason(&wrong_rpc, pb::error_detail::Reason::SessionUnavailable);
 
     // Writes through another ingress do not advance the owner's pinned result.
-    let (status, added) =
-        post(other.address, "/preview1/writes:submit", edge(6, "12", "2")).await?;
+    // Insert before both existing edges so the second row itself changes at V6.
+    let (status, added) = post(other.address, "/preview1/writes:submit", edge(6, "9", "2")).await?;
     assert_eq!(status, 200, "{added}");
     let (status, continued) = post(owner.address, "/preview1/queries:fetch", fetch.clone()).await?;
     assert_eq!(status, 200, "{continued}");
@@ -701,9 +701,9 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
                 assert_eq!(
                     result["page"]["rows"],
                     json!([
+                        expected_path("9", "2"),
                         expected_path("10", "2"),
-                        expected_path("11", "3"),
-                        expected_path("12", "2")
+                        expected_path("11", "3")
                     ])
                 );
 
