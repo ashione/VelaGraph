@@ -115,6 +115,7 @@ async fn compare_arm(trial: usize, same_vertex: bool, conditions: &PropertyCondi
         assert_eq!(sample.completion, Completion::Returned);
         for phase in [
             Phase::Queue,
+            Phase::Canonical,
             Phase::Snapshot,
             Phase::Admission,
             Phase::Execute,
