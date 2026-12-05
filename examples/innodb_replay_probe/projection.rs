@@ -32,6 +32,7 @@ enum Operation {
         rows: VecDeque<(u64, u64)>,
     },
     Apply {
+        lineage: ProjectionLineage,
         previous: u64,
         end: u64,
         rows: [(u64, u64, u64); 2],
@@ -128,11 +129,13 @@ pub(super) fn run(root: &Path) -> Result<()> {
             verify_baseline(&checkpoint, &[cut])?;
         }
         Operation::Apply {
+            lineage,
             previous,
             end,
             rows,
         } => {
             let replica = ReplayReplica::open(&replica_path, false)?;
+            replica.require_lineage(&lineage)?;
             if rows[0].0 != 1 || rows[1].0 != 2 {
                 return Err("unexpected projection transaction keys".into());
             }
@@ -150,6 +153,9 @@ pub(super) fn run(root: &Path) -> Result<()> {
         }
         Operation::Read { target, lineage } => {
             let replica = ReplayReplica::open(&replica_path, false)?;
+            if let Some(expected) = &lineage {
+                replica.require_lineage(expected)?;
+            }
             let target = at(target);
             let Some(view) = replica.admit(&mut Watermark(target), &ctl)? else {
                 println!(

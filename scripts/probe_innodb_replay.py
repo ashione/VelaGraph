@@ -27,13 +27,17 @@ def projection_handoff(run, work, prefix, data, source, decode):
     def coordinate(value):
         return (f"probe-bin.{value >> 32:06}", value & 0xffffffff)
 
-    def request(op, **fields):
-        return run("projection", dict(source=incarnation, op=op, **fields))
+    def request(op, *, directory=work, reject=None, **fields):
+        return run("projection", dict(source=incarnation, op=op, **fields),
+                   exit_code=1 if reject else 0, directory=directory, expected_error=reject)
 
     cut = source["snapshot_cut"]
-    request("build", opening=offset(cut), closing=offset(source["closing_cut"]),
-            count=source["snapshot_count"], rows=source["frozen"])
-    shutil.copytree(work / "projection-checkpoint", work / "projection-replica")
+    def build(directory):
+        request("build", directory=directory, opening=offset(cut), closing=offset(source["closing_cut"]),
+                count=source["snapshot_count"], rows=source["frozen"])
+        shutil.copytree(directory / "projection-checkpoint", directory / "projection-replica")
+
+    build(work)
 
     def read(target, lineage):
         return json.loads(request("read", target=offset(target), lineage=lineage))
@@ -49,8 +53,9 @@ def projection_handoff(run, work, prefix, data, source, decode):
 
     verify(initial, cut, source["frozen"])
 
-    def apply(event):
-        request("apply", previous=offset(event["cut"]), end=offset(event["end"]), rows=event["rows"])
+    def apply(event, expected=lineage, reject=None):
+        request("apply", previous=offset(event["cut"]), end=offset(event["end"]), rows=event["rows"],
+                lineage=expected, reject=reject)
 
     def advance(archive, target):
         # Each invocation reopens the replica. Seek the binlog from the actual
@@ -63,6 +68,18 @@ def projection_handoff(run, work, prefix, data, source, decode):
         return event
 
     end = source["writer_commit"]
+    # Same source, mapping, rows and cut, but a separately built physical database.
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        other = Path(directory)
+        build(other)
+        foreign = json.loads(request("read", directory=other, target=offset(cut)))["lineage"]
+        if lineage == foreign:
+            raise ValueError("independent projection builds share a physical identity")
+        mismatch = "projection checkpoint lineage differs"
+        request("read", target=offset(end), lineage=foreign, reject=mismatch)
+        apply(decode(prefix, data, cut, end), foreign, reject=mismatch)
+        check(read(cut, lineage), initial, "foreign pending read and delivery")
+
     advance(data, end)
     first = read(end, lineage)
     verify(first, end, source["fresh"])
@@ -98,10 +115,12 @@ def replay(binary, root, prefix, data, source, decode):
     work.mkdir()
     cut, end = source["snapshot_cut"], source["writer_commit"]
 
-    def run(mode, payload=None, exit_code=0):
-        process = subprocess.run([binary, mode, work], input=json.dumps(payload), text=True,
+    def run(mode, payload=None, exit_code=0, directory=work, expected_error=None):
+        process = subprocess.run([binary, mode, directory], input=json.dumps(payload), text=True,
                                  capture_output=True, timeout=30)
         check(process.returncode, exit_code, f"{mode} ({process.stderr.strip()})")
+        if expected_error and expected_error not in process.stderr:
+            raise ValueError(f"{mode}: expected {expected_error!r}, got {process.stderr!r}")
         return process.stdout
 
     def inspect():
