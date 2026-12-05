@@ -310,7 +310,9 @@ restores an independent copy and checks its durable positions against source
 watermarks before opening point reads and ordered scans. For one admitted
 pair/view, `queryable_position` reports the inclusive source position and
 published partition version. Each `point_at_least` call checks the source position
-and version and reads the row within its own RocksDB snapshot. Graph-wide generation identity
+and version and reads the row within its own RocksDB snapshot. For a batch,
+`queryable_batch_at_least` checks the caller's pinned build and all supplied
+partition floors on one snapshot. Graph-wide generation identity
 and a public ingestion-status endpoint remain under [#362](https://github.com/ashione/VelaGraph/issues/362).
 Multi-database sets
 are tracked in [#432](https://github.com/ashione/VelaGraph/issues/432).

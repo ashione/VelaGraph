@@ -89,6 +89,19 @@ opaque identity with the submitted position and pass both to
 error even when the source, partition, offset and projection version match.
 Only a matching build can report a pending floor or return row data.
 
+To check a batch spanning several pair/views in one replica, pass the pinned
+lineage and one inclusive floor per affected partition to
+`queryable_batch_at_least`. Supply the complete list for the batch. The call
+samples one RocksDB snapshot and returns `Ok(None)` while any floor is
+pending. On success, the report contains the lineage and each partition's
+actual applied position and queryable version in caller order. Applied positions
+can exceed the requested floors. Empty or duplicate requests, unknown source
+partitions and a different build are errors even when another floor is pending.
+
+This status covers independent replay streams on one physical build. A row on
+one stream can already be visible while the batch check is pending. Atomic
+cross-stream writes and graph-wide generation publication require coordination.
+
 The identity comes from the persisted RocksDB database ID. Checkpoint copies
 of one build share it across restore and reopen. Independent builds start in
 fresh directories. Replicas of a build must follow the same immutable source
