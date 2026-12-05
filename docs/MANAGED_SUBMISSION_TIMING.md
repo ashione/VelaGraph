@@ -177,3 +177,33 @@ No timing threshold makes correctness pass or fail, and this comparison does not
 replace full CoreHR/1025 release acceptance. #127 remains open for remote
 subphases and evidence-backed optimization; #223 still requires its own concurrency
 design, independent tests and review.
+
+## Comparing disjoint writes with same-vertex writes (#223)
+
+Run the opt-in fixture on an idle host. Keep the commit, Rust toolchain, test
+profile, executable hash and runner description with the four output lines.
+
+```sh
+cargo test --locked -p replicated-graph --lib public_submit_partition_contention_comparison -- --ignored --nocapture --test-threads=1
+```
+
+Each trial starts a fresh gateway, coordinator and two single-member participant
+groups in one process. The generated public gRPC client and the managed backend
+RPCs use loopback. Two seed creates establish identical starting state and warm
+the client channel. The timed window then submits 16 pairs, with both requests
+in each pair in flight together. Every request has its own external ID and
+sets the same property to a distinct integer. Disjoint pairs target one vertex
+per partition. Conflicting pairs target the same vertex, alternating partitions
+between pairs. Each trial sends 16 patches to each partition. The order is
+disjoint, conflicting, conflicting, disjoint.
+
+Each line reports visible commits per second over the client-side window and
+per-request server durations in microseconds (nearest-rank p50/p95/p99).
+`queue_us` is the Submit mutex wait. `post_queue_us` is handler elapsed time
+minus that wait. Snapshot, admission and execute are included in the latter.
+The client window excludes setup and readback. With 32 observations per trial,
+p99 is the maximum. A deadline, other error, missing report, noncontiguous
+ordinal or incorrect fixed-version read fails the comparison. Both partitions
+are checked after every committed patch at its exact version. The output
+characterizes this two-in-flight fixture with timing enabled; production
+throughput, remote CPU/I/O attribution and scheduling changes remain open.

@@ -1,6 +1,9 @@
 use super::*;
 use d2_raft::managed_rpc::{self, Identity, Role, Server};
 
+#[path = "managed_submit_comparison_tests.rs"]
+mod comparison;
+
 fn identity(shard: u64) -> Identity {
     Identity {
         group: shard,
