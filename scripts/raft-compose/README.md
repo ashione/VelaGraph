@@ -136,3 +136,12 @@ the running minority replica's fixed-read gRPC handler using HTTP/2-enabled
 the rejection. The evidence records both complete baseline paths,
 the plausible local-only path, the error response and the two killed voter IDs.
 The preview1 deadline can surface as HTTP 503 `outcome_unknown`.
+
+At the pre-fault version, the HTTP client also traverses from `7:1` through
+`8:1` to `7:2`. The `knows` then `mentors` query must return two paths with
+different second edges. Edge ID 10 exists on both shards. Two `ignores` edges
+connect the same vertices and form one control path. Each label pair is queried
+in both directions before the fault and again at the original version through
+the replacement gateway after later writes. The `label_paths` evidence retains
+the vertex and edge tuples, exact query text, expected paths and returned
+pages. These additional reads run outside the election recovery timer.
