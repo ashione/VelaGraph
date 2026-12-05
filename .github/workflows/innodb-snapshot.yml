@@ -1,0 +1,35 @@
+name: InnoDB snapshot boundary
+on:
+  pull_request:
+    paths:
+      - 'scripts/probe_innodb_snapshot.py'
+      - '.github/workflows/innodb-snapshot.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/probe_innodb_snapshot.py'
+      - '.github/workflows/innodb-snapshot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare MariaDB tools for the disposable local instance
+        run: |
+          docker build -t vela-innodb-probe - <<'DOCKERFILE'
+          FROM debian:trixie-slim
+          RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d \
+           && apt-get update \
+           && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server mariadb-client python3-pymysql \
+           && useradd --create-home fixture
+          USER fixture
+          DOCKERFILE
+      - name: Verify pinned and split reads with a real row binlog
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/scripts/probe_innodb_snapshot.py,dst=/probe.py,readonly" \
+            vela-innodb-probe python3 /probe.py

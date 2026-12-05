@@ -157,6 +157,22 @@ impl ProjectionCheckpointReader {
             {
                 return Err(Error::Invalid("set identity or roster mismatch".into()));
             }
+            if let Some(capacity) = &self.capacity {
+                // Re-read pinned manifests during restore to keep memory bounded
+                // by one manifest even for large sets.
+                let mut budget = InventoryBudget::new(&store.limits);
+                let mut total = 0u64;
+                for (name, member) in &m.members {
+                    if member.checkpoint_id != member_id(&m.generation, name) {
+                        return Err(Error::Invalid("unexpected member identity".into()));
+                    }
+                    let manifest = store.read_manifest(member, &mut budget).await?;
+                    total = total
+                        .checked_add(manifest.restore_bytes()?)
+                        .ok_or(Error::Limit)?;
+                }
+                capacity.check(destination, total).await?;
+            }
             tokio::fs::create_dir(destination).await?;
             let pending = destination.join(".pending");
             tokio::fs::create_dir(&pending).await?;

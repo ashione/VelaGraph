@@ -125,11 +125,22 @@ unsupported recovery states. This phase expands the supported recovery capabilit
 
 Planned [#354](https://github.com/ashione/VelaGraph/issues/354) adds graph building
 with CDC and periodic online rebuild. Its first target is one explicitly
-validated MySQL-compatible/InnoDB source; that validation is planned, not shipped.
+validated MySQL-compatible/InnoDB source.
 The planned serving generation retains its full baseline plus
 deltas while the next full generation builds, catches up, and is published by an
 atomic versioned switch. A source offset is not graph V. This belongs to v0.0.3
 and is not a currently supported import/rebuild service.
+
+A [repeatable source-side probe](../scripts/probe_innodb_snapshot.py) exercises
+the two-page read boundary on a disposable MariaDB/InnoDB instance. On Debian
+with `mariadb-server`, `mariadb-client` and `python3-pymysql` installed, run
+`/usr/bin/python3 scripts/probe_innodb_snapshot.py` as a non-root user.
+It creates its own data directory, listens only on a private Unix socket and
+removes the instance on exit. The probe compares a pinned reader with one that
+starts a new transaction for page two. It also decodes the two row updates
+between the snapshot's binlog coordinates and the writer's commit. The JSON
+output includes the server version, both cuts, row values, GTID and commit XID.
+Applying that log to VelaGraph and recovering a durable CDC cursor remain open.
 
 Three linked missing-capability issues:
 

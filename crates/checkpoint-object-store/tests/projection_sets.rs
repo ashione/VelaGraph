@@ -62,6 +62,9 @@ fn rows(pair: u64, scale: u64) -> u64 {
 }
 fn build(dir: &Path, scale: u64) {
     fs::create_dir(dir).unwrap();
+    build_members(dir, scale);
+}
+fn build_members(dir: &Path, scale: u64) {
     for (name, cuts) in roster() {
         let member = dir.join(name);
         fs::create_dir(&member).unwrap();
@@ -716,3 +719,6 @@ async fn measure_projection_recovery() {
         })
     );
 }
+
+#[path = "projection_set_support/capacity.rs"]
+mod capacity;

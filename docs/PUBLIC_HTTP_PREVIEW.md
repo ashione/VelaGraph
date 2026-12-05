@@ -109,6 +109,18 @@ The [Real precision correction and upgrade boundary](HTTP_REAL_PRECISION.md)
 explains non-transparent parser changes, original-ID compatibility and retained
 stored bits; identical old decimal text is not always the same recovery command.
 
+For a source stream mapped to a single vertex, an adapter can use
+`patch_vertex_if` to check a predecessor stored in a property such as
+`source_offset` and set the successor and payload together. The adapter owns
+the source identity, offset ordering and property mapping. After a lost write
+response, send the original external ID and exact mutation to `writes:status`.
+A committed receipt retains its graph ordinal across a gateway restart and an
+explicit replay, even after a later source event has updated the vertex.
+A different payload under that ID returns HTTP 409 `identity_mismatch`.
+A fresh ID with an unsatisfied predecessor returns HTTP 409
+`precondition_failed`. Source offsets are scoped to that vertex in this
+example. A batch spanning multiple vertices requires a separate protocol.
+
 Example query body for a gateway configured with data-local graph routes:
 
 ```json

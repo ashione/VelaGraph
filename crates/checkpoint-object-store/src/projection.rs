@@ -11,12 +11,84 @@ pub struct ProjectionCheckpointStore {
 #[derive(Clone)]
 pub struct ProjectionCheckpointReader {
     pub(super) inner: CheckpointStore,
+    pub(super) capacity: Option<RestoreCapacity>,
+}
+
+type SpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct RestoreCapacity {
+    reserve: u64,
+    available: Arc<SpaceProbe>,
+}
+
+impl RestoreCapacity {
+    pub(super) async fn check(&self, destination: &Path, payload: u64) -> Result<()> {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        let probe = self.available.clone();
+        let available = tokio::task::spawn_blocking(move || probe(&parent))
+            .await
+            .map_err(std::io::Error::other)??;
+        if available
+            .checked_sub(payload)
+            .is_none_or(|left| left < self.reserve)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!(
+                    "restore needs {payload} bytes plus {} reserved; {available} available",
+                    self.reserve
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl RemoteManifest {
+    pub(super) fn restore_bytes(&self) -> Result<u64> {
+        self.files
+            .iter()
+            .try_fold(self.physical_manifest.len() as u64, |sum, f| {
+                sum.checked_add(f.size).ok_or(Error::Limit)
+            })
+    }
 }
 
 impl ProjectionCheckpointReader {
+    /// Check the destination filesystem before downloading checkpoint files.
+    /// This is an admission check; concurrent writers can still exhaust the volume.
+    #[cfg(unix)]
+    pub fn with_disk_reserve(self, bytes: u64) -> Self {
+        self.with_space_probe(bytes, |parent| {
+            let stat = rustix::fs::statvfs(parent)?;
+            Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+        })
+    }
+
+    /// Supply the usable byte count for the destination parent, e.g. for a
+    /// quota-managed volume. The callback runs on a blocking worker.
+    pub fn with_space_probe(
+        mut self,
+        reserve: u64,
+        available: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.capacity = Some(RestoreCapacity {
+            reserve,
+            available: Arc::new(available),
+        });
+        self
+    }
+
     pub fn new(store: Arc<dyn ObjectStore>, prefix: String, limits: Limits) -> Result<Self> {
         Ok(Self {
             inner: CheckpointStore::from_backend(store, prefix, limits, Layout::Projection)?,
+            capacity: None,
         })
     }
 
@@ -31,6 +103,9 @@ impl ProjectionCheckpointReader {
                 .inner
                 .read_manifest(receipt, &mut InventoryBudget::new(&self.inner.limits))
                 .await?;
+            if let Some(capacity) = &self.capacity {
+                capacity.check(destination, remote.restore_bytes()?).await?;
+            }
             tokio::fs::create_dir(destination).await?;
             let pending = destination.join(".pending");
             self.inner.write_download(remote, &pending).await?;

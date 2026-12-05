@@ -6,6 +6,8 @@ pub mod cohort;
 mod projection;
 #[cfg(feature = "projection-sets")]
 pub mod projection_set;
+#[cfg(all(unix, feature = "projection-sets"))]
+pub mod projection_spool;
 pub use projection::{ProjectionCheckpointReader, ProjectionCheckpointStore};
 
 use bytes::Bytes;

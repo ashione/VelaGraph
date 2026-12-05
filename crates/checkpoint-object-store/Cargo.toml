@@ -25,6 +25,9 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread
 # Existing locked transport, direct only to disable redirects/proxies in the CLI.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 async-trait = "=0.1.92"
