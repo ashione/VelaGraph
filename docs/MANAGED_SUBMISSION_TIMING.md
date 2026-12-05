@@ -80,6 +80,17 @@ Interrupted and closes the reached phases, while the original request/Plan remai
 recoverable and its retry commits without a new snapshot or admission. Existing
 wire golden vectors remain unchanged.
 
+The public gRPC queue regression holds one admitted vertex creation at its first
+coordinator target lookup. Each waiting client confirms its ID is absent on a
+fresh connection before submitting. The gRPC deadline watchdog can close an
+entire physical connection, so each attempt uses its own channel. A create on
+another shard and a create for the same vertex each exhaust their client budget.
+Both reports contain one Queue call and zero calls to all later phases. After
+the first write commits at V=1, both waiting IDs are absent, and retrying the
+admitted ID returns its original decision. An explicit retry of the independent
+create commits at V=2. The conflicting create fails validation. This same-build
+comparison checks admission and recovery behavior under the existing submit mutex.
+
 ## Lifecycle attribution
 
 The existing release lifecycle runner explicitly sets
