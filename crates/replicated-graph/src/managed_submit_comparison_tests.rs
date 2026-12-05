@@ -8,7 +8,7 @@ const BUDGET: Duration = Duration::from_secs(15);
 async fn submit_write(
     mut client: WriteServiceClient<Channel>,
     write: Write,
-) -> std::result::Result<u64, tonic::Status> {
+) -> std::result::Result<Option<u64>, tonic::Status> {
     let context = public_proto::Context {
         version: 2,
         timeout_millis: BUDGET.as_millis() as u64,
@@ -26,9 +26,10 @@ async fn submit_write(
     assert_eq!(reply.identity, context.identity);
     match reply.status {
         Some(public_proto::write_response::Status::Committed(decision)) if decision.visible => {
-            Ok(decision.ordinal)
+            Ok(Some(decision.ordinal))
         }
-        other => panic!("expected visible commit, got {other:?}"),
+        Some(_) => Ok(None),
+        None => panic!("missing write status"),
     }
 }
 
@@ -53,13 +54,14 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
             submit_write(client.clone(), create(id, partition, 1))
                 .await
                 .unwrap(),
-            u64::from(id)
+            Some(u64::from(id))
         );
     }
     assert_eq!(reports.try_iter().count(), 2);
 
     let mut commits = Vec::new();
     let mut timeouts = 0;
+    let mut not_visible = 0;
     let mut errors = Vec::new();
     let start = Instant::now();
     for pair in 0..PAIRS {
@@ -81,7 +83,8 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
         let (left, right) = tokio::join!(send(id, first), send(id + 1, second));
         for (result, id, partition) in [(left, id, first), (right, id + 1, second)] {
             match result {
-                Ok(ordinal) => commits.push((ordinal, id, partition)),
+                Ok(Some(ordinal)) => commits.push((ordinal, id, partition)),
+                Ok(None) => not_visible += 1,
                 Err(e) if e.code() == tonic::Code::DeadlineExceeded => timeouts += 1,
                 Err(e) => errors.push(e.code()),
             }
@@ -94,8 +97,7 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     assert_eq!(
         visible,
         attempts,
-        "incomplete comparison: visible={}, deadline_exceeded={timeouts}, other={errors:?}",
-        commits.len()
+        "incomplete comparison: attempts={attempts}, visible={visible}, not_visible={not_visible}, deadline_exceeded={timeouts}, other={errors:?}"
     );
     let mut ids: Vec<_> = samples.iter().map(|s| s.external_id).collect();
     ids.sort_unstable();
@@ -105,8 +107,14 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     );
     for sample in &samples {
         assert_eq!(sample.completion, Completion::Returned);
-        assert_eq!(sample.phases[Phase::Queue as usize].calls, 1);
-        assert_eq!(sample.phases[Phase::Execute as usize].calls, 1);
+        for phase in [
+            Phase::Queue,
+            Phase::Snapshot,
+            Phase::Admission,
+            Phase::Execute,
+        ] {
+            assert_eq!(sample.phases[phase as usize].calls, 1, "{phase:?}");
+        }
     }
 
     // Derive expected state from the submitted values in returned commit order.
@@ -151,7 +159,7 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     } else {
         "disjoint"
     };
-    eprintln!("submit_comparison trial={trial} workload={workload} attempts={attempts} visible={visible} deadline_exceeded={timeouts} other_errors={} wall_us={} visible_per_s={:.2} queue_us={:?} post_queue_us={post_queue:?} snapshot_us={:?} admission_us={:?} execute_us={:?}",
+    eprintln!("submit_comparison trial={trial} workload={workload} attempts={attempts} visible={visible} not_visible={not_visible} deadline_exceeded={timeouts} other_errors={} wall_us={} visible_per_s={:.2} queue_us={:?} post_queue_us={post_queue:?} snapshot_us={:?} admission_us={:?} execute_us={:?}",
         errors.len(), wall.as_micros(), attempts as f64 / wall.as_secs_f64(),
         phase(Phase::Queue), phase(Phase::Snapshot), phase(Phase::Admission), phase(Phase::Execute));
     gateway.shutdown().await;
