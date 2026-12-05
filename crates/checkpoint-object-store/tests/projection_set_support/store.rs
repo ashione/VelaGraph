@@ -10,6 +10,8 @@ pub struct Meter {
     inner: memory::InMemory,
     puts: AtomicU64,
     gets: AtomicU64,
+    pub blob_gets: AtomicU64,
+    pub obstruct_during_blob: Mutex<Option<std::path::PathBuf>>,
     sent: AtomicU64,
     read: AtomicU64,
     // Test source appends its retained suffix at the first successful restore GET.
@@ -48,10 +50,17 @@ impl ObjectStore for Meter {
         self.inner.put_multipart_opts(p, o).await
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
+        if p.as_ref().contains("/blobs/") {
+            self.blob_gets.fetch_add(1, Ordering::Relaxed);
+            if let Some(path) = self.obstruct_during_blob.lock().unwrap().take() {
+                std::fs::create_dir(path).unwrap();
+            }
+        }
         let result = self.inner.get_opts(p, o).await?;
         if let Some(head) = self.advance_on_get.lock().unwrap().take() {
             head.store(3, Ordering::Release);
         }
+
         self.gets.fetch_add(1, Ordering::Relaxed);
         self.read.fetch_add(result.meta.size, Ordering::Relaxed);
         Ok(result)
