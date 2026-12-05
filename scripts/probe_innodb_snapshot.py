@@ -101,7 +101,11 @@ def page(cursor, after):
                  (after,))
 
 
-def verify_binlog(prefix, data, cut, end):
+class UnsupportedBinlogGroup(ValueError):
+    pass
+
+
+def decode_binlog(prefix, data, cut, end):
     require(cut[0] == end[0] and cut[1] < end[1], f"unexpected log interval {cut} -> {end}")
     require(re.fullmatch(r"probe-bin\.[0-9]+", cut[0]), "unexpected local binlog filename")
     decoded = subprocess.run([prefix / "bin/mariadb-binlog", "--no-defaults",
@@ -109,18 +113,30 @@ def verify_binlog(prefix, data, cut, end):
                               f"--start-position={cut[1]}", f"--stop-position={end[1]}",
                               data / cut[0]], capture_output=True, text=True, check=True,
                              timeout=30).stdout
-    # Limit the grammar to the integer-only two-column table and ROW/FULL image above.
-    rows = [line for line in decoded.splitlines() if line.startswith("###")]
-    expected = []
-    for (key, old), (_, new) in zip(OLD, NEW):
-        expected.extend(["### UPDATE `probe`.`balance`", "### WHERE", f"###   @1={key}",
-                         f"###   @2={old}", "### SET", f"###   @1={key}", f"###   @2={new}"])
-    require(rows == expected, f"unexpected binlog row images: {rows}")
-    groups = re.findall(r"^#.*?\bGTID (\d+-\d+-\d+) trans\b", decoded, re.M)
-    commits = re.findall(r"^#.*?end_log_pos (\d+).*?\bXid = (\d+)", decoded, re.M)
-    require(len(groups) == 1 and len(commits) == 1 and int(commits[0][0]) == end[1],
-            f"expected one transaction ending at {end}, got {groups}, {commits}")
-    return groups[0], commits[0][1]
+    # Parse only the complete ROW/FULL images supported by this fixture.
+    image = re.compile(r"### UPDATE `probe`\.`balance`\n### WHERE\n###   @1=(\d+)\n"
+                       r"###   @2=(-?\d+)\n### SET\n###   @1=(\d+)\n###   @2=(-?\d+)\n")
+    groups = list(re.finditer(r"^#.*?\bGTID (\d+-\d+-\d+)\b(.*)$", decoded, re.M))
+    if len(groups) != 1 or "trans" not in groups[0][2].split():
+        raise UnsupportedBinlogGroup("interval must contain exactly one transactional GTID")
+    commits = list(re.finditer(r"^#.*?end_log_pos (\d+).*?\bXid = (\d+).*$", decoded, re.M))
+    require(len(commits) == 1 and int(commits[0][1]) == end[1],
+            f"expected one transaction ending at {end}")
+    body = decoded[groups[0].end():commits[0].start()]
+    row_lines = [line for line in decoded.splitlines() if line.startswith("###")]
+    body_lines = [line for line in body.splitlines() if line.startswith("###")]
+    require(row_lines == body_lines, "row images outside the transaction")
+    payload = "\n".join(body_lines) + "\n"
+    changes = []
+    for key in [1, 2]:
+        match = image.match(payload)
+        require(match is not None, "incomplete or unsupported source row")
+        before_id, before, after_id, after = map(int, match.groups())
+        require(key == before_id == after_id, "unexpected row identity")
+        changes.append([key, before, after])
+        payload = payload[match.end():]
+    require(not payload, "extra source rows")
+    return dict(cut=list(cut), end=list(end), gtid=groups[0][1], xid=commits[0][2], rows=changes)
 
 
 def probe(prefix, socket, user, data):
@@ -164,20 +180,49 @@ def probe(prefix, socket, user, data):
             raise ValueError("the independent content check accepted a split snapshot")
         fresh = query(restarted, "SELECT id, amount FROM probe.balance ORDER BY id")
         check_contents(fresh, NEW)
-        gtid, xid = verify_binlog(prefix, data, cut, end)
+        delivery = decode_binlog(prefix, data, cut, end)
+        check_contents(delivery['rows'], [[1, 110, 85], [2, 90, 115]])
         return dict(server=server, engine="InnoDB", frozen=frozen, rejected_mixed=mixed,
                     fresh=fresh, snapshot_cut=cut, pinned_cut_after_write=pinned_cut,
-                    writer_commit=end, gtid=gtid, xid=xid)
+                    writer_commit=end, gtid=delivery["gtid"], xid=delivery["xid"])
+
+
+def reject_ddl_span(prefix, socket, user, data, cut):
+    # A DDL GTID has no row images or XID. It must not be swallowed by the next transaction.
+    with connect(socket, user) as conn, conn.cursor() as writer:
+        writer.execute("CREATE TABLE probe.marker (id INT PRIMARY KEY) ENGINE=InnoDB")
+        after_ddl = master_position(writer)
+        writer.execute("START TRANSACTION")
+        writer.execute("UPDATE probe.balance SET amount=110 WHERE id=1")
+        writer.execute("UPDATE probe.balance SET amount=90 WHERE id=2")
+        writer.execute("COMMIT")
+        end = master_position(writer)
+    tail = decode_binlog(prefix, data, after_ddl, end)
+    check_contents(tail["rows"], [[1, 85, 110], [2, 115, 90]])
+    try:
+        decode_binlog(prefix, data, cut, end)
+    except UnsupportedBinlogGroup:
+        return
+    raise ValueError("accepted DDL and a successor as a single transaction")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--basedir", type=Path, default=Path("/usr"),
                         help="MariaDB installation prefix containing bin/ and sbin/")
-    prefix = parser.parse_args().basedir.resolve()
+    parser.add_argument("--graph-probe", type=Path, help="also verify graph commit and crash replay")
+    args = parser.parse_args()
+    prefix = args.basedir.resolve()
     with tempfile.TemporaryDirectory(prefix="vela-innodb-") as directory:
         with instance(Path(directory), prefix) as (socket, user, data):
-            print(json.dumps(probe(prefix, socket, user, data), sort_keys=True))
+            evidence = probe(prefix, socket, user, data)
+            if args.graph_probe:
+                from probe_innodb_replay import replay
+                evidence["graph"] = replay(args.graph_probe.resolve(), Path(directory), prefix, data,
+                                           evidence, decode_binlog)
+                reject_ddl_span(prefix, socket, user, data, evidence["writer_commit"])
+                evidence["rejected_ddl_span"] = True
+            print(json.dumps(evidence, sort_keys=True))
 
 
 if __name__ == "__main__":

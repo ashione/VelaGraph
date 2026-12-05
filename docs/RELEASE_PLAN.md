@@ -140,7 +140,16 @@ removes the instance on exit. The probe compares a pinned reader with one that
 starts a new transaction for page two. It also decodes the two row updates
 between the snapshot's binlog coordinates and the writer's commit. The JSON
 output includes the server version, both cuts, row values, GTID and commit XID.
-Applying that log to VelaGraph and recovering a durable CDC cursor remain open.
+To exercise graph replay, build the test consumer with
+`cargo build --locked -p velagraph --example innodb_replay_probe` and add
+`--graph-probe target/debug/examples/innodb_replay_probe` to the source probe.
+For this single two-account fixture, a local VelaGraph transaction commits both
+vertex updates and a receipt for the decoded GTID, XID, coordinates and images.
+The consumer exits after commit and before replacing its separate cursor file.
+Redelivery from that file verifies the stored receipt and acknowledges the
+transaction without advancing the local RocksDB sequence. This tests one source
+incarnation, one binlog file and one transaction in one partition. A continuous
+CDC adapter, managed graph certification and multi-partition application remain open.
 
 Three linked missing-capability issues:
 
