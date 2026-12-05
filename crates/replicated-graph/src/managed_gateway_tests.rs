@@ -2066,6 +2066,8 @@ mod submission_timing_tests;
 
 #[path = "managed_gateway_condition_tests.rs"]
 mod condition_tests;
+#[path = "managed_gateway_cutover_tests.rs"]
+mod cutover_tests;
 
 #[path = "managed_gateway_local_tests.rs"]
 mod local_tests;

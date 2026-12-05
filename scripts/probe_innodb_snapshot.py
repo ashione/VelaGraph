@@ -1,0 +1,184 @@
+"""Check a two-page InnoDB snapshot against one real, subsequent binlog transaction."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import tempfile
+import time
+
+import pymysql
+
+
+OLD = ((1, 110), (2, 90))
+NEW = ((1, 85), (2, 115))
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+class ContentMismatch(ValueError):
+    pass
+
+
+def check_contents(rows, expected):
+    if rows != expected:
+        raise ContentMismatch(f"expected {expected}, got {rows}")
+
+
+def connect(socket, user):
+    return pymysql.connect(unix_socket=str(socket), user=user, autocommit=True,
+                           connect_timeout=3, read_timeout=10, write_timeout=10)
+
+
+@contextmanager
+def instance(root, prefix):
+    require(os.geteuid() != 0, "run the disposable source as a non-root user")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    data, socket = root / "data", root / "db.sock"
+    subprocess.run([prefix / "bin/mariadb-install-db", "--no-defaults", "--force",
+                    f"--basedir={prefix}", f"--datadir={data}", "--skip-test-db",
+                    "--auth-root-authentication-method=socket", f"--auth-root-socket-user={user}"],
+                   cwd=root, check=True, timeout=90, stdout=subprocess.DEVNULL)
+    with (root / "server.log").open("w") as log:
+        proc = subprocess.Popen([prefix / "sbin/mariadbd", "--no-defaults",
+                                 f"--basedir={prefix}", f"--datadir={data}",
+                                 f"--socket={socket}", f"--pid-file={root / 'db.pid'}",
+                                 "--skip-networking", "--skip-name-resolve", "--server-id=17",
+                                 f"--log-bin={data / 'probe-bin'}", "--binlog-format=ROW",
+                                 "--binlog-row-image=FULL", f"--tmpdir={root}"],
+                                cwd=root, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 30
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    with connect(socket, user):
+                        break
+                except pymysql.err.OperationalError:
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError((root / "server.log").read_text()[-3000:])
+            yield socket, user, data
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def query(cursor, sql, args=None):
+    cursor.execute(sql, args)
+    return cursor.fetchall()
+
+
+def snapshot_position(cursor):
+    status = dict(query(cursor, "SHOW SESSION STATUS WHERE Variable_name IN "
+                        "('Binlog_snapshot_file','Binlog_snapshot_position')"))
+    return status["Binlog_snapshot_file"], int(status["Binlog_snapshot_position"])
+
+
+def begin_snapshot(cursor):
+    cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+    return snapshot_position(cursor)
+
+
+def master_position(cursor):
+    name, offset, *_ = query(cursor, "SHOW MASTER STATUS")[0]
+    return name, int(offset)
+
+
+def page(cursor, after):
+    return query(cursor, "SELECT id, amount FROM probe.balance WHERE id > %s ORDER BY id LIMIT 1",
+                 (after,))
+
+
+def verify_binlog(prefix, data, cut, end):
+    require(cut[0] == end[0] and cut[1] < end[1], f"unexpected log interval {cut} -> {end}")
+    require(re.fullmatch(r"probe-bin\.[0-9]+", cut[0]), "unexpected local binlog filename")
+    decoded = subprocess.run([prefix / "bin/mariadb-binlog", "--no-defaults",
+                              "--base64-output=DECODE-ROWS", "--verbose",
+                              f"--start-position={cut[1]}", f"--stop-position={end[1]}",
+                              data / cut[0]], capture_output=True, text=True, check=True,
+                             timeout=30).stdout
+    # Limit the grammar to the integer-only two-column table and ROW/FULL image above.
+    rows = [line for line in decoded.splitlines() if line.startswith("###")]
+    expected = []
+    for (key, old), (_, new) in zip(OLD, NEW):
+        expected.extend(["### UPDATE `probe`.`balance`", "### WHERE", f"###   @1={key}",
+                         f"###   @2={old}", "### SET", f"###   @1={key}", f"###   @2={new}"])
+    require(rows == expected, f"unexpected binlog row images: {rows}")
+    groups = re.findall(r"^#.*?\bGTID (\d+-\d+-\d+) trans\b", decoded, re.M)
+    commits = re.findall(r"^#.*?end_log_pos (\d+).*?\bXid = (\d+)", decoded, re.M)
+    require(len(groups) == 1 and len(commits) == 1 and int(commits[0][0]) == end[1],
+            f"expected one transaction ending at {end}, got {groups}, {commits}")
+    return groups[0], commits[0][1]
+
+
+def probe(prefix, socket, user, data):
+    with ExitStack() as stack:
+        def client():
+            return stack.enter_context(stack.enter_context(connect(socket, user)).cursor())
+        writer, pinned, restarted = client(), client(), client()
+        server = query(writer, "SELECT VERSION()")[0][0]
+        writer.execute("CREATE DATABASE probe")
+        writer.execute("CREATE TABLE probe.balance (id INT PRIMARY KEY, amount INT NOT NULL) ENGINE=InnoDB")
+        engine = query(writer, "SELECT ENGINE FROM information_schema.tables "
+                               "WHERE table_schema='probe' AND table_name='balance'")
+        require(engine == (("InnoDB",),), f"unexpected engine {engine}")
+        writer.execute("INSERT INTO probe.balance VALUES (1,110),(2,90)")
+        cut = master_position(writer)
+        require(begin_snapshot(pinned) == cut and begin_snapshot(restarted) == cut,
+                "reader snapshots do not match seed commit")
+        first, bad_first = page(pinned, 0), page(restarted, 0)
+        check_contents(first, OLD[:1])
+        check_contents(bad_first, OLD[:1])
+
+        writer.execute("START TRANSACTION")
+        writer.execute("UPDATE probe.balance SET amount=85 WHERE id=1")
+        writer.execute("UPDATE probe.balance SET amount=115 WHERE id=2")
+        writer.execute("COMMIT")
+        end = master_position(writer)
+        pinned_cut = snapshot_position(pinned)
+        require(pinned_cut == cut and pinned_cut != end, "pinned binlog cut followed the writer")
+        frozen = first + page(pinned, first[-1][0])
+        check_contents(frozen, OLD)
+        require(not page(pinned, 2), "unexpected third row")
+        restarted.execute("COMMIT")
+        require(begin_snapshot(restarted) == end, "fresh reader did not see the writer commit")
+        mixed = bad_first + page(restarted, bad_first[-1][0])
+        check_contents(mixed, (OLD[0], NEW[1]))
+        try:
+            check_contents(mixed, OLD)
+        except ContentMismatch:
+            pass
+        else:
+            raise ValueError("the independent content check accepted a split snapshot")
+        fresh = query(restarted, "SELECT id, amount FROM probe.balance ORDER BY id")
+        check_contents(fresh, NEW)
+        gtid, xid = verify_binlog(prefix, data, cut, end)
+        return dict(server=server, engine="InnoDB", frozen=frozen, rejected_mixed=mixed,
+                    fresh=fresh, snapshot_cut=cut, pinned_cut_after_write=pinned_cut,
+                    writer_commit=end, gtid=gtid, xid=xid)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--basedir", type=Path, default=Path("/usr"),
+                        help="MariaDB installation prefix containing bin/ and sbin/")
+    prefix = parser.parse_args().basedir.resolve()
+    with tempfile.TemporaryDirectory(prefix="vela-innodb-") as directory:
+        with instance(Path(directory), prefix) as (socket, user, data):
+            print(json.dumps(probe(prefix, socket, user, data), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -384,8 +384,11 @@ fn abrupt_process_exit_after_apply_recovers_data_and_cursor() {
     const CHILD_DB: &str = "VELAGRAPH_TEST_PROJECTION_CRASH_DB";
     let ctl = control();
     let mut log = Log::new();
-    log.append(A, 1207, 90, Some(vec![8, 6]));
-    let event = log.next_after(pos(A, 1200)).unwrap().unwrap();
+    let event = Event {
+        previous: 1200,
+        position: pos(A, 1207),
+        changes: vec![row(90, &[8, 6]), RowChange::Remove { id: 91 }],
+    };
     if let Some(db) = std::env::var_os(CHILD_DB) {
         let replica = ReplayReplica::open(std::path::Path::new(&db), false).unwrap();
         replica.apply(&event, &ctl).unwrap();
@@ -397,10 +400,15 @@ fn abrupt_process_exit_after_apply_recovers_data_and_cursor() {
     let db = root.path().join("db");
     let mut builder =
         ReplayBuilder::create(&root.path().join("builder"), &log.cuts, false).unwrap();
+    builder
+        .append(A, &[row(90, &[1]), row(91, &[2])], &ctl)
+        .unwrap();
     for part in [A, B] {
         builder.finish_partition(part).unwrap();
     }
     builder.checkpoint(&db).unwrap();
+    let reference_db = root.path().join("uninterrupted");
+    builder.checkpoint(&reference_db).unwrap();
     drop(builder);
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -412,14 +420,64 @@ fn abrupt_process_exit_after_apply_recovers_data_and_cursor() {
         .unwrap();
     assert_eq!(result.code(), Some(73));
     let restored = ReplayReplica::open(&db, false).unwrap();
+    let reference = ReplayReplica::open(&reference_db, false).unwrap();
+    let assert_view = |replica: &ReplayReplica,
+                       source: &mut Log,
+                       offset,
+                       version,
+                       first: &[u64],
+                       second: Option<&[u64]>| {
+        let ready = replica
+            .admit(source, &ctl)
+            .unwrap()
+            .expect("fully applied source");
+        assert_eq!(
+            ready.queryable_position(A, &ctl).unwrap(),
+            QueryablePosition {
+                applied: pos(A, offset),
+                version
+            }
+        );
+        for (id, expected) in [(90, Some(first)), (91, second)] {
+            let hit = ready.point(A, 2, id, &ctl).unwrap();
+            assert_eq!(
+                (hit.version, hit.ids.as_deref()),
+                (version, expected),
+                "row {id}"
+            );
+        }
+    };
+    assert_view(&reference, &mut log, 1200, 1, &[1], Some(&[2]));
+    reference.apply(&event, &ctl).unwrap();
+    log.entries.push(event.clone());
+
+    // Read before redelivery: retrying first could repair a lost commit.
+    for replica in [&restored, &reference] {
+        assert_view(replica, &mut log, 1207, 2, &[8, 6], None);
+    }
+    // A matching numeric offset from another source is not an acknowledged duplicate.
+    let mut foreign = event.clone();
+    foreign.position.partition.source = [99; 16];
+    assert!(matches!(
+        restored.apply(&foreign, &ctl),
+        Err(velagraph::Error::InvalidTraversal(_))
+    ));
     restored.apply(&event, &ctl).unwrap();
-    assert_eq!(restored.position(A).unwrap(), pos(A, 1207));
-    let read = restored
-        .admit(&mut log, &ctl)
-        .unwrap()
-        .unwrap()
-        .point(A, 2, 90, &ctl)
-        .unwrap();
-    assert_eq!(read.version, 1);
-    assert_eq!(read.ids, Some(vec![8, 6]));
+    assert_view(&restored, &mut log, 1207, 2, &[8, 6], None);
+
+    // Advance to a distinguishable state, then deliver the old event again.
+    // Reapplying it would remove the restored row and overwrite its neighbour.
+    let next = Event {
+        previous: 1207,
+        position: pos(A, 1213),
+        changes: vec![row(90, &[3, 3]), row(91, &[5])],
+    };
+    log.entries.push(next);
+    for replica in [&restored, &reference] {
+        assert!(replica.poll(A, &mut log, &ctl).unwrap());
+    }
+    restored.apply(&event, &ctl).unwrap();
+    for replica in [&restored, &reference] {
+        assert_view(replica, &mut log, 1213, 3, &[3, 3], Some(&[5]));
+    }
 }
