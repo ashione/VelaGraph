@@ -1,12 +1,96 @@
 """Exercise the graph consumer against the disposable source's real log."""
 import json
+from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
+import uuid
 
 
 def check(actual, expected, label):
     if actual != expected:
         raise ValueError(f"{label}: expected {expected}, got {actual}")
+
+
+def projection_handoff(run, work, prefix, data, source, decode):
+    # A fresh fixture/source incarnation owns this binlog filename sequence.
+    incarnation = list(uuid.uuid4().bytes)
+
+    def offset(coord):
+        name, pos = coord
+        match = re.fullmatch(r"probe-bin\.([0-9]{6})", name)
+        if not match or not 4 <= pos < 2**32:
+            raise ValueError(f"unsupported fixture coordinate: {coord}")
+        return (int(match[1]) << 32) | pos
+
+    def coordinate(value):
+        return (f"probe-bin.{value >> 32:06}", value & 0xffffffff)
+
+    def request(op, **fields):
+        return run("projection", dict(source=incarnation, op=op, **fields))
+
+    cut = source["snapshot_cut"]
+    request("build", opening=offset(cut), closing=offset(source["closing_cut"]),
+            count=source["snapshot_count"], rows=source["frozen"])
+    shutil.copytree(work / "projection-checkpoint", work / "projection-replica")
+
+    def read(target, lineage):
+        return json.loads(request("read", target=offset(target), lineage=lineage))
+
+    initial = read(cut, None)
+    lineage = initial["lineage"]
+
+    def verify(state, expected_cut, sql_rows):
+        check(state["ready"], True, "projection admission")
+        check(coordinate(state["applied"]), expected_cut, "published projection cursor")
+        check(state["lineage"], lineage, "physical projection identity")
+        check(state["rows"], [list(row) for row in sql_rows], "projection vs pinned SQL rows")
+
+    verify(initial, cut, source["frozen"])
+
+    def apply(event):
+        request("apply", previous=offset(event["cut"]), end=offset(event["end"]), rows=event["rows"])
+
+    def advance(archive, target):
+        # Each invocation reopens the replica. Seek the binlog from the actual
+        # durable cursor reported by the serving API when admission is pending.
+        pending = read(target, lineage)
+        check(pending["ready"], False, "unapplied source commit")
+        previous = coordinate(pending["applied"])
+        event = decode(prefix, archive, previous, target)
+        apply(event)
+        return event
+
+    end = source["writer_commit"]
+    advance(data, end)
+    first = read(end, lineage)
+    verify(first, end, source["fresh"])
+    check(first["version"], initial["version"] + 1, "one complete first transaction")
+
+    rotated = source["rotated_commit"]
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        archive = Path(directory)
+        shutil.copyfile(data / end[0], archive / end[0])
+        try:
+            advance(archive, rotated)
+        except subprocess.CalledProcessError as error:
+            check(error.cmd[-1], archive / rotated[0], "missing required projection binlog")
+        else:
+            raise ValueError("projection advanced across a missing binlog")
+        check(read(end, lineage), first, "last serving state after retention gap")
+        check(read(rotated, lineage), {"applied": offset(end), "ready": False},
+              "newer projection floor during retention gap")
+
+    event = advance(data, rotated)
+    final = read(rotated, lineage)
+    verify(final, rotated, source["rotated_rows"])
+    check(final["version"], first["version"] + 1, "one complete rotated transaction")
+    apply(event)
+    check(read(rotated, lineage), final, "reopened projection after duplicate delivery")
+    return dict(snapshot=cut, first=end, missing_file_floor=end, final=rotated,
+                lineage=lineage, versions=[state["version"] for state in (initial, first, final)],
+                rows=final["rows"])
 
 
 def replay(binary, root, prefix, data, source, decode):
@@ -125,5 +209,6 @@ def replay(binary, root, prefix, data, source, decode):
     final = inspect()
     run("apply", delivery, 1)
     check((inspect(), cursor()), (final, list(rotated)), "stale first delivery")
-    return dict(first=first, second=second, missing_successor_cursor=list(end),
+    projection = projection_handoff(run, work, prefix, data, source, decode)
+    return dict(first=first, second=second, projection=projection, missing_successor_cursor=list(end),
                 missing_rotate_cursor=list(end))

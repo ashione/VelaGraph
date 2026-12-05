@@ -171,7 +171,8 @@ def probe(prefix, socket, user, data):
         require(engine == (("InnoDB",),), f"unexpected engine {engine}")
         writer.execute("INSERT INTO probe.balance VALUES (1,110),(2,90)")
         cut = master_position(writer)
-        require(begin_snapshot(pinned) == cut and begin_snapshot(restarted) == cut,
+        opening = begin_snapshot(pinned)
+        require(opening == cut and begin_snapshot(restarted) == cut,
                 "reader snapshots do not match seed commit")
         first, bad_first = page(pinned, 0), page(restarted, 0)
         check_contents(first, OLD[:1])
@@ -187,6 +188,9 @@ def probe(prefix, socket, user, data):
         frozen = first + page(pinned, first[-1][0])
         check_contents(frozen, OLD)
         require(not page(pinned, 2), "unexpected third row")
+        seal_count = query(pinned, "SELECT COUNT(*) FROM probe.balance")[0][0]
+        closing = snapshot_position(pinned)
+        require(closing == opening, "scan ended on a different source cut")
         restarted.execute("COMMIT")
         require(begin_snapshot(restarted) == end, "fresh reader did not see the writer commit")
         mixed = bad_first + page(restarted, bad_first[-1][0])
@@ -202,7 +206,8 @@ def probe(prefix, socket, user, data):
         delivery = decode_binlog(prefix, data, cut, end)
         check_contents(delivery['rows'], [[1, 110, 85], [2, 90, 115]])
         return dict(server=server, engine="InnoDB", frozen=frozen, rejected_mixed=mixed,
-                    fresh=fresh, snapshot_cut=cut, pinned_cut_after_write=pinned_cut,
+                    fresh=fresh, snapshot_cut=opening, pinned_cut_after_write=pinned_cut,
+                    closing_cut=closing, snapshot_count=seal_count,
                     writer_commit=end, gtid=delivery["gtid"], xid=delivery["xid"])
 
 
@@ -224,9 +229,9 @@ def rotate_and_commit(socket, user, cut):
         require(len(events) < 32 and len(xids) == 1 and xids[0] <= watermark[1],
                 f"ambiguous rotated commit: {[(row[2], row[4]) for row in events]}")
         end = (watermark[0], xids[0])
-        check_contents(query(writer, "SELECT id, amount FROM probe.balance ORDER BY id"),
-                       ((1, 70), (2, 130)))
-        return end, watermark
+        rows = query(writer, "SELECT id, amount FROM probe.balance ORDER BY id")
+        check_contents(rows, ((1, 70), (2, 130)))
+        return end, watermark, rows
 
 
 def reject_ddl_span(prefix, socket, user, data, cut):
@@ -260,8 +265,8 @@ def main():
             evidence = probe(prefix, socket, user, data)
             if args.graph_probe:
                 from probe_innodb_replay import replay
-                end, watermark = rotate_and_commit(socket, user, evidence["writer_commit"])
-                evidence.update(rotated_commit=end, rotated_watermark=watermark)
+                end, watermark, rows = rotate_and_commit(socket, user, evidence["writer_commit"])
+                evidence.update(rotated_commit=end, rotated_watermark=watermark, rotated_rows=rows)
                 evidence["graph"] = replay(args.graph_probe.resolve(), Path(directory), prefix, data,
                                            evidence, decode_binlog)
                 reject_ddl_span(prefix, socket, user, data, evidence["rotated_commit"])
