@@ -531,3 +531,6 @@ async fn go_client_against_directory_service() -> anyhow::Result<()> {
     anyhow::ensure!(status.success(), "Go directory client exited with {status}");
     Ok(())
 }
+
+#[path = "managed_gateway_directory_refresh_tests.rs"]
+mod refresh;
