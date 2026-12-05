@@ -331,6 +331,62 @@ async fn sealed_set_retry_restores_order_and_positions() {
     }
 }
 #[tokio::test]
+async fn cancelling_during_second_database_keeps_the_set_unpublished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let read = reader(backend.clone(), Limits::default());
+    let plan = roster();
+
+    let original = dir.join("old-input");
+    build(&original, 5);
+    let old = store.upload_set(&original, "old", &plan).await.unwrap();
+    let active = dir.join("active");
+    read.download_set(&old, &plan, &active).await.unwrap();
+    let active = active.join("ready");
+    let (_, serving) = recover(&active, 1, 1);
+    check_rows(&serving, 5, 1);
+
+    let next = dir.join("new-input");
+    build(&next, 17);
+    let receipt = store.upload_set(&next, "next", &plan).await.unwrap();
+    let candidate = dir.join("candidate");
+    let pending = candidate.join(".pending");
+    let public = candidate.join("ready");
+    let (reached, mut waiting) = tokio::sync::mpsc::channel(1);
+    *backend.stall_blob_after.lock().unwrap() = Some((pending.join("beta/db"), reached));
+    {
+        let download = read.download_set(&receipt, &plan, &candidate);
+        tokio::pin!(download);
+        tokio::select! {
+            outcome = &mut download => panic!("restore returned before the second member stalled: {outcome:?}"),
+            signal = tokio::time::timeout(Duration::from_secs(15), waiting.recv()) => {
+                assert_eq!(signal.expect("second database never requested a blob"), Some(()));
+            }
+        }
+        // The first native checkpoint is independently valid. Only the set's
+        // ready directory is a published collection a caller can select.
+        verify_baseline(&pending.join("alpha/db"), &plan["alpha"]).unwrap();
+        assert!(!pending.join("beta/checkpoint.json").try_exists().unwrap());
+        assert!(!public.try_exists().unwrap());
+        check_rows(&serving, 5, 1);
+    } // Drop the caller's download future while the object store is holding the GET.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(15), waiting.recv())
+            .await
+            .expect("cancelled download retained the blob GET"),
+        None
+    );
+    assert!(!public.try_exists().unwrap());
+    let retry = dir.join("retry");
+    read.download_set(&receipt, &plan, &retry).await.unwrap();
+    read_checked(&retry.join("ready"), 17, 0, 1);
+    check_rows(&serving, 5, 1);
+    assert!(!public.try_exists().unwrap());
+}
+
+#[tokio::test]
 async fn incomplete_swapped_or_corrupt_members_never_become_ready() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
