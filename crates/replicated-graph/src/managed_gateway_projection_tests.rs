@@ -325,7 +325,7 @@ async fn check_queued_read() -> anyhow::Result<()> {
         let _ = entered.send(());
         let _ = hold.blocking_recv();
     });
-    running.await?;
+    tokio::time::timeout(listener_budget, running).await??;
     let queued = ObserveRequest {
         timeout_millis: 100,
         ..request.clone()
@@ -343,7 +343,9 @@ async fn check_queued_read() -> anyhow::Result<()> {
     release.send(()).unwrap();
     worker.await?;
 
-    let point = client.observe_point(request.clone()).await?.into_inner();
+    let point = tokio::time::timeout(listener_budget, client.observe_point(request.clone()))
+        .await??
+        .into_inner();
     assert_eq!(point.target, request.target);
     assert_eq!((point.applied_offset, point.partition_version), (41, 1));
     assert_eq!(
