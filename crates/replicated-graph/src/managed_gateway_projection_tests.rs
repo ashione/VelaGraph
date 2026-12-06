@@ -46,11 +46,20 @@ impl ReplaySource for SingleEventLog {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> anyhow::Result<()> {
-    let _gate = TEST_GATE.lock().await;
-    let temp = tempfile::tempdir()?;
-    let path = temp.path();
+fn row(value: u64) -> RowChange {
+    RowChange::Set {
+        id: 0,
+        entries: vec![Entry {
+            id: value,
+            from: 0,
+            to: 10,
+        }],
+    }
+}
+
+async fn test_publication(
+    path: &std::path::Path,
+) -> anyhow::Result<(PublishedProjection, ProjectionCheckpointReader)> {
     let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(30))?;
     let part = Partition {
         source: [19; 16],
@@ -60,14 +69,6 @@ async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> any
     let cut = Position {
         partition: part,
         offset: 41,
-    };
-    let row = |value| RowChange::Set {
-        id: 0,
-        entries: vec![Entry {
-            id: value,
-            from: 0,
-            to: 10,
-        }],
     };
     let mut builder = ReplayBuilder::create(&path.join("build"), &[cut], false)?;
     builder.append(part, &[row(100)], &ctl)?;
@@ -104,6 +105,21 @@ async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> any
         baseline_offset: cut.offset,
     };
     let reader = ProjectionCheckpointReader::new(backend, "test".into(), Limits::default())?;
+    Ok((publication, reader))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> anyhow::Result<()> {
+    let _gate = TEST_GATE.lock().await;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let (publication, reader) = test_publication(path).await?;
+    let target = &publication.target;
+    let cut = Position {
+        partition: target.partition,
+        offset: publication.baseline_offset,
+    };
+    let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(30))?;
     let log = SingleEventLog {
         cut,
         event: Arc::new(Mutex::new(None)),
@@ -145,7 +161,7 @@ async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> any
     let mut slow_client = connect(&slow_service).await?;
     let mut fast_client = connect(&fast_service).await?;
     let req = ObserveRequest {
-        target: Some((&target).into()),
+        target: Some(target.into()),
         minimum_offset: Some(44),
         time: Some(0),
         row_id: Some(0),
@@ -250,6 +266,93 @@ async fn grpc_reads_the_bound_restored_copy_at_its_own_applied_position() -> any
     default_service.shutdown().await;
     fast_service.shutdown().await;
     slow_service.shutdown().await;
+    gateway.shutdown().await;
+    fixture.stop().await;
+    Ok(())
+}
+
+#[test]
+fn queued_projection_read_expires_and_reuses_connection() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?
+        .block_on(check_queued_read())
+}
+
+async fn check_queued_read() -> anyhow::Result<()> {
+    let _gate = TEST_GATE.lock().await;
+    let temp = tempfile::tempdir()?;
+    let (publication, reader) = test_publication(temp.path()).await?;
+    let cut = Position {
+        partition: publication.target.partition,
+        offset: publication.baseline_offset,
+    };
+    let source = SingleEventLog {
+        cut,
+        event: Arc::new(Mutex::new(None)),
+    };
+    let mut restored = publication
+        .restore(&reader, &temp.path().join("replica"), source)
+        .await?;
+    let listener_budget = Duration::from_secs(5);
+    let ctl = ExecutionControl::new(Default::default(), listener_budget)?;
+    let reads = GrpcReadServices {
+        projection: Some(Arc::new(restored.admit(&ctl)?.unwrap())),
+        ..Default::default()
+    };
+    let fixture = Fixture::new().await;
+    let gateway = fixture.gateway().await;
+    let service = gateway
+        .bind_grpc_with_reads("127.0.0.1:0".parse()?, listener_budget, reads)
+        .await?;
+    let (address, connections, _proxy) = counted_gateway_proxy(service.local_addr()).await;
+    let mut client = ProjectionServiceClient::connect(format!("http://{address}")).await?;
+    let request = ObserveRequest {
+        target: Some((&publication.target).into()),
+        minimum_offset: Some(cut.offset),
+        time: Some(0),
+        row_id: Some(0),
+        timeout_millis: 3000,
+    };
+
+    // Occupy the sole blocking worker before submitting the read. Dropping the
+    // release sender also unblocks the worker if the assertion unwinds.
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _ = entered.send(());
+        let _ = hold.blocking_recv();
+    });
+    running.await?;
+    let queued = ObserveRequest {
+        timeout_millis: 100,
+        ..request.clone()
+    };
+    let started = std::time::Instant::now();
+    let status = tokio::time::timeout(listener_budget, client.observe_point(queued))
+        .await?
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        decode_grpc_error_detail(&status)?.reason,
+        public_proto::error_detail::Reason::QueryDeadline as i32
+    );
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    release.send(()).unwrap();
+    worker.await?;
+
+    let point = client.observe_point(request.clone()).await?.into_inner();
+    assert_eq!(point.target, request.target);
+    assert_eq!((point.applied_offset, point.partition_version), (41, 1));
+    assert_eq!(
+        point.outcome,
+        Some(Outcome::Present(ProjectionRow { ids: vec![100] }))
+    );
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    drop(client);
+    service.shutdown().await;
     gateway.shutdown().await;
     fixture.stop().await;
     Ok(())

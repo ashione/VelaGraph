@@ -133,6 +133,7 @@ jobs:
           set -o pipefail
           cases=(
             managed_gateway::tests::projection::grpc_reads_the_bound_restored_copy_at_its_own_applied_position
+            managed_gateway::tests::projection::queued_projection_read_expires_and_reuses_connection
             managed_gateway::tests::local_tests::http_directory::projection_process::receipt_gates_process_listener_and_cold_restart
           )
           cargo test --locked -p replicated-graph --features projection-restore --lib -- --exact "${cases[@]}" | tee "$RUNNER_TEMP/projection-process.log"
