@@ -217,6 +217,13 @@ fn conditions(c: BTreeMap<String, Condition>) -> Result<PropertyConditions> {
         .collect()
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionalVertexPatchDto {
+    vertex: EntityDto,
+    conditions: BTreeMap<String, Condition>,
+    patch: PatchDto,
+}
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum MutationDto {
     CreateVertex {
@@ -243,6 +250,9 @@ enum MutationDto {
         edge: EntityDto,
         conditions: BTreeMap<String, Condition>,
         patch: PatchDto,
+    },
+    PatchVerticesIf {
+        rows: Vec<ConditionalVertexPatchDto>,
     },
     DeleteEdge {
         edge: EntityDto,
@@ -291,6 +301,18 @@ impl MutationDto {
                 edge: edge.domain()?,
                 conditions: conditions(c)?,
                 patch: patch.domain()?,
+            },
+            Self::PatchVerticesIf { rows } => Mutation::PatchVerticesIf {
+                rows: rows
+                    .into_iter()
+                    .map(|r| {
+                        Ok(ConditionalVertexPatch {
+                            vertex: r.vertex.domain()?,
+                            conditions: conditions(r.conditions)?,
+                            patch: r.patch.domain()?,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
             },
             Self::DeleteEdge { edge } => Mutation::DeleteEdge {
                 edge: edge.domain()?,
@@ -1087,6 +1109,7 @@ mod tests {
             json!({"type":"patch_edge","edge":entity,"patch":patch}),
             json!({"type":"patch_vertex_if","vertex":entity,"patch":patch,"conditions":conditions}),
             json!({"type":"patch_edge_if","edge":entity,"patch":patch,"conditions":conditions}),
+            json!({"type":"patch_vertices_if","rows":[{"vertex":entity,"patch":patch,"conditions":conditions}]}),
             json!({"type":"delete_edge","edge":entity}),
             json!({"type":"replace_edge","edge":entity,"replacement":edge}),
         ];
