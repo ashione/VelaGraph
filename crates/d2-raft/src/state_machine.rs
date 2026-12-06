@@ -1874,6 +1874,25 @@ impl StateMachine {
         delete()
     }
 
+    pub(crate) async fn applied_read_voters(
+        &self,
+        expected: LogId<NodeId>,
+    ) -> Option<std::collections::BTreeSet<NodeId>> {
+        let sm = self.state.read().await;
+        let membership = &sm.last_membership;
+        let [voters] = membership.membership().get_joint_config().as_slice() else {
+            return None;
+        };
+        (membership.log_id() == &Some(expected)
+            && sm
+                .last_applied_log
+                .is_some_and(|id| id.index >= expected.index)
+            && !voters.is_empty()
+            && voters.len() <= crate::managed_rpc::MAX_READ_VOTERS
+            && !voters.contains(&0))
+        .then(|| voters.clone())
+    }
+
     pub async fn applied(&self) -> Option<LogId<NodeId>> {
         self.state.read().await.last_applied_log
     }
@@ -3310,6 +3329,33 @@ mod apply_publication_tests {
     use super::*;
     use openraft::CommittedLeaderId;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn read_voters_require_applied_stable_membership_and_exclude_learners(
+    ) -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        let mut sm = Arc::new(StateMachine::default());
+        let stable = BTreeSet::from([1, 2, 3]);
+        let final_voters = BTreeSet::from([1, 2]);
+        for (index, configs, expected) in [
+            (1, vec![stable.clone()], Some(stable.clone())),
+            (2, vec![stable, final_voters.clone()], None),
+            (3, vec![final_voters.clone()], Some(final_voters)),
+        ] {
+            let id = LogId::new(CommittedLeaderId::new(1, 1), index);
+            assert_eq!(sm.applied_read_voters(id).await, None);
+            sm.apply([Entry {
+                log_id: id,
+                payload: EntryPayload::Membership(openraft::Membership::new(
+                    configs,
+                    BTreeSet::from([1, 2, 3, 4]),
+                )),
+            }])
+            .await?;
+            assert_eq!(sm.applied_read_voters(id).await, expected);
+        }
+        Ok(())
+    }
 
     struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
     impl Drop for ReleaseOnDrop {

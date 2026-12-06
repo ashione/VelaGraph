@@ -322,3 +322,23 @@ certified capture across every configured graph-query route. Its context follows
 the existing identity/deadline contract. See [scope, protocol and limits](FIXED_READ_READINESS.md):
 this is not `grpc.health.v1`, general write/restore readiness or a promise about a
 future query.
+
+### Membership checks for new fixed sessions
+
+The loopback `graph-service` config accepts an optional `fixed_read_membership`
+object with two fields, `source` and `alternate`. Each uses the same
+`endpoint` and `identity` fields as the managed coordinator endpoint.
+The alternate identifies a different node in one configured participant group.
+The source must serve the same participant group, target, authority and cohort.
+
+When enabled, gateway startup and each `FixedSessionService.Open` obtain the
+applied stable voter configuration from the pinned source with a Raft quorum
+read. Only configured data endpoints whose node IDs are voters may be tried.
+Snapshot acquisition still checks the complete cohort and requested version.
+An unavailable source, a joint configuration, a stale reply, or conflicting
+voters at one configuration index causes the open to fail. The authority
+endpoint must reach the current leader. Leader discovery is outside this mode.
+Removing a voter does not invalidate pages already materialized by an open
+session. QueryService, readiness, and write routes retain their static bindings.
+Startup still connects the configured graph endpoints used by QueryService and
+readiness. Omitting the option preserves static startup and fixed-session routing.

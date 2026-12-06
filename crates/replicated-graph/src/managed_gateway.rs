@@ -819,6 +819,11 @@ struct Retained {
     result: Mutex<Option<pages::Materialized>>,
     closed: std::sync::atomic::AtomicBool,
 }
+enum SnapshotUse {
+    FixedSession(Option<u64>),
+    WritePreparation,
+}
+
 struct State {
     config: OwnedConfig,
     incarnation: [u8; 16],
@@ -862,7 +867,7 @@ impl State {
     }
     async fn capture(
         &self,
-        version: Option<u64>,
+        purpose: SnapshotUse,
         ttl: Duration,
         end: Instant,
         work: Arc<OwnedSemaphorePermit>,
@@ -874,11 +879,13 @@ impl State {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
         let expires = Instant::now() + ttl;
-        let captured = self
-            .config
-            .capture_at(version, expires, end)
-            .await
-            .map_err(managed_graph::Error::from)?;
+        let captured = match purpose {
+            SnapshotUse::FixedSession(version) => {
+                self.config.capture_at(version, expires, end).await
+            }
+            SnapshotUse::WritePreparation => self.config.acquire_read(None, None, expires).await,
+        }
+        .map_err(managed_graph::Error::from)?;
         if captured.cohort().map_err(managed_graph::Error::from)? != &self.config.binding.cohort {
             return Err(Error::Identity);
         }
@@ -938,7 +945,9 @@ impl State {
                         None => {
                             before_deadline(end)?;
                             let snapshot_span = trace.span(Phase::Snapshot);
-                            let snapshot = self.capture(None, MAX_TTL, end, work.clone()).await?;
+                            let snapshot = self
+                                .capture(SnapshotUse::WritePreparation, MAX_TTL, end, work.clone())
+                                .await?;
                             before_deadline(end)?;
                             drop(snapshot_span);
                             let validation = trace.span(Phase::Validation);
@@ -1015,7 +1024,9 @@ impl State {
                 if ttl.is_zero() || ttl > MAX_TTL {
                     return Err(Error::Protocol);
                 }
-                let session = self.capture(version, ttl, end, work).await?;
+                let session = self
+                    .capture(SnapshotUse::FixedSession(version), ttl, end, work)
+                    .await?;
                 before_deadline(end)?;
                 let descriptor = session.descriptor.clone();
                 let mut sessions = self.sessions.lock().unwrap();
@@ -1359,6 +1370,18 @@ impl Service {
             grpc_local_config(config, routes, deadline, parallelism, member_parallelism).await?;
         Self::start(config, deadline, None).await
     }
+    /// Add a quorum-confirmed voter filter to the materialized FixedSession read path.
+    pub async fn remote_local_queries_grpc_with_fixed_membership(
+        config: RemoteConfig,
+        routes: Vec<LocalGraphRoute>,
+        deadline: Duration,
+        source: Client,
+        alternate: Client,
+    ) -> Result<Self> {
+        let mut config = grpc_local_config(config, routes, deadline, 3, 1).await?;
+        config.install_read_alternate(alternate, Some(source))?;
+        Self::start(config, deadline, None).await
+    }
     async fn start(
         config: OwnedConfig,
         deadline: Duration,
@@ -1382,20 +1405,35 @@ impl Service {
             readiness: Arc::new(Semaphore::new(1)),
         });
         // Validate live identities and persistent zero baseline before accepting.
-        tokio::time::timeout(
-            deadline,
-            state.config.graph().snapshot(
-                Some(0),
-                ReadLimit {
-                    rows: 10000,
-                    bytes: SNAPSHOT_CHARGE / 2,
-                    operations: 100000,
-                },
-                MAX_TTL,
-            ),
-        )
-        .await
-        .map_err(|_| Error::Unknown)??;
+        if state
+            .config
+            .alternate_read
+            .as_ref()
+            .is_some_and(|alt| alt.has_membership())
+        {
+            let now = Instant::now();
+            let captured = state
+                .config
+                .capture_at(Some(0), now + MAX_TTL, now + deadline)
+                .await
+                .map_err(managed_graph::Error::from)?;
+            GraphSnapshot::from_session(captured)?;
+        } else {
+            tokio::time::timeout(
+                deadline,
+                state.config.graph().snapshot(
+                    Some(0),
+                    ReadLimit {
+                        rows: 10000,
+                        bytes: SNAPSHOT_CHARGE / 2,
+                        operations: 100000,
+                    },
+                    MAX_TTL,
+                ),
+            )
+            .await
+            .map_err(|_| Error::Unknown)??;
+        }
         let (stop, mut stopped) = watch::channel(false);
         let worker = state.clone();
         let task = tokio::spawn(async move {

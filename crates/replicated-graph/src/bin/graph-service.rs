@@ -118,6 +118,13 @@ struct ServiceConfig {
     binding: Binding,
     coordinator: Endpoint,
     members: Vec<MemberEndpoint>,
+    fixed_read_membership: Option<FixedReadMembership>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixedReadMembership {
+    source: Endpoint,
+    alternate: Endpoint,
 }
 fn read_config(path: &Path) -> anyhow::Result<ServiceConfig> {
     let mut bytes = Vec::new();
@@ -131,7 +138,9 @@ fn read_config(path: &Path) -> anyhow::Result<ServiceConfig> {
     let config: ServiceConfig =
         serde_json::from_slice(&bytes).context("invalid service configuration")?;
     anyhow::ensure!(
-        config.coordinator.endpoint.ip().is_loopback()
+        config.fixed_read_membership.as_ref().is_none_or(
+            |m| m.source.endpoint.ip().is_loopback() && m.alternate.endpoint.ip().is_loopback()
+        ) && config.coordinator.endpoint.ip().is_loopback()
             && config
                 .members
                 .iter()
@@ -185,10 +194,22 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
     let options = options(std::env::args().skip(1))?;
     let deadline = Duration::from_millis(options.timeout_ms);
-    let (config, routes) = read_config(Path::new(&options.config))?.routes(deadline)?;
-    let gateway = Service::remote_local_queries_grpc(config, routes, deadline, 3, 1)
+    let mut config = read_config(Path::new(&options.config))?;
+    let membership = config.fixed_read_membership.take();
+    let (config, routes) = config.routes(deadline)?;
+    let gateway = if let Some(m) = membership {
+        Service::remote_local_queries_grpc_with_fixed_membership(
+            config,
+            routes,
+            deadline,
+            Client::new_grpc(m.source.endpoint, m.source.identity, deadline)?,
+            Client::new_grpc(m.alternate.endpoint, m.alternate.identity, deadline)?,
+        )
         .await
-        .context("managed cohort validation failed; not serving")?;
+    } else {
+        Service::remote_local_queries_grpc(config, routes, deadline, 3, 1).await
+    }
+    .context("managed cohort validation failed; not serving")?;
     let bound_http = if options.allow_insecure_network {
         gateway
             .bind_http_trusted_network(options.http, deadline)

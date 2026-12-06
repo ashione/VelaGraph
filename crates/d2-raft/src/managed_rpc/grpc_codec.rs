@@ -1242,6 +1242,7 @@ impl From<Operation> for pb::Operation {
                     limit: Some(limit.into()),
                     proof: Some(proof.into()),
                 }),
+                Operation::ReadVoters { target } => Kind::ReadVoters(target.into()),
                 Operation::Visibility { target } => Kind::Visibility(target.into()),
                 Operation::PrepareRetained(v) => Kind::PrepareRetained((*v).into()),
             }),
@@ -1333,6 +1334,9 @@ impl TryFrom<pb::Operation> for Operation {
                 limit: required(v.limit)?.try_into()?,
                 proof: required(v.proof)?.try_into()?,
             },
+            Kind::ReadVoters(target) => Operation::ReadVoters {
+                target: target.try_into()?,
+            },
             Kind::Visibility(target) => Operation::Visibility {
                 target: target.try_into()?,
             },
@@ -1353,6 +1357,10 @@ impl From<Value> for pb::Value {
                 Value::HistorySynced(v) => Kind::HistorySynced(v.into()),
                 Value::Request(v) => Kind::Request(v.into()),
                 Value::Journal(v) => Kind::Journal(v.into()),
+                Value::ReadVoters(index, voters) => Kind::ReadVoters(pb::ReadVoters {
+                    membership_index: Some(index),
+                    voters: voters.into_iter().collect(),
+                }),
                 Value::Visibility(v, generation) => Kind::Visibility((v, generation).into()),
                 Value::Status(v) => Kind::Status(v.into()),
                 Value::Summary(v) => Kind::Summary(v.into()),
@@ -1381,6 +1389,17 @@ impl TryFrom<pb::Value> for Value {
             Kind::HistorySynced(v) => Value::HistorySynced(v.try_into()?),
             Kind::Request(v) => Value::Request(v.try_into()?),
             Kind::Journal(v) => Value::Journal(v.try_into()?),
+            Kind::ReadVoters(v) => {
+                let index = required(v.membership_index)?;
+                if v.voters.is_empty()
+                    || v.voters.len() > MAX_READ_VOTERS
+                    || v.voters[0] == 0
+                    || v.voters.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::Protocol);
+                }
+                Value::ReadVoters(index, v.voters.into_iter().collect())
+            }
             Kind::Visibility(v) => {
                 let (info, generation) = v.try_into()?;
                 Value::Visibility(info, generation)
@@ -1647,6 +1666,9 @@ mod tests {
                     decision: Decision::Abort,
                 },
             },
+            Operation::ReadVoters {
+                target: target.clone(),
+            },
             Operation::Visibility {
                 target: target.clone(),
             },
@@ -1676,11 +1698,45 @@ mod tests {
                 proof,
             },
         ];
-        assert_eq!(operations.len(), 18);
+        assert_eq!(operations.len(), 19);
         for operation in operations {
             assert_request(operation);
         }
     }
+    #[test]
+    fn certified_voters_require_a_bounded_ordered_set_and_an_explicit_log_index() {
+        assert_reply(Value::ReadVoters(0, BTreeSet::from([1, 3])));
+        // Both protobuf encodings debit the same limit before Prost allocates.
+        let mut encoded = pb::ReadVoters {
+            membership_index: Some(0),
+            voters: (1..=MAX_READ_VOTERS as u64).collect(),
+        }
+        .encode_to_vec();
+        let mut budget = MAX_FRAME_BYTES;
+        bounded::check_nested("ReadVoters", &encoded, &mut budget).unwrap();
+        encoded.extend([0x10, 65]);
+        assert_eq!(
+            bounded::check_nested("ReadVoters", &encoded, &mut budget),
+            Err(Error::Capacity)
+        );
+        for (index, voters) in [
+            (None, vec![1]),
+            (Some(0), vec![]),
+            (Some(1), vec![0, 1]),
+            (Some(2), vec![1, 1]),
+            (Some(3), vec![2, 1]),
+            (Some(4), (1..=(MAX_READ_VOTERS as u64 + 1)).collect()),
+        ] {
+            let value = pb::Value {
+                kind: Some(pb::value::Kind::ReadVoters(pb::ReadVoters {
+                    membership_index: index,
+                    voters,
+                })),
+            };
+            assert!(Value::try_from(value).is_err());
+        }
+    }
+
     #[test]
     fn read_hint_wire_generation_is_optional_and_validated_as_a_pair() {
         let id = identity(&journal());

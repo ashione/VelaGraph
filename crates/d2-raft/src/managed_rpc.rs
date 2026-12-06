@@ -41,6 +41,7 @@ pub use read_hint::{LeaderGeneration, ReadEligibility, ReadObservation};
 /// Protobuf message limit, enforced before allocation and encoding.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 6;
+pub(crate) const MAX_READ_VOTERS: usize = 64;
 const CONCURRENCY: usize = 4;
 /// Additional admitted calls beyond the four allocated active permits.
 /// All clients share eight total admission tickets; FIFO reservations count
@@ -202,6 +203,9 @@ enum Operation {
     Visibility {
         target: Target,
     },
+    ReadVoters {
+        target: Target,
+    },
     Prepare {
         authority: Authority,
         participant: Participant,
@@ -319,6 +323,7 @@ impl Operation {
             | Self::Terminal { .. }
             | Self::Journal { .. }
             | Self::Visibility { .. }
+            | Self::ReadVoters { .. }
             | Self::Prefix { .. }
             | Self::Read { .. } => true,
         };
@@ -342,6 +347,7 @@ impl Operation {
             Self::Journal { .. } => 1,
             Self::Command { .. } => 2,
             Self::Visibility { .. } => 3,
+            Self::ReadVoters { .. } => 19,
             Self::Prepare { .. } => 4,
             Self::Advance { .. } => 5,
             Self::Prefix { .. } => 6,
@@ -374,6 +380,7 @@ enum Value {
     Journal(Journal),
     Unit,
     Visibility(VisibilityInfo, Option<LeaderGeneration>),
+    ReadVoters(u64, BTreeSet<u64>),
     Status(Status),
     Prefix(u64),
     Summary(CoordinatorSummary),
@@ -658,6 +665,23 @@ impl Client {
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
+    /// Read the applied stable voter configuration from this pinned participant leader.
+    /// A valid configuration can start at log index zero. Learners are excluded.
+    pub async fn certified_read_voters(&self) -> Result<(u64, BTreeSet<u64>), Error> {
+        let op = Operation::ReadVoters {
+            target: self.identity.target.clone(),
+        };
+        match self
+            .call_at(op, tokio::time::Instant::now() + self.timeout)
+            .await?
+        {
+            Value::ReadVoters(index, voters) if voters.contains(&self.identity.node) => {
+                Ok((index, voters))
+            }
+            _ => Err(Error::Protocol),
+        }
+    }
+
     #[cfg(test)]
     async fn call(&self, operation: Operation) -> Result<Value, Error> {
         self.call_at(operation, tokio::time::Instant::now() + self.timeout)
@@ -744,7 +768,9 @@ impl Client {
                     && self.identity.authority == *authority
                     && self.identity.target.epoch == *epoch
             }
-            Operation::Visibility { target } => participant(target),
+            Operation::Visibility { target } | Operation::ReadVoters { target } => {
+                participant(target)
+            }
             Operation::PrepareRetained(prepare) => {
                 let descriptor = &prepare.participant;
                 participant(&Target {
@@ -2116,7 +2142,7 @@ async fn execute(
     deadline: tokio::time::Instant,
 ) -> Result<Value, Error> {
     let before = match (&op, pinned) {
-        (Operation::Visibility { .. }, Some(id)) => {
+        (Operation::Visibility { .. } | Operation::ReadVoters { .. }, Some(id)) => {
             read_hint::leader_generation(&node.raft, id.node, incarnation)
         }
         _ => None,
@@ -2432,6 +2458,26 @@ async fn execute(
                 D1Result::Coordinator { .. } => Ok(Value::Unit),
                 _ => Err(Error::Protocol),
             }
+        }
+        Operation::ReadVoters { target } => {
+            let id = pinned.ok_or(Error::Identity)?;
+            let generation = before.ok_or(Error::Unavailable)?;
+            visibility(node, &target, Some(id)).await?;
+            let membership_id = (*node.raft.metrics().borrow().membership_config.log_id())
+                .ok_or(Error::Unavailable)?;
+            let voters = node
+                .state_machine
+                .applied_read_voters(membership_id)
+                .await
+                .ok_or(Error::Unavailable)?;
+            if !voters.contains(&id.node)
+                || read_hint::leader_generation(&node.raft, id.node, incarnation)
+                    != Some(generation)
+                || node.raft.metrics().borrow().membership_config.log_id() != &Some(membership_id)
+            {
+                return Err(Error::Unavailable);
+            }
+            Ok(Value::ReadVoters(membership_id.index, voters))
         }
         Operation::Visibility { target } => {
             let info = visibility(node, &target, pinned).await?;

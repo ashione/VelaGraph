@@ -36,4 +36,3 @@ import pathlib,sys
 p=pathlib.Path(sys.argv[1]);s=p.read_text();assert s.count("tonic_prost::ProstCodec::default()") == 6
 p.write_text(s.replace("tonic_prost::ProstCodec::default()", "crate::raft_grpc::bounded::BoundedCodec::default()"))
 PYCODE
-rustfmt --edition 2021 "$root/crates/d2-raft/src/raft_grpc/raft_proto.rs" "$root/crates/d2-raft/src/raft_grpc/scan_schema.rs"
