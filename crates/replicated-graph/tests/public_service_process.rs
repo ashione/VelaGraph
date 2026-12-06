@@ -2,6 +2,9 @@
 //! process and this HTTP client. Not multi-host or global recovery evidence.
 include!("support/public_service_fixture.rs");
 
+#[path = "public_service_process/vertex_batch.rs"]
+mod vertex_batch;
+
 async fn verify_fixed_session_after_delete(
     client: &mut pb::fixed_session_service_client::FixedSessionServiceClient<
         tonic::transport::Channel,
