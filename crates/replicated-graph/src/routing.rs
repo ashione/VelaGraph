@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub mod directory;
+pub mod projection;
 
 /// Shared limits across all clones, groups, candidates, and retained sessions.
 pub const MAX_OPERATIONS: usize = 32;

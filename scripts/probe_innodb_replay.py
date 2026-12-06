@@ -106,7 +106,7 @@ def projection_handoff(run, work, prefix, data, source, decode):
     apply(event)
     check(read(rotated, lineage), final, "reopened projection after duplicate delivery")
     return dict(snapshot=cut, first=end, missing_file_floor=end, final=rotated,
-                lineage=lineage, versions=[state["version"] for state in (initial, first, final)],
+                source=incarnation, lineage=lineage, versions=[state["version"] for state in (initial, first, final)],
                 rows=final["rows"])
 
 

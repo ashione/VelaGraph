@@ -13,7 +13,7 @@ use std::{collections::HashSet, path::Path, sync::Mutex};
 const FORMAT: &[u8] = b"graph/ordered-projection/format";
 const MAX_CHANGES: usize = 256;
 const MAX_BATCH_ENTRIES: usize = 16_384;
-const MAX_ROW_ENTRIES: usize = 4096;
+pub const MAX_ROW_ENTRIES: usize = 4096;
 
 /// The two independent version sequences within a pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

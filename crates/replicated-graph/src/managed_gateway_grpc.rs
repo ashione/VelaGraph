@@ -555,7 +555,7 @@ pub(super) async fn bind(
     mut gateway_stop: watch::Receiver<bool>,
     bind: SocketAddr,
     deadline: Duration,
-    directory: Option<Arc<GraphDirectory>>,
+    reads: GrpcReadServices,
 ) -> Result<GrpcService> {
     if !bind.ip().is_loopback() || *gateway_stop.borrow() {
         return Err(Error::Rejected);
@@ -614,10 +614,20 @@ pub(super) async fn bind(
         let graph = GraphServiceServer::new(handler.clone())
             .max_decoding_message_size(MAX_REQUEST_BYTES)
             .max_encoding_message_size(MAX_RESPONSE_BYTES);
-        let directory = directory.map(|directory| Admitted {
+        let directory = reads.directory.map(|directory| Admitted {
             inner: DirectoryServiceServer::new(DirectoryHandler(directory))
                 .max_decoding_message_size(MAX_REQUEST_BYTES)
                 .max_encoding_message_size(MAX_RESPONSE_BYTES),
+            drain: draining.clone(),
+            state: state.clone(),
+            deadline,
+        });
+        let projection = reads.projection.map(|binding| Admitted {
+            inner: projection_proto::projection_service_server::ProjectionServiceServer::new(
+                projection::Handler(binding),
+            )
+            .max_decoding_message_size(MAX_REQUEST_BYTES)
+            .max_encoding_message_size(MAX_RESPONSE_BYTES),
             drain: draining.clone(),
             state: state.clone(),
             deadline,
@@ -678,6 +688,7 @@ pub(super) async fn bind(
                 deadline,
             })
             .add_optional_service(directory)
+            .add_optional_service(projection)
             .add_service(Admitted {
                 drain: draining.clone(),
                 inner: queries,
@@ -913,3 +924,6 @@ impl GraphService for Handler {
         Ok(response)
     }
 }
+
+#[path = "managed_gateway_grpc_projection.rs"]
+mod projection;

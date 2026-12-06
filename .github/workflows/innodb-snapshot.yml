@@ -4,6 +4,18 @@ on:
     paths:
       - 'scripts/probe_innodb_snapshot.py'
       - 'scripts/probe_innodb_replay.py'
+      - 'scripts/probe_innodb_managed.py'
+      - 'scripts/test_probe_innodb_managed.py'
+      - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
+      - 'crates/replicated-graph/src/routing/projection.rs'
+      - 'crates/replicated-graph/src/routing/projection/**'
+      - 'crates/replicated-graph/src/managed_gateway.rs'
+      - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
+      - 'crates/replicated-graph/src/managed_gateway_public_bounded.rs'
+      - 'crates/replicated-graph/proto/projection.proto'
+      - 'crates/checkpoint-object-store/src/**'
+      - 'src/ordered_projection.rs'
       - 'examples/innodb_replay_probe.rs'
       - 'examples/innodb_replay_probe/**'
       - 'src/ordered_projection/replay.rs'
@@ -14,6 +26,18 @@ on:
     paths:
       - 'scripts/probe_innodb_snapshot.py'
       - 'scripts/probe_innodb_replay.py'
+      - 'scripts/probe_innodb_managed.py'
+      - 'scripts/test_probe_innodb_managed.py'
+      - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
+      - 'crates/replicated-graph/src/routing/projection.rs'
+      - 'crates/replicated-graph/src/routing/projection/**'
+      - 'crates/replicated-graph/src/managed_gateway.rs'
+      - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
+      - 'crates/replicated-graph/src/managed_gateway_public_bounded.rs'
+      - 'crates/replicated-graph/proto/projection.proto'
+      - 'crates/checkpoint-object-store/src/**'
+      - 'src/ordered_projection.rs'
       - 'examples/innodb_replay_probe.rs'
       - 'examples/innodb_replay_probe/**'
       - 'src/ordered_projection/replay.rs'
@@ -25,9 +49,10 @@ permissions:
 jobs:
   source-boundary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
@@ -40,22 +65,47 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libclang-18-dev
           export LIBCLANG_PATH=/usr/lib/llvm-18/lib
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
           test -r "$LIBCLANG_PATH/libclang.so"
           cargo build --locked -p velagraph --example innodb_replay_probe
       - name: Prepare MariaDB tools for the disposable local instance
         run: |
-          docker build -t vela-innodb-probe - <<'DOCKERFILE'
+          docker build --build-arg FIXTURE_UID="$(id -u)" -t vela-innodb-probe - <<'DOCKERFILE'
           FROM debian:trixie-slim
+          ARG FIXTURE_UID
           RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d \
            && apt-get update \
            && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server mariadb-client python3-pymysql \
-           && useradd --create-home fixture
+           && useradd --uid "$FIXTURE_UID" --create-home fixture
           USER fixture
           DOCKERFILE
       - name: Verify the source cut and graph replay across consumer death
         run: |
+          export VELA_INNODB_IMPORT="$RUNNER_TEMP/vela-innodb-input"
+          mkdir "$VELA_INNODB_IMPORT"
           docker run --rm --network none \
-            --mount "type=bind,src=$PWD/scripts/probe_innodb_snapshot.py,dst=/probe.py,readonly" \
-            --mount "type=bind,src=$PWD/scripts/probe_innodb_replay.py,dst=/probe_innodb_replay.py,readonly" \
+            --mount "type=bind,src=$PWD/scripts,dst=/scripts,readonly" \
+            vela-innodb-probe python3 /scripts/test_probe_innodb_managed.py
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/scripts,dst=/scripts,readonly" \
+            --mount "type=bind,src=$VELA_INNODB_IMPORT,dst=/out" \
             --mount "type=bind,src=$PWD/target/debug/examples/innodb_replay_probe,dst=/graph-consumer,readonly" \
-            vela-innodb-probe python3 /probe.py --graph-probe /graph-consumer
+            vela-innodb-probe python3 /scripts/probe_innodb_snapshot.py --graph-probe /graph-consumer --managed-archive /out/archive
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/scripts,dst=/scripts,readonly" \
+            --mount "type=bind,src=$VELA_INNODB_IMPORT,dst=/out" \
+            vela-innodb-probe python3 /scripts/probe_innodb_managed.py /out/archive /out/import.json
+      - name: Read both archived transactions from the managed process
+        run: |
+          set -o pipefail
+          export VELA_INNODB_IMPORT="$RUNNER_TEMP/vela-innodb-input"
+          test_name=managed_gateway::tests::local_tests::http_directory::projection_process::innodb::managed_source_archive
+          cargo test --locked -p replicated-graph --features projection-restore --lib "$test_name" -- --exact --ignored --nocapture 2>&1 | tee "$VELA_INNODB_IMPORT/grpc.log"
+          grep -F "test result: ok. 1 passed; 0 failed" "$VELA_INNODB_IMPORT/grpc.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: disposable-innodb-managed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vela-innodb-input/
+          if-no-files-found: warn
+          retention-days: 3

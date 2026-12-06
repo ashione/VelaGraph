@@ -1,0 +1,35 @@
+syntax = "proto3";
+package velagraph.projection.v1;
+
+// Optional read-only service on a managed listener with one host-admitted replica.
+service ProjectionService {
+  rpc ObservePoint(ObserveRequest) returns (ObserveResponse);
+}
+enum View { VIEW_UNSPECIFIED = 0; FIRST = 1; SECOND = 2; }
+message Target {
+  uint64 graph_id = 1;
+  uint64 generation = 2;
+  bytes lineage = 3;
+  bytes source = 4; // 16-byte source incarnation
+  optional uint64 pair = 5;
+  View view = 6;
+}
+message ObserveRequest {
+  Target target = 1;
+  optional uint64 minimum_offset = 2;
+  optional sint64 time = 3;
+  optional uint64 row_id = 4;
+  uint64 timeout_millis = 5;
+}
+message Empty {}
+message ProjectionRow { repeated uint64 ids = 1 [packed=false]; }
+message ObserveResponse {
+  Target target = 1;
+  uint64 applied_offset = 2;
+  uint64 partition_version = 3;
+  oneof outcome {
+    Empty pending = 4;
+    Empty missing = 5;
+    ProjectionRow present = 6;
+  }
+}

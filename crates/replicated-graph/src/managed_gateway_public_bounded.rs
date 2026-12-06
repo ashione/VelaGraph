@@ -89,6 +89,10 @@ pub enum Schema {
     GraphTraversal,
     GraphStep,
     GraphHop,
+    ProjectionRequest,
+    ProjectionResponse,
+    ProjectionTarget,
+    ProjectionRow,
     DirectoryVertexRequest,
     DirectoryVertexResponse,
     ReadinessRequest,
@@ -158,7 +162,7 @@ pub enum Schema {
 #[derive(Clone, Copy)]
 enum Kind {
     Var(u64),
-    VertexIds,
+    Ids,
     Fixed64,
     Bytes,
     Message(Schema),
@@ -197,11 +201,22 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::GraphExecuteResponse, 2) => (K::Message(S::QueryData), false, false),
         (S::GraphExecuteResponse, 31) => (K::Message(S::CallIdentity), false, false),
         (S::GraphTraversal, 1 | 2) => (K::Var(u32::MAX.into()), false, false),
-        (S::GraphTraversal, 3) => (K::VertexIds, true, false),
+        (S::GraphTraversal, 3) => (K::Ids, true, false),
         (S::GraphTraversal, 4) => (K::Message(S::GraphStep), true, false),
         (S::GraphStep, 1 | 2) => (K::Message(S::GraphHop), false, true),
         (S::GraphStep, 3 | 4) => (K::Message(S::Empty), false, true),
         (S::GraphHop, 1) => (K::Bytes, false, false),
+        (S::ProjectionRequest | S::ProjectionResponse, 1) => {
+            (K::Message(S::ProjectionTarget), false, false)
+        }
+        (S::ProjectionRequest, 2..=5)
+        | (S::ProjectionResponse, 2 | 3)
+        | (S::ProjectionTarget, 1 | 2 | 5) => (K::Var(u64::MAX), false, false),
+        (S::ProjectionTarget, 3 | 4) => (K::Bytes, false, false),
+        (S::ProjectionTarget, 6) => (K::Var(2), false, false),
+        (S::ProjectionResponse, 4 | 5) => (K::Message(S::Empty), false, true),
+        (S::ProjectionResponse, 6) => (K::Message(S::ProjectionRow), false, true),
+        (S::ProjectionRow, 1) => (K::Ids, true, false),
         (S::DirectoryVertexRequest | S::DirectoryVertexResponse, 1..=3) => {
             (K::Var(u64::MAX), false, false)
         }
@@ -415,7 +430,7 @@ fn delimited_end(bytes: &[u8], at: &mut usize) -> Result<usize, Status> {
         .filter(|end| *end <= bytes.len())
         .ok_or_else(bad)
 }
-fn scan_vertex_id(bytes: &[u8], at: &mut usize, remaining: &mut usize) -> Result<(), Status> {
+fn scan_id(bytes: &[u8], at: &mut usize, remaining: &mut usize) -> Result<(), Status> {
     *remaining = remaining.checked_sub(1).ok_or_else(limit)?;
     var(bytes, at).map(|_| ())
 }
@@ -430,7 +445,11 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
     let mut job_phase = 0;
     let mut members = 0usize;
     let mut batch_rows = 0usize;
-    let mut remaining_ids = 32;
+    let mut remaining_ids = if matches!(schema, Schema::ProjectionRow) {
+        velagraph::ordered_projection::MAX_ROW_ENTRIES
+    } else {
+        32
+    };
     let mut steps = 0usize;
     while at < bytes.len() {
         budget.fields = budget.fields.checked_sub(1).ok_or_else(limit)?;
@@ -468,14 +487,14 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
             oneof = true;
         }
         match field.kind {
-            Kind::VertexIds => {
+            Kind::Ids => {
                 // All occurrences share one element budget, including mixed encodings.
                 match wire {
-                    0 => scan_vertex_id(bytes, &mut at, &mut remaining_ids)?,
+                    0 => scan_id(bytes, &mut at, &mut remaining_ids)?,
                     2 => {
                         let end = delimited_end(bytes, &mut at)?;
                         while at < end {
-                            scan_vertex_id(&bytes[..end], &mut at, &mut remaining_ids)?;
+                            scan_id(&bytes[..end], &mut at, &mut remaining_ids)?;
                         }
                     }
                     _ => return Err(bad()),
@@ -514,7 +533,8 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
                     return Err(limit());
                 }
                 let exact_width = match (schema, tag) {
-                    (Schema::CallIdentity, 1)
+                    (Schema::ProjectionTarget, 4)
+                    | (Schema::CallIdentity, 1)
                     | (Schema::Binding, 2)
                     | (Schema::BindingMember, 3)
                     | (Schema::JobHandle, 1)
@@ -543,6 +563,10 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
         }
     }
     let required = match schema {
+        Schema::ProjectionTarget => 0b111_1110,
+        Schema::ProjectionRequest => 0b11_1110,
+        Schema::ProjectionResponse => 1 << 1,
+
         Schema::RpcStatus => (1 << 1) | (1 << 2) | (1 << 3),
         Schema::RpcAny => (1 << 1) | (1 << 2),
         Schema::ErrorDetail => 1 << 1,
@@ -585,6 +609,7 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
             | Schema::QualifiedElement
             | Schema::Row
             | Schema::WriteResponse
+            | Schema::ProjectionResponse
     ) && !oneof
     {
         return Err(bad());
@@ -630,6 +655,22 @@ message!(FixedPageResponse, false);
 message!(FixedCloseResponse, false);
 message!(GraphExecuteRequest, true);
 message!(GraphExecuteResponse, false);
+impl BoundedMessage for crate::managed_gateway::projection_proto::ObserveRequest {
+    fn schema() -> Schema {
+        Schema::ProjectionRequest
+    }
+    fn request() -> bool {
+        true
+    }
+}
+impl BoundedMessage for crate::managed_gateway::projection_proto::ObserveResponse {
+    fn schema() -> Schema {
+        Schema::ProjectionResponse
+    }
+    fn request() -> bool {
+        false
+    }
+}
 message!(DirectoryVertexRequest, true);
 message!(DirectoryVertexResponse, false);
 message!(ReadinessRequest, true);
@@ -695,6 +736,32 @@ mod tests {
             assert_eq!(DECODES.with(|n| n.get()), before);
         }
     }
+    #[test]
+    fn projection_row_limit_is_shared_across_packed_and_unpacked_ids() {
+        use velagraph::ordered_projection::MAX_ROW_ENTRIES;
+        let mut row = vec![0x0a];
+        prost::encoding::encode_varint((MAX_ROW_ENTRIES - 1) as u64, &mut row);
+        row.resize(row.len() + MAX_ROW_ENTRIES - 1, 0);
+        row.extend([0x08, 1]);
+        let check = |bytes: &[u8]| {
+            scan(
+                Schema::ProjectionRow,
+                bytes,
+                0,
+                &mut Budget {
+                    fields: 8,
+                    messages: 1,
+                },
+            )
+        };
+        check(&row).unwrap();
+        row.extend([0x08, 2]);
+        assert_eq!(
+            check(&row).unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
+    }
+
     #[test]
     fn directory_request_rejects_ambiguous_ids_before_decode() {
         for mut bytes in [&[0x08, 1, 0x08, 2][..], &[0x10, 0, 0x10, 1], &[0x20, 1]] {

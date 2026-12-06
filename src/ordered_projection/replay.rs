@@ -41,6 +41,21 @@ pub struct Position {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionLineage(Vec<u8>);
 
+impl ProjectionLineage {
+    /// Opaque build identity for equality checks across a transport boundary.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn from_db(db: &DB) -> Result<Self> {
+        let identity = db.get_db_identity()?;
+        if identity.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(Self(identity))
+    }
+}
+
 /// Source position and queryable partition version observed on one serving snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct QueryablePosition {
@@ -146,6 +161,11 @@ impl ReplayBuilder {
         })
     }
 
+    /// Pin the physical build for the host's publication record before distributing copies.
+    pub fn lineage(&self) -> Result<ProjectionLineage> {
+        ProjectionLineage::from_db(&self.store.db)
+    }
+
     /// Publish one bounded full-build batch from the frozen input.
     pub fn append(
         &mut self,
@@ -202,14 +222,11 @@ impl ReplayReplica {
         let store = ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, false)?;
         let cuts = read_catalog(&store.db)?;
         let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
-        let identity = store.db.get_db_identity()?;
-        if identity.is_empty() {
-            return Err(corrupt());
-        }
+        let lineage = ProjectionLineage::from_db(&store.db)?;
         Ok(Self {
             store,
             cuts,
-            lineage: ProjectionLineage(identity),
+            lineage,
             observed,
             next_partition: AtomicUsize::new(0),
         })
@@ -339,6 +356,20 @@ impl ReplayReplica {
         self.admit(source, control)
     }
 
+    /// Keep the admitted replica alive when handing reads to a service worker.
+    /// Hosts must withdraw the handle on demotion, as for borrowed read admission.
+    pub fn admit_owned(
+        self: &Arc<Self>,
+        source: &mut impl ReplaySource,
+        control: &ExecutionControl,
+    ) -> Result<Option<OwnedServingProjection>> {
+        Ok(self
+            .admit(source, control)?
+            .map(|_| OwnedServingProjection {
+                replica: Arc::clone(self),
+            }))
+    }
+
     /// Gate reads on a fresh sample of every partition. Errors, missing partitions and a
     /// different source incarnation fail closed. A later sample cannot retract a watermark
     /// already observed on this open replica, including when the replica is still behind it.
@@ -393,6 +424,19 @@ pub struct PointObservation {
     pub position: QueryablePosition,
     /// None while the requested offset is pending. A covered missing row has PointRead::ids == None.
     pub row: Option<PointRead>,
+}
+
+/// An owned read admission for one open replica at the sampled barrier.
+pub struct OwnedServingProjection {
+    replica: Arc<ReplayReplica>,
+}
+
+impl OwnedServingProjection {
+    pub fn serving(&self) -> ServingProjection<'_> {
+        ServingProjection {
+            replica: &self.replica,
+        }
+    }
 }
 
 /// Read admission at the sampled barrier. Continue polling after admission; hosts should
