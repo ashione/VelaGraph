@@ -6,6 +6,16 @@ on:
       - 'src/ordered_projection/replay.rs'
       - 'crates/d2-raft/**'
       - 'crates/replicated-graph/src/remote_prefix_generation_tests.rs'
+      - 'crates/replicated-graph/Cargo.toml'
+      - 'crates/replicated-graph/proto/projection.proto'
+      - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
+      - 'crates/replicated-graph/src/managed_gateway.rs'
+      - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
+      - 'crates/replicated-graph/src/managed_gateway_public_bounded.rs'
+      - 'crates/replicated-graph/src/routing/projection.rs'
+      - 'crates/replicated-graph/src/routing/projection/**'
+      - 'crates/replicated-graph/tests/projection_bootstrap.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/seaweedfs-ci.sh'
@@ -17,6 +27,16 @@ on:
       - 'src/ordered_projection/replay.rs'
       - 'crates/d2-raft/**'
       - 'crates/replicated-graph/src/remote_prefix_generation_tests.rs'
+      - 'crates/replicated-graph/Cargo.toml'
+      - 'crates/replicated-graph/proto/projection.proto'
+      - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
+      - 'crates/replicated-graph/src/managed_gateway.rs'
+      - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
+      - 'crates/replicated-graph/src/managed_gateway_public_bounded.rs'
+      - 'crates/replicated-graph/src/routing/projection.rs'
+      - 'crates/replicated-graph/src/routing/projection/**'
+      - 'crates/replicated-graph/tests/projection_bootstrap.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/seaweedfs-ci.sh'
@@ -106,6 +126,19 @@ jobs:
         run: cargo test --locked -p d2-raft --test physical_checkpoint_s3
       - name: Verify multi-database projection recovery and ordering
         run: cargo test --locked -p checkpoint-object-store --features projection-sets --lib --test projection_sets
+      - name: Restore and admit a graph projection from its pinned receipt
+        run: cargo test --locked -p replicated-graph --features projection-restore --test projection_bootstrap startup_requires_pinned_receipt_roster_build_and_local_admission -- --exact
+      - name: Verify managed projection reads and independent process startup
+        run: |
+          set -o pipefail
+          cases=(
+            managed_gateway::tests::projection::grpc_reads_the_bound_restored_copy_at_its_own_applied_position
+            managed_gateway::tests::local_tests::http_directory::projection_process::receipt_gates_process_listener_and_cold_restart
+          )
+          cargo test --locked -p replicated-graph --features projection-restore --lib -- --exact "${cases[@]}" | tee "$RUNNER_TEMP/projection-process.log"
+          for case_name in "${cases[@]}"; do
+            grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/projection-process.log"
+          done
       - name: Check D2 checkpoint envelope wire formats
         run: cargo test --locked -p checkpoint-object-store --features d2-cohort --lib
       - name: Real S3 single-replica restore and two-shard generation verification

@@ -3111,3 +3111,7 @@ async fn reusable_gateway_client_close_after_submit_dispatch_is_unknown() {
 
 #[path = "managed_gateway_read_selection_tests.rs"]
 mod read_selection;
+
+#[cfg(feature = "projection-restore")]
+#[path = "managed_gateway_projection_tests.rs"]
+mod projection;

@@ -143,6 +143,98 @@ minimum is pending, the response contains the actual local position and
 a missing or deleted row. The reported offset can exceed the requested floor.
 A different build is an error in either case.
 
+A Rust host that already knows which build serves a graph generation can use
+`ReplayReplica::admit_owned` on its shared replica. Admission samples the
+host's replay source. Give the resulting handle and the expected
+`ProjectionTarget` to `routing::projection::ProjectionBinding::new`. The
+binding checks the build and partition before use. Its `observe_point` method
+checks the caller's full target on every request and returns the graph and
+generation with the native point observation. The host owns the association
+and must stop dispatching new reads to a binding it has withdrawn. The
+host supplies the publication record and a retained replay source.
+
+With the replicated-graph `projection-restore` feature, a trusted publisher can
+pin `ReplayBuilder::lineage()` with its graph, logical generation, partition,
+baseline cut, member name and the receipt returned by `upload_set`. Pass these
+as a `PublishedProjection` to `restore` with a read-only checkpoint reader, a
+fresh destination and the host's retained replay source. Restoration verifies
+the exact one-member roster, native baseline and physical build. Call `admit`
+to obtain a binding, or `poll` to apply one event and then retry admission.
+The configured cut is checked against the receipt; subsequent queryable
+positions come from the replica. See the [managed gRPC contract](PUBLIC_GRPC_SERVICE.md#ordered-projection-point-reads)
+for serving that binding. An embedding host must supply its publication record and
+replay source. The standalone managed CLI does not configure them.
+
+### Single-partition network acceptance (#362)
+
+Run the receipt-backed loopback test with:
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::projection::grpc_reads_the_bound_restored_copy_at_its_own_applied_position -- --exact
+```
+
+Two managed listeners expose distinct RocksDB replicas restored from the same
+verified checkpoint. Both serve graph 7, generation 3. With a minimum offset
+of 44, the lagging replica reports Pending at 41/version 1. The other reports
+row 0 containing ID 200 at 44/version 2. Once the first copy replays the
+retained event, its original client sees the same result. The test uses a
+local object store and an isolated single-event source.
+
+### Independent managed process and cold restart
+
+Run the parent client and its private loopback service child with:
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::local_tests::http_directory::projection_process::receipt_gates_process_listener_and_cold_restart -- --exact --nocapture
+```
+
+The child reads a pinned publication and a separate, bounded single-transaction
+fixture file. It verifies the checkpoint set and opens a private RocksDB copy.
+The parent probes the configured TCP address while the child waits before
+replay. The listener opens only after local replay and admission. A bad
+receipt or foreign build exits before binding, including when a failed build
+check has already left a downloaded `ready/` directory.
+
+The parent reads both updated balances over gRPC, kills the serving process,
+and starts a new process on the same address. Each boot restores to a fresh
+directory from the same immutable receipt and replays the retained event.
+Replies must match across boots, including the target, both rows, applied
+offset and partition version. Directory `GetVertex` on that listener uses
+its own D3 data for a hit and a miss. This fixture exercises a synthetic
+retained transaction. The separate InnoDB probe verifies decoding live
+MariaDB binlog input. The standalone CLI still needs a host publication and
+source configuration before it can expose this projection service.
+
+### Linux InnoDB capture and managed read
+
+The `InnoDB snapshot boundary` workflow uses one disposable MariaDB instance.
+After shutdown it retains the two raw binlogs, the sealed RocksDB checkpoint,
+the source incarnation, the opening and closing SQL cuts, ordered SQL rows,
+both GTID/XID receipts and a SHA-256 inventory in the run artifact.
+The decoder stops at the selected transaction's XID, even when later events
+exist in the retained file. The artifact also includes the offline import and
+managed gRPC log when those steps succeed.
+
+To repeat the import from the downloaded artifact, set `VELA_INNODB_IMPORT` to
+a fresh directory containing its `archive/` subdirectory. Use the workflow's
+MariaDB tools and PyMySQL on Linux, then run from this checkout:
+
+```sh
+python3 scripts/probe_innodb_managed.py "$VELA_INNODB_IMPORT/archive" "$VELA_INNODB_IMPORT/import.json"
+export VELA_INNODB_IMPORT
+case_name=managed_gateway::tests::local_tests::http_directory::projection_process::innodb::managed_source_archive
+cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --ignored --exact --nocapture
+```
+
+The importer verifies the inventory and decodes the same raw bytes twice. A
+temporary archive containing only the predecessor must yield the first commit
+and explicitly fail decoding the second. One host receives that verified
+prefix. Its client reads the first two SQL values and observes a pending result
+at the second commit floor. The first host samples the last decodable commit as
+its startup watermark. A fresh host receives both complete transactions
+from the same checkpoint. Its client checks both SQL values, physical identity,
+partition version, filename and byte position. Both hosts use loopback.
+
 ## Storage and validation
 
 Replay-managed databases use projection format byte 2, retaining the original

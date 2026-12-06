@@ -258,7 +258,11 @@ def main():
     parser.add_argument("--basedir", type=Path, default=Path("/usr"),
                         help="MariaDB installation prefix containing bin/ and sbin/")
     parser.add_argument("--graph-probe", type=Path, help="also verify graph commit and crash replay")
+    parser.add_argument("--managed-archive", type=Path,
+                        help="retain this disposable run's sealed checkpoint, SQL evidence and binlogs")
     args = parser.parse_args()
+    if args.managed_archive and not args.graph_probe:
+        parser.error("--managed-archive requires --graph-probe")
     prefix = args.basedir.resolve()
     with tempfile.TemporaryDirectory(prefix="vela-innodb-") as directory:
         with instance(Path(directory), prefix) as (socket, user, data):
@@ -271,7 +275,12 @@ def main():
                                            evidence, decode_binlog)
                 reject_ddl_span(prefix, socket, user, data, evidence["rotated_commit"])
                 evidence["rejected_ddl_span"] = True
-            print(json.dumps(evidence, sort_keys=True))
+        # The fixture server has stopped. Both complete files are now immutable.
+        if args.managed_archive:
+            from probe_innodb_managed import capture
+            capture(args.managed_archive, data, evidence,
+                    Path(directory) / "consumer" / "projection-checkpoint")
+        print(json.dumps(evidence, sort_keys=True))
 
 
 if __name__ == "__main__":

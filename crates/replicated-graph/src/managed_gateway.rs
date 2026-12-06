@@ -30,9 +30,18 @@ pub use http::HttpService;
 mod grpc;
 #[path = "managed_gateway_grpc_codec.rs"]
 mod grpc_codec;
+#[path = "managed_gateway_projection_proto.rs"]
+pub mod projection_proto;
 /// Typed versioned public managed gRPC messages and generated clients.
 #[path = "managed_gateway_public_proto.rs"]
 pub mod public_proto;
+
+/// Optional host-owned read bindings for a loopback managed gRPC listener.
+#[derive(Default)]
+pub struct GrpcReadServices {
+    pub directory: Option<Arc<crate::routing::directory::GraphDirectory>>,
+    pub projection: Option<Arc<crate::routing::projection::ProjectionBinding>>,
+}
 pub use grpc::GrpcService;
 /// Decode and validate the standard rich gRPC error envelope for this public API.
 /// Transport errors without application details are not evidence of an aborted write.
@@ -1416,14 +1425,8 @@ impl Service {
     /// Bind the typed public gRPC adapter to the same live managed state.
     /// Only loopback listeners are accepted; no restore or authentication bypass.
     pub async fn bind_grpc(&self, bind: SocketAddr, deadline: Duration) -> Result<GrpcService> {
-        grpc::bind(
-            self.state.clone(),
-            self.stop.subscribe(),
-            bind,
-            deadline,
-            None,
-        )
-        .await
+        self.bind_grpc_with_reads(bind, deadline, GrpcReadServices::default())
+            .await
     }
     /// Bind a loopback gRPC adapter with graph-qualified D3 point reads.
     pub async fn bind_grpc_with_graph_directory(
@@ -1432,12 +1435,31 @@ impl Service {
         deadline: Duration,
         directory: Arc<crate::routing::directory::GraphDirectory>,
     ) -> Result<GrpcService> {
+        self.bind_grpc_with_reads(
+            bind,
+            deadline,
+            GrpcReadServices {
+                directory: Some(directory),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Serve explicit directory and/or admitted projection reads on this managed listener.
+    /// Withdraw this listener when its fixed binding is demoted.
+    pub async fn bind_grpc_with_reads(
+        &self,
+        bind: SocketAddr,
+        deadline: Duration,
+        reads: GrpcReadServices,
+    ) -> Result<GrpcService> {
         grpc::bind(
             self.state.clone(),
             self.stop.subscribe(),
             bind,
             deadline,
-            Some(directory),
+            reads,
         )
         .await
     }

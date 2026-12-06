@@ -481,3 +481,295 @@ fn abrupt_process_exit_after_apply_recovers_data_and_cursor() {
         assert_view(replica, &mut log, 1213, 3, &[3, 3], Some(&[5]));
     }
 }
+
+#[test]
+fn bound_observation_uses_one_admitted_copy_for_identity_position_and_row() {
+    use replicated_graph::routing::{
+        directory::{GraphGeneration, GraphId},
+        projection::{ProjectionBinding, ProjectionTarget},
+        RouteError,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let control = control();
+    let cut = pos(A, 41);
+    let mut log = Log {
+        cuts: vec![cut],
+        entries: vec![],
+    };
+    let mut builder = ReplayBuilder::create(&root.path().join("build"), &[cut], false).unwrap();
+    builder.append(A, &[row(7, &[100])], &control).unwrap();
+    builder.finish_partition(A).unwrap();
+    let open_copy = |name: &str| {
+        let path = root.path().join(name);
+        builder.checkpoint(&path).unwrap();
+        Arc::new(ReplayReplica::open(&path, false).unwrap())
+    };
+    let fast = open_copy("fast");
+    let slow = open_copy("slow");
+    let handle = slow.admit_owned(&mut log, &control).unwrap().unwrap();
+    let target = ProjectionTarget {
+        graph: GraphId(1.try_into().unwrap()),
+        generation: GraphGeneration::INITIAL,
+        lineage: handle.serving().lineage().clone(),
+        partition: A,
+    };
+    let slow_binding = ProjectionBinding::new(target.clone(), handle, &control).unwrap();
+    log.append(A, 44, 7, Some(vec![200]));
+    assert!(slow.admit_owned(&mut log, &control).unwrap().is_none());
+    assert!(fast.poll(A, &mut log, &control).unwrap());
+    let admitted = fast.admit_owned(&mut log, &control).unwrap().unwrap();
+    let fast_binding = ProjectionBinding::new(target.clone(), admitted, &control).unwrap();
+    drop(fast); // The service binding now owns the only reference to this open replica.
+    let read =
+        |binding: &ProjectionBinding| binding.observe_point(&target, 44, 5, 7, &control).unwrap();
+
+    let published = read(&fast_binding);
+    assert_eq!(
+        (published.graph, published.generation),
+        (target.graph, target.generation)
+    );
+    assert_eq!(published.point.lineage, target.lineage);
+    assert_eq!(
+        published.point.position,
+        QueryablePosition {
+            applied: pos(A, 44),
+            version: 2
+        }
+    );
+    let present = published.point.row.as_ref().unwrap();
+    assert_eq!(
+        (present.version, present.ids.as_deref()),
+        (2, Some(&[200][..]))
+    );
+    let pending = read(&slow_binding);
+    assert_eq!(pending.point.lineage, target.lineage);
+    assert_eq!(
+        pending.point.position,
+        QueryablePosition {
+            applied: cut,
+            version: 1
+        }
+    );
+    assert!(pending.point.row.is_none());
+
+    // All four identity checks must take precedence over a pending floor.
+    let mut other = ReplayBuilder::create(&root.path().join("other"), &[cut], false).unwrap();
+    other.finish_partition(A).unwrap();
+    let path = root.path().join("foreign");
+    other.checkpoint(&path).unwrap();
+    let replica = Arc::new(ReplayReplica::open(&path, false).unwrap());
+    let mut baseline = Log {
+        cuts: vec![cut],
+        entries: vec![],
+    };
+    let foreign = replica
+        .admit_owned(&mut baseline, &control)
+        .unwrap()
+        .unwrap();
+    let foreign_lineage = foreign.serving().lineage().clone();
+    assert!(matches!(
+        ProjectionBinding::new(target.clone(), foreign, &control),
+        Err(RouteError::PlacementMismatch)
+    ));
+    for wrong in [
+        ProjectionTarget {
+            graph: GraphId(2.try_into().unwrap()),
+            ..target.clone()
+        },
+        ProjectionTarget {
+            generation: GraphGeneration(2.try_into().unwrap()),
+            ..target.clone()
+        },
+        ProjectionTarget {
+            partition: B,
+            ..target.clone()
+        },
+        ProjectionTarget {
+            lineage: foreign_lineage,
+            ..target.clone()
+        },
+    ] {
+        assert!(matches!(
+            slow_binding.observe_point(&wrong, 44, 5, 7, &control),
+            Err(RouteError::PlacementMismatch)
+        ));
+    }
+
+    assert!(slow.poll(A, &mut log, &control).unwrap());
+    assert_eq!(read(&slow_binding), published);
+    let missing = slow_binding
+        .observe_point(&target, 44, 5, 8, &control)
+        .unwrap();
+    let empty = slow_binding
+        .observe_point(&target, 44, 10, 7, &control)
+        .unwrap();
+    assert_eq!(missing.point.row.unwrap().ids, None);
+    assert_eq!(empty.point.row.unwrap().ids, Some(vec![]));
+    drop(slow_binding);
+    drop(slow);
+    let reopened = Arc::new(ReplayReplica::open(&root.path().join("slow"), false).unwrap());
+    let admitted = reopened.admit_owned(&mut log, &control).unwrap().unwrap();
+    let binding = ProjectionBinding::new(target.clone(), admitted, &control).unwrap();
+    assert_eq!(read(&binding), published);
+}
+
+#[cfg(feature = "projection-restore")]
+#[tokio::test]
+async fn startup_requires_pinned_receipt_roster_build_and_local_admission() -> anyhow::Result<()> {
+    use checkpoint_object_store::{projection_set::Roster, ProjectionCheckpointReader};
+    use replicated_graph::routing::{
+        directory::{GraphGeneration, GraphId},
+        projection::{
+            startup::{PublishedProjection, RestoreError},
+            ProjectionTarget,
+        },
+        RouteError,
+    };
+
+    // Both readers observe the same isolated log. Its head advances only by appending an event.
+    #[derive(Clone)]
+    struct Source(Arc<std::sync::Mutex<Log>>);
+    impl ReplaySource for Source {
+        fn watermarks(&mut self) -> velagraph::Result<Vec<Position>> {
+            self.0.lock().unwrap().watermarks()
+        }
+        fn next_after(&mut self, after: Position) -> velagraph::Result<Option<Event>> {
+            self.0.lock().unwrap().next_after(after)
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let control = control();
+    let cut = pos(A, 41);
+    let mut builder = ReplayBuilder::create(&path.join("build"), &[cut], false)?;
+    builder.append(A, &[row(7, &[100])], &control)?;
+    builder.finish_partition(A)?;
+    let target = ProjectionTarget {
+        graph: GraphId(7.try_into()?),
+        generation: GraphGeneration(3.try_into()?),
+        lineage: builder.lineage()?,
+        partition: A,
+    };
+    let member = "accounts";
+    let stage = path.join("stage");
+    std::fs::create_dir_all(stage.join(member))?;
+    builder.checkpoint(&stage.join(member).join("db"))?;
+    drop(builder);
+    let bucket = path.join("bucket");
+    std::fs::create_dir(&bucket)?;
+    let backend = Arc::new(LocalFileSystem::new_with_prefix(&bucket)?);
+    let writer = ProjectionCheckpointStore::new(
+        backend.clone(),
+        "test".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )?;
+    let receipt = writer
+        .upload_set(
+            &stage,
+            "release-a",
+            &Roster::from([(member.into(), vec![cut])]),
+        )
+        .await?;
+    drop(writer);
+    let publication = PublishedProjection {
+        receipt,
+        member: member.into(),
+        baseline_offset: cut.offset,
+        target: target.clone(),
+    };
+    let reader = ProjectionCheckpointReader::new(backend, "test".into(), Limits::default())?;
+    let source = Source(Arc::new(std::sync::Mutex::new(Log {
+        cuts: vec![cut],
+        entries: vec![],
+    })));
+
+    let mut invalid = publication.clone();
+    invalid.receipt.manifest_sha256 = "0".repeat(64);
+    assert!(matches!(
+        invalid
+            .restore(&reader, &path.join("bad-digest"), source.clone())
+            .await,
+        Err(RestoreError::Checkpoint(
+            checkpoint_object_store::Error::Integrity(_)
+        ))
+    ));
+    let mut invalid = publication.clone();
+    invalid.baseline_offset = 44;
+    assert!(matches!(
+        invalid
+            .restore(&reader, &path.join("bad-cut"), source.clone())
+            .await,
+        Err(RestoreError::Checkpoint(
+            checkpoint_object_store::Error::Invalid(_)
+        ))
+    ));
+    let other = ReplayBuilder::create(&path.join("other"), &[cut], false)?;
+    let mut invalid = publication.clone();
+    invalid.target.lineage = other.lineage()?;
+    assert!(matches!(
+        invalid
+            .restore(&reader, &path.join("wrong-build"), source.clone())
+            .await,
+        Err(RestoreError::Native(velagraph::Error::InvalidTraversal(_)))
+    ));
+
+    let mut slow = publication
+        .restore(&reader, &path.join("slow"), source.clone())
+        .await?;
+    let slow_binding = slow.admit(&control)?.expect("admitted baseline");
+    source.0.lock().unwrap().append(A, 44, 7, Some(vec![200]));
+    // Booting after append must not admit the restored baseline against the newer head.
+    let mut fast = publication
+        .restore(&reader, &path.join("fast"), source)
+        .await?;
+    assert!(fast.admit(&control)?.is_none());
+    assert!(fast.poll(&control)?);
+    let fast_binding = fast.admit(&control)?.expect("caught up on boot");
+    let published = fast_binding.observe_point(&target, 44, 5, 7, &control)?;
+    assert_eq!(
+        (
+            published.graph,
+            published.generation,
+            &published.point.lineage
+        ),
+        (target.graph, target.generation, &target.lineage)
+    );
+    assert_eq!(
+        published.point.position,
+        QueryablePosition {
+            applied: pos(A, 44),
+            version: 2
+        }
+    );
+    let hit = published.point.row.as_ref().unwrap();
+    assert_eq!((hit.version, hit.ids.as_deref()), (2, Some(&[200][..])));
+
+    assert!(slow.admit(&control)?.is_none());
+    let pending = slow_binding.observe_point(&target, 44, 5, 7, &control)?;
+    assert_eq!(
+        pending.point.position,
+        QueryablePosition {
+            applied: cut,
+            version: 1
+        }
+    );
+    assert!(pending.point.row.is_none());
+    let other_gen = ProjectionTarget {
+        generation: GraphGeneration(4.try_into()?),
+        ..target.clone()
+    };
+    assert!(matches!(
+        slow_binding.observe_point(&other_gen, 44, 5, 7, &control),
+        Err(RouteError::PlacementMismatch)
+    ));
+    assert!(slow.poll(&control)?);
+    assert!(!slow.poll(&control)?);
+    assert_eq!(
+        slow_binding.observe_point(&target, 44, 5, 7, &control)?,
+        published
+    );
+    Ok(())
+}

@@ -5,7 +5,11 @@ edition = "2021"
 description = "Bounded in-process D1 adapter connecting graph records to Raft"
 license = "MIT OR Apache-2.0"
 
+[features]
+projection-restore = ["dep:checkpoint-object-store"]
+
 [dependencies]
+checkpoint-object-store = { path = "../checkpoint-object-store", features = ["projection-sets"], optional = true }
 anyhow = "1"
 velagraph = { path = "../.." }
 d2-raft = { path = "../d2-raft" }

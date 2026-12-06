@@ -41,6 +41,31 @@ limit return `RESOURCE_EXHAUSTED`. Each listener uses its own response encoding,
 so a vertex with heavily escaped text can fit in protobuf and exceed the JSON cap.
 See the [D3 directory contract](D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition).
 
+## Ordered projection point reads
+
+An embedding host registers one already admitted `ProjectionBinding` via
+`Service::bind_grpc_with_reads` and `GrpcReadServices::projection`. The resulting
+loopback listener exposes `velagraph.projection.v1.ProjectionService.ObservePoint`.
+The same options can also register the D3 directory. A default listener returns
+`UNIMPLEMENTED` for projection reads. The host withdraws the listener on demotion.
+
+Supply the complete target (graph ID, logical generation, opaque build lineage,
+16-byte source incarnation, pair and view), an inclusive minimum source offset,
+lookup time, row ID and timeout in milliseconds (1–60000). Zero is valid for
+the pair, minimum offset, lookup time and row ID. The read uses the listener's
+admission limit and deadline. A target mismatch returns
+`FAILED_PRECONDITION / IDENTITY_MISMATCH`. The client cannot select a checkpoint
+path, replica address or replay source.
+
+A successful reply carries the bound target, the local applied offset and
+queryable partition version. `pending` means the replica has yet to reach
+the minimum. A covered lookup returns `missing` or `present`; a present row
+may contain zero visible IDs. The applied offset may exceed the requested
+floor. Each retry returns a complete observation from its selected replica.
+See the [wire schema](../crates/replicated-graph/proto/projection.proto) and
+[checkpoint recovery and acceptance](PROJECTION_CHECKPOINT_REPLAY.md#single-partition-network-acceptance-362).
+The generated Rust client is in `replicated_graph::managed_gateway::projection_proto`.
+
 ## Shared behavior, distinct wire formats
 
 Both public adapters and the typed library Gateway use the same
