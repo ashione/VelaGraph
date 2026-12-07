@@ -205,6 +205,129 @@ retained transaction. The separate InnoDB probe verifies decoding live
 MariaDB binlog input. The standalone CLI still needs a host publication and
 source configuration before it can expose this projection service.
 
+### Reconnect after receipt and before graph application
+
+A single-partition regression restores the candidate checkpoint at 40, persists transaction 41,
+and interrupts a synthetic source after it returns transaction 42.
+The candidate replica reopens its RocksDB at 41. A replacement missing transaction 42
+withholds admission, and a transaction from a different source identity is rejected.
+The published generation continues serving its original row and reports Pending at floor 42.
+A replacement with the retained transaction resumes at 41. After another reopen and duplicate
+delivery, both updated rows are visible through managed gRPC at offset 42, partition version 3.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::projection::source_resume::reconnect_uses_applied_transaction_before_admitting_shadow -- --exact --nocapture
+```
+
+The source fixture maps one untagged source UUID and a contiguous transaction sequence to
+a partition and offset. Both listeners are bound explicitly. Oracle MySQL auto-positioning,
+GTID set comparison and atomic switching of a shared endpoint remain outside this test.
+
+### Shared managed route during a generation switch
+
+A caller can publish the active generation, complete source cut, mapping version and
+certified graph version in one managed route vertex using `PatchVertexIf`. A reader
+looks up the tuple and opens its exact graph version on the same managed gRPC endpoint.
+The host supplies the trusted graph, source identity and physical build for verification.
+
+The regression restores one source partition from its receipt, verifies both row
+images at the exact cut and the same projection partition version, and compares them
+with managed data on graph shards 7 and 8. It keeps the old route for pending progress,
+an incorrect source identity, a mismatched graph image, and a fresh comparison that
+observes a later cut. Publication uses the previously verified immutable graph version
+and compares all fields of the expected active tuple. One session stays open across
+publication. A second reader pauses between route resolution and exact-version open.
+Both read the old cross-shard path after publication. A fresh reader gets the new path.
+Later writes give both raw latest reads different values and remove the paths.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::cutover_tests::shared::shared_route_pins_complete_cross_shard_generations -- --exact --nocapture
+```
+
+This exercises the caller-managed route convention with synthetic inputs and one
+source partition. Managed data for each mapping is prepared by the fixture. Automatic
+routing of unqualified queries, publication across independent source partitions and
+Oracle MySQL capture require separate integration.
+
+### Joint publication for a fixed pair of source partitions
+
+The local regression uses two synthetic retained histories with distinct source
+incarnations, partition keys, and offsets. One native projection replica replays
+both. After reopening its RocksDB, it has applied A=101 and B=8. The source
+advertises B=9, and the candidate graph already contains both correct amounts.
+The managed route continues to serve G3 until B's event is durable and both
+source rows match the candidate's exact graph version on shards 7 and 8.
+
+The host samples both positions on one native snapshot, then requires each
+point observation to match its sampled identity, exact offset and partition
+version. A same-value B transaction advances 9 to 10 between sampling and
+verification. A fresh comparison rejects the old proof. Advancing only B on
+the active route also rejects an already prepared conditional write. After
+revalidation, the new and retained sessions read their respective cross-shard
+paths through the same managed query client.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::cutover_tests::shared::vector::joint_frontier_requires_both_source_partitions -- --exact --nocapture
+```
+
+The source proof uses the Rust replay API. The caller encodes a fixed-order
+vector and route metadata into one test-owned vertex property and uses the
+existing gRPC conditional write. The public projection service binds one
+partition per target. A production roster, vector publication API and Oracle
+MySQL source capture remain open. This fixture
+prepares the managed graph images and runs on one host.
+
+### Recovering a caller's verified publication after process exit
+
+The `recover_publication` example resumes one saved conditional write to a local
+managed gateway. Before first dispatch, the publisher must durably save its verified
+intent. The JSON fields are `endpoint` (loopback socket address), `binding` (the
+complete managed `Binding`), `external_id` (the original 16 bytes), `vertex`
+(partition and ID of the route vertex), and the exact `expected_release` and
+`next_release` strings for the vertex's `release` property. Preserve these strings
+byte-for-byte. The example relies on the host to certify the source frontier,
+mapping and graph version, and to avoid reusing an old release tuple after it
+has been superseded. Its local intent reader accepts files up to 64 KiB.
+
+```sh
+cargo run --locked -p replicated-graph --example recover_publication -- path/to/intent.json
+```
+
+The client first asks `Status` for the original ID and mutation under the saved
+binding. On `Absent` it resends the same conditional write within the remaining
+call budget. A delayed original submission can still arrive. The gateway handles
+both using the same ID. A visible commit prints the original JSON write receipt
+and exits successfully, even if another publication has since advanced the route.
+Pending, aborted, not-yet-visible and failed calls produce no success receipt.
+A failed precondition requires reconciliation with the active release. The host
+can save a successful receipt in a separate synced file. Seeing the desired
+route under another writer's ID is insufficient evidence of a commit.
+
+The Unix regression terminates one publisher process after syncing its intent
+and a second after the server returns a visible commit, before a local receipt
+is saved. It uses the built example in a fresh process, inspects the original
+transaction and checks both pinned and fresh cross-shard reads. It also checks
+that recovery of an admitted pending publication leaves the decision untouched.
+The gateway and its storage stay up during this test. An automated publisher
+journal, host power loss, automated rollback and Oracle MySQL failover require separate
+validation.
+
+The opt-in projection regression exercises a caller-managed rollback through the
+same gRPC gateway. A synthetic source commits a changed amount after the
+forward switch. The retained build must replay the new offset, verify the actual
+data at its updated graph version under its own mapping, and conditionally
+replace the full current release. A rollback prepared before the active
+release advances fails its compare-and-set. Readers pinned before the update
+keep their original values. This fixture uses two independent local RocksDB
+builds and explicitly maintains the images. Production replay scheduling,
+retention and rollback orchestration remain open. This acceptance covers an
+update already visible through the active release. Coordinating rollback with
+a source or graph write that has not yet advanced that release remains open.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib rollback_preserves_post_switch_update -- --nocapture
+```
+
 ### Linux InnoDB capture and managed read
 
 The `InnoDB snapshot boundary` workflow uses one disposable MariaDB instance.

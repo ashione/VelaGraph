@@ -22,9 +22,9 @@ use velagraph::{
 };
 
 #[derive(Clone)]
-struct SingleEventLog {
-    cut: Position,
-    event: Arc<Mutex<Option<Event>>>,
+pub(super) struct SingleEventLog {
+    pub(super) cut: Position,
+    pub(super) event: Arc<Mutex<Option<Event>>>,
 }
 impl ReplaySource for SingleEventLog {
     fn watermarks(&mut self) -> velagraph::Result<Vec<Position>> {
@@ -57,8 +57,16 @@ fn row(value: u64) -> RowChange {
     }
 }
 
-async fn test_publication(
+pub(super) async fn test_publication(
     path: &std::path::Path,
+) -> anyhow::Result<(PublishedProjection, ProjectionCheckpointReader)> {
+    test_publication_at(path, 41, 100).await
+}
+
+async fn test_publication_at(
+    path: &std::path::Path,
+    offset: u64,
+    value: u64,
 ) -> anyhow::Result<(PublishedProjection, ProjectionCheckpointReader)> {
     let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(30))?;
     let part = Partition {
@@ -68,10 +76,10 @@ async fn test_publication(
     };
     let cut = Position {
         partition: part,
-        offset: 41,
+        offset,
     };
     let mut builder = ReplayBuilder::create(&path.join("build"), &[cut], false)?;
-    builder.append(part, &[row(100)], &ctl)?;
+    builder.append(part, &[row(value)], &ctl)?;
     builder.finish_partition(part)?;
     let target = ProjectionTarget {
         graph: GraphId(7.try_into()?),
@@ -359,3 +367,6 @@ async fn check_queued_read() -> anyhow::Result<()> {
     fixture.stop().await;
     Ok(())
 }
+
+#[path = "managed_gateway_projection_resume_tests.rs"]
+mod source_resume;
