@@ -9,6 +9,9 @@ on:
       - 'crates/replicated-graph/Cargo.toml'
       - 'crates/replicated-graph/proto/projection.proto'
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
+      - 'crates/replicated-graph/examples/recover_publication.rs'
+      - 'crates/replicated-graph/examples/support/publication_intent.rs'
       - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
       - 'crates/replicated-graph/src/managed_gateway.rs'
       - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
@@ -30,6 +33,9 @@ on:
       - 'crates/replicated-graph/Cargo.toml'
       - 'crates/replicated-graph/proto/projection.proto'
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
+      - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
+      - 'crates/replicated-graph/examples/recover_publication.rs'
+      - 'crates/replicated-graph/examples/support/publication_intent.rs'
       - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
       - 'crates/replicated-graph/src/managed_gateway.rs'
       - 'crates/replicated-graph/src/managed_gateway_grpc.rs'
@@ -133,6 +139,10 @@ jobs:
           set -o pipefail
           cases=(
             managed_gateway::tests::projection::grpc_reads_the_bound_restored_copy_at_its_own_applied_position
+            managed_gateway::tests::cutover_tests::shared::shared_route_pins_complete_cross_shard_generations
+            managed_gateway::tests::cutover_tests::shared::vector::joint_frontier_requires_both_source_partitions
+            managed_gateway::tests::cutover_tests::shared::vector::rollback::rollback_preserves_post_switch_update
+            managed_gateway::tests::projection::source_resume::reconnect_uses_applied_transaction_before_admitting_shadow
             managed_gateway::tests::projection::queued_projection_read_expires_and_reuses_connection
             managed_gateway::tests::local_tests::http_directory::projection_process::receipt_gates_process_listener_and_cold_restart
           )
@@ -140,6 +150,15 @@ jobs:
           for case_name in "${cases[@]}"; do
             grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/projection-process.log"
           done
+      - name: Recover a verified publication after publisher process exit
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile test -p replicated-graph --features projection-restore --example recover_publication --message-format=json > "$RUNNER_TEMP/publication-example.jsonl"
+          VELA354_RECOVER_EXE=$(jq -ser '[.[] | select(.target.name=="recover_publication" and .executable!=null) | .executable] | if length==1 then .[0] else error("missing example executable") end' "$RUNNER_TEMP/publication-example.jsonl")
+          export VELA354_RECOVER_EXE
+          case_name=managed_gateway::tests::cutover_tests::shared::vector::recovery::publisher_restart_uses_original_receipt_and_conditional_write
+          cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/publication-recovery.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publication-recovery.log"
       - name: Check D2 checkpoint envelope wire formats
         run: cargo test --locked -p checkpoint-object-store --features d2-cohort --lib
       - name: Real S3 single-replica restore and two-shard generation verification

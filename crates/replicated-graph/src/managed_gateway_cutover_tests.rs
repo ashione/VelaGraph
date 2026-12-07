@@ -100,7 +100,11 @@ async fn route(g: &Gateway) -> Publication {
     )
     .await;
     close(g, session).await;
-    let [QueryRow::PropertyMap { source, properties }] = rows.as_slice() else {
+    decode_route(&rows)
+}
+
+fn decode_route(rows: &[QueryRow]) -> Publication {
+    let [QueryRow::PropertyMap { source, properties }] = rows else {
         panic!("invalid route: {rows:?}")
     };
     assert_eq!(
@@ -297,3 +301,7 @@ async fn active_advance_between_verification_and_switch_rejects_stale_cutover() 
     g.shutdown().await;
     f.stop().await;
 }
+
+#[cfg(feature = "projection-restore")]
+#[path = "managed_gateway_shared_cutover_tests.rs"]
+mod shared;
