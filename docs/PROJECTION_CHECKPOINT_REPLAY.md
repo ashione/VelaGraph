@@ -348,6 +348,18 @@ atomic handoff between an independently writable SQL source and a raw graph
 Submit. Production coordination that permits ongoing capture, source-session
 loss during submission, rebuild scheduling and retention still need integration.
 
+The companion queued-writer test starts an independent SQL connection during each
+of three guarded gRPC attempts. InnoDB must report the matching waiter and
+blocking guard connection before the attempt proceeds. The attempts exercise
+a failed graph precondition, an expired queued Submit, and a visible rollback.
+Each time the writer commits two transfers back to back after release without
+waiting for graph publication. The reader verifies each source cut in order,
+including both balances and the cross-shard path, and rechecks earlier sessions.
+The timeout case also checks the original ID remains absent and the SQL writer
+commits before the gateway mutex is released. The log includes SQL lock and
+release timings, graph queue time, binlog receipts and graph receipts. These
+measurements cover this fixed two-account workload and a live guard connection.
+
 ### Linux InnoDB capture and managed read
 
 The snapshot and replay stages use one disposable MariaDB instance. The
