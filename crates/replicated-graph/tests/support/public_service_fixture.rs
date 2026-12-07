@@ -84,6 +84,66 @@ async fn apply(node: &NodeHandle, command: D1Command) -> anyhow::Result<()> {
         .map_err(|e| anyhow!("activation: {e:?}"))?;
     Ok(())
 }
+async fn activate_fixture_shard(node: &NodeHandle, shard: u64) -> anyhow::Result<()> {
+    apply(node, D1Command::Activate { shard, epoch: 1 }).await?;
+    apply(
+        node,
+        D1Command::EnableManagedWrites {
+            shard,
+            epoch: 1,
+            expected_sequence: 0,
+            mode_id: target(shard).mode,
+        },
+    )
+    .await?;
+    if shard == 9 {
+        apply(
+            node,
+            D1Command::EnableCoordinator {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+            },
+        )
+        .await?;
+        apply(
+            node,
+            D1Command::Coordinator {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+                command: DecisionCommand::BindCohort { cohort: cohort() },
+            },
+        )
+        .await?;
+    } else {
+        apply(
+            node,
+            D1Command::EnableParticipant {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+                authority: authority(),
+            },
+        )
+        .await?;
+        let mut journal = Journal::new(authority().mode).map_err(|e| anyhow!("{e:?}"))?;
+        journal
+            .apply(DecisionCommand::BindCohort { cohort: cohort() })
+            .map_err(|e| anyhow!("{e:?}"))?;
+        apply(
+            node,
+            D1Command::EnableVersionedReads {
+                shard,
+                epoch: 1,
+                mode_id: target(shard).mode,
+                journal,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
 #[derive(Serialize, Deserialize)]
 struct NodeReady {
     pid: u32,
@@ -128,63 +188,7 @@ async fn public_service_node_child() -> anyhow::Result<()> {
         }
     })
     .await?;
-    apply(&node, D1Command::Activate { shard, epoch: 1 }).await?;
-    apply(
-        &node,
-        D1Command::EnableManagedWrites {
-            shard,
-            epoch: 1,
-            expected_sequence: 0,
-            mode_id: target(shard).mode,
-        },
-    )
-    .await?;
-    if shard == 9 {
-        apply(
-            &node,
-            D1Command::EnableCoordinator {
-                shard,
-                epoch: 1,
-                mode_id: target(shard).mode,
-            },
-        )
-        .await?;
-        apply(
-            &node,
-            D1Command::Coordinator {
-                shard,
-                epoch: 1,
-                mode_id: target(shard).mode,
-                command: DecisionCommand::BindCohort { cohort: cohort() },
-            },
-        )
-        .await?;
-    } else {
-        apply(
-            &node,
-            D1Command::EnableParticipant {
-                shard,
-                epoch: 1,
-                mode_id: target(shard).mode,
-                authority: authority(),
-            },
-        )
-        .await?;
-        let mut journal = Journal::new(authority().mode).map_err(|e| anyhow!("{e:?}"))?;
-        journal
-            .apply(DecisionCommand::BindCohort { cohort: cohort() })
-            .map_err(|e| anyhow!("{e:?}"))?;
-        apply(
-            &node,
-            D1Command::EnableVersionedReads {
-                shard,
-                epoch: 1,
-                mode_id: target(shard).mode,
-                journal,
-            },
-        )
-        .await?;
-    }
+    activate_fixture_shard(&node, shard).await?;
     let managed = Server::bind(
         node.clone(),
         identity(shard),

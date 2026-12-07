@@ -660,11 +660,19 @@ pub struct SnapshotWithProof {
     pub proof: ::core::option::Option<TerminalPrefix>,
 }
 #[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReadVoters {
+    #[prost(uint64, optional, tag = "1")]
+    pub membership_index: ::core::option::Option<u64>,
+    #[prost(uint64, repeated, tag = "2")]
+    pub voters: ::prost::alloc::vec::Vec<u64>,
+}
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Value {
     #[prost(
         oneof = "value::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17"
     )]
     pub kind: ::core::option::Option<value::Kind>,
 }
@@ -705,6 +713,8 @@ pub mod value {
         Evidence(super::TerminalPrefix),
         #[prost(message, tag = "16")]
         Snapshot(super::SnapshotWithProof),
+        #[prost(message, tag = "17")]
+        ReadVoters(super::ReadVoters),
     }
 }
 #[allow(clippy::all)]
@@ -836,7 +846,7 @@ pub struct Read {
 pub struct Operation {
     #[prost(
         oneof = "operation::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
     )]
     pub kind: ::core::option::Option<operation::Kind>,
 }
@@ -881,6 +891,8 @@ pub mod operation {
         Prefix(super::Prefix),
         #[prost(message, tag = "18")]
         Read(super::Read),
+        #[prost(message, tag = "19")]
+        ReadVoters(super::Target),
     }
 }
 #[allow(clippy::all)]

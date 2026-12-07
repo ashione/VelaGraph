@@ -36,3 +36,6 @@ assert s.count("tonic_prost::ProstCodec::default()") == 2
 p.write_text(s.replace("tonic_prost::ProstCodec::default()", "crate::managed_rpc::grpc::BoundedCodec::default()"))
 PYCODE
 rustfmt --edition 2021 "$root/crates/d2-raft/src/managed_rpc/managed_proto.rs"
+
+# Raft imports managed messages and uses their indices in its pre-decode tables.
+python3 "$root/scripts/generate-raft-scan-schema.py"
