@@ -476,3 +476,7 @@ mod vector;
 
 #[path = "managed_gateway_source_window_cutover_tests.rs"]
 mod source_window;
+
+#[cfg(unix)]
+#[path = "managed_gateway_archive_ack_cutover_tests.rs"]
+mod archive_ack;
