@@ -94,12 +94,15 @@ def read_cut(address, version, ids):
 
 
 def seed_label_fixture(address):
+    versions = []
     for request_id, vertex, labels in LABEL_VERTICES:
-        submit(address, request_id, dict(type="create_vertex", partition=vertex["partition"],
-               vertex=dict(id=vertex["id"], labels=labels, properties={})))
+        versions.append(submit(address, request_id, dict(type="create_vertex", partition=vertex["partition"],
+                        vertex=dict(id=vertex["id"], labels=labels, properties={}))))
     for request_id, local_id, source, target, label in LABEL_EDGES:
-        version = submit(address, request_id, edge(local_id, source, target, label))
-    return version
+        versions.append(submit(address, request_id, edge(local_id, source, target, label)))
+    if versions != list(range(1, 9)):
+        raise RuntimeError(f"expected fixture commit versions 1 through 8, got {versions}")
+    return versions[-1]
 
 
 def read_label_paths(address, version):
@@ -417,6 +420,10 @@ def scenario(binary, root, topology, placement=None):
                 item = commits.get_nowait()
                 if isinstance(item, Exception):
                     raise item
+            recovered_writes = [r for r in attempts if r["edge"] == failure["edge"] and "version" in r]
+            if len(recovered_writes) != 1 or not start <= recovered_writes[0]["received"] <= start + 30:
+                raise RuntimeError(f"missing timely visible retry for interrupted edge {failure['edge']}")
+            retry = recovered_writes[0]
             labels_after = read_label_paths(recovered, old_version)
             if placement:
                 inventories["after"] = placement("after", config, old_version)
@@ -428,6 +435,8 @@ def scenario(binary, root, topology, placement=None):
                                          before=labels_before, after=labels_after),
                         interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
+                        recovered_write=dict(external_id=bytes([retry["edge"]] * 16).hex(), **retry),
+                        kill_to_write_ack_seconds=retry["received"]-start,
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
         stop.set()

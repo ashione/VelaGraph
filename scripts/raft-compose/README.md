@@ -160,5 +160,8 @@ container ID, replica identity, version, applied prefix, local sequence, and
 expected and observed keys. Both inventories run outside the recovery timer.
 The job retains both raw participant reports and a negative control that exchanges
 the two edge-10 records while preserving the key count on each shard.
+The eight seed receipts must advance from V1 through V8. The result records
+the fault-to-visible-ack time for the writer's interrupted request ID separately
+from the fault-to-fixed-read and fault-to-final-verification times.
 The external fixture runner continues to record its configured endpoint and
 lifecycle evidence separately.
