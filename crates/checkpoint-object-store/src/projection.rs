@@ -33,21 +33,35 @@ impl RestoreCapacity {
         let available = tokio::task::spawn_blocking(move || probe(&parent))
             .await
             .map_err(std::io::Error::other)??;
-        if available
-            .checked_sub(payload)
-            .is_none_or(|left| left < self.reserve)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                format!(
-                    "restore needs {payload} bytes plus {} reserved; {available} available",
-                    self.reserve
-                ),
-            )
-            .into());
-        }
-        Ok(())
+        check_disk_budget("restore", available, payload, self.reserve)
     }
+}
+
+pub(super) fn check_disk_budget(
+    operation: &str,
+    available: u64,
+    payload: u64,
+    reserve: u64,
+) -> Result<()> {
+    if available
+        .checked_sub(payload)
+        .is_none_or(|left| left < reserve)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "{operation} needs {payload} bytes plus {reserve} reserved; {available} available"
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn filesystem_available(path: &Path) -> std::io::Result<u64> {
+    let stat = rustix::fs::statvfs(path)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 impl RemoteManifest {
@@ -65,10 +79,7 @@ impl ProjectionCheckpointReader {
     /// This is an admission check; concurrent writers can still exhaust the volume.
     #[cfg(unix)]
     pub fn with_disk_reserve(self, bytes: u64) -> Self {
-        self.with_space_probe(bytes, |parent| {
-            let stat = rustix::fs::statvfs(parent)?;
-            Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
-        })
+        self.with_space_probe(bytes, filesystem_available)
     }
 
     /// Supply the usable byte count for the destination parent, e.g. for a

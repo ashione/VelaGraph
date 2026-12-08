@@ -11,6 +11,7 @@ use super::{
 use velagraph::{
     ordered_projection::replay::{
         OwnedServingProjection, Partition, PointObservation, Position, ProjectionLineage,
+        QueryablePosition,
     },
     ExecutionControl,
 };
@@ -24,9 +25,29 @@ pub struct ProjectionTarget {
     pub partition: Partition,
 }
 
+#[cfg(all(test, feature = "projection-restore"))]
+type NativeReadHook = Box<dyn FnOnce(QueryablePosition) + Send>;
+
+enum Replica {
+    Admitted(OwnedServingProjection),
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    Leased(checkpoint_object_store::projection_publication::Pinned),
+}
+impl Replica {
+    fn serving(&self) -> velagraph::ordered_projection::replay::ServingProjection<'_> {
+        match self {
+            Self::Admitted(p) => p.serving(),
+            #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+            Self::Leased(p) => p.serving(),
+        }
+    }
+}
 pub struct ProjectionBinding {
     target: ProjectionTarget,
-    replica: OwnedServingProjection,
+    replica: Replica,
+    verified_cut: std::sync::Mutex<Option<QueryablePosition>>,
+    #[cfg(all(test, feature = "projection-restore"))]
+    pub(crate) after_native_read: std::sync::Mutex<Option<NativeReadHook>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,12 +68,79 @@ impl ProjectionBinding {
         replica: OwnedServingProjection,
         control: &ExecutionControl,
     ) -> Result<Self> {
+        Self::admit(target, Replica::Admitted(replica), control)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    pub(crate) fn leased(
+        target: ProjectionTarget,
+        replica: checkpoint_object_store::projection_publication::Pinned,
+        control: &ExecutionControl,
+    ) -> Result<Self> {
+        Self::admit(target, Replica::Leased(replica), control)
+    }
+
+    fn admit(
+        target: ProjectionTarget,
+        replica: Replica,
+        control: &ExecutionControl,
+    ) -> Result<Self> {
         let serving = replica.serving();
         if serving.lineage() != &target.lineage {
             return Err(RouteError::PlacementMismatch);
         }
         serving.queryable_position(target.partition, control)?;
-        Ok(Self { target, replica })
+        Ok(Self {
+            target,
+            replica,
+            verified_cut: Default::default(),
+            #[cfg(all(test, feature = "projection-restore"))]
+            after_native_read: Default::default(),
+        })
+    }
+
+    /// Native replay retains the current cursor, not a history of offset/version
+    /// pairs. Remember at most one exactly witnessed release cut for this binding.
+    /// A later head alone cannot certify an unseen historical release.
+    pub(crate) fn observe_published_point(
+        &self,
+        cut: QueryablePosition,
+        caller_floor: u64,
+        time: i64,
+        id: u64,
+        control: &ExecutionControl,
+    ) -> Result<Option<GraphPointObservation>> {
+        if cut.applied.partition != self.target.partition {
+            return Err(RouteError::PlacementMismatch);
+        }
+        let observed = self.observe_point(
+            &self.target,
+            caller_floor.max(cut.applied.offset),
+            time,
+            id,
+            control,
+        )?;
+        let current = observed.point.position;
+        #[cfg(all(test, feature = "projection-restore"))]
+        {
+            let pause = self.after_native_read.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause(current);
+            }
+        }
+        let Ok(mut witness) = self.verified_cut.lock() else {
+            return Ok(None);
+        };
+        if current == cut {
+            if witness.is_none_or(|prior| prior.applied.offset <= cut.applied.offset) {
+                *witness = Some(cut);
+            }
+            return Ok(Some(observed));
+        }
+        let follows = current.applied.offset > cut.applied.offset
+            && current.version > cut.version
+            && *witness == Some(cut);
+        Ok(follows.then_some(observed))
     }
 
     /// Return the cursor, version and optional point on one snapshot of this replica.

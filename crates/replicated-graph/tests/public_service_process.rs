@@ -8,6 +8,9 @@ mod fixed_membership;
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
 
+#[path = "public_service_process/publication_guard.rs"]
+mod publication_guard;
+
 async fn verify_fixed_session_after_delete(
     client: &mut pb::fixed_session_service_client::FixedSessionServiceClient<
         tonic::transport::Channel,

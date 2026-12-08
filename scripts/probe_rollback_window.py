@@ -1,10 +1,14 @@
 """Disposable, two-account source for the managed rollback regression. No external DB options."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
+
+from probe_rollback_writer import queued_transfer
 
 
 def serve(engine):
@@ -35,6 +39,23 @@ def serve(engine):
             cut = master_position(w)
         else:
             w.execute("PRAGMA user_version=1")
+        def open_writer():
+            if locking:
+                conn = connect(socket, user)
+                conn.select_db("probe")
+                return conn
+            return sqlite3.connect(root / "source.db", isolation_level=None, timeout=0)
+
+        def decode(cur, previous, balances):
+            end = master_position(cur)
+            assert end[0] == file
+            receipt = decode_binlog(prefix, data, (file, previous), end)
+            assert receipt["rows"] == [[1, balances[0] + 1, balances[0]],
+                                       [2, balances[1] - 1, balances[1]]]
+            return end[1], receipt
+
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        pending = None
         held = False
         for line in sys.stdin:
             command = line.strip()
@@ -52,9 +73,20 @@ def serve(engine):
                 result = [pos, [r[1] for r in rows]]
                 held = True
             elif command == "unlock" and held:
+                release_started = time.monotonic_ns()
                 guard.rollback()
                 held = False
                 result = True
+            elif command == "queue" and held and pending is None:
+                pending = queued_transfer(engine, open_writer, g, pool, pos, decode)
+                result = True
+            elif command == "collect" and not held and pending is not None:
+                result = pending.result(timeout=4)
+                for record in result:
+                    elapsed = record.pop("committed_ns") - release_started
+                    assert 0 <= elapsed < 4_000_000_000
+                    record["release_to_commit_us"] = elapsed // 1000
+                pending = None
             elif command == "commit" and not held:
                 w.execute(begin)
                 w.execute("UPDATE balance SET amount=85 WHERE id=1 AND amount=110")

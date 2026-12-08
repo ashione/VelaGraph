@@ -2062,7 +2062,7 @@ async fn causal_lower_bound_local_query_round_trip_and_timeout() {
     f.stop().await;
 }
 
-async fn http_post(
+pub(super) async fn http_post(
     address: SocketAddr,
     path: &str,
     value: serde_json::Value,

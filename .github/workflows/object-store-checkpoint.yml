@@ -11,6 +11,7 @@ on:
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
       - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
       - 'scripts/probe_rollback_window.py'
+      - 'scripts/probe_rollback_writer.py'
       - 'crates/replicated-graph/examples/recover_publication.rs'
       - 'crates/replicated-graph/examples/support/publication_intent.rs'
       - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
@@ -20,6 +21,10 @@ on:
       - 'crates/replicated-graph/src/routing/projection.rs'
       - 'crates/replicated-graph/src/routing/projection/**'
       - 'crates/replicated-graph/tests/projection_bootstrap.rs'
+      - 'crates/replicated-graph/src/bin/graph-service.rs'
+      - 'crates/replicated-graph/tests/public_service_process.rs'
+      - 'crates/replicated-graph/tests/public_service_process/**'
+      - 'crates/replicated-graph/tests/support/public_service_fixture.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/seaweedfs-ci.sh'
@@ -36,6 +41,7 @@ on:
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
       - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
       - 'scripts/probe_rollback_window.py'
+      - 'scripts/probe_rollback_writer.py'
       - 'crates/replicated-graph/examples/recover_publication.rs'
       - 'crates/replicated-graph/examples/support/publication_intent.rs'
       - 'crates/replicated-graph/src/managed_gateway_http_directory_tests.rs'
@@ -45,6 +51,10 @@ on:
       - 'crates/replicated-graph/src/routing/projection.rs'
       - 'crates/replicated-graph/src/routing/projection/**'
       - 'crates/replicated-graph/tests/projection_bootstrap.rs'
+      - 'crates/replicated-graph/src/bin/graph-service.rs'
+      - 'crates/replicated-graph/tests/public_service_process.rs'
+      - 'crates/replicated-graph/tests/public_service_process/**'
+      - 'crates/replicated-graph/tests/support/public_service_fixture.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/seaweedfs-ci.sh'
@@ -133,7 +143,7 @@ jobs:
       - name: Real DB in-memory transport test and compile S3 variant
         run: cargo test --locked -p d2-raft --test physical_checkpoint_s3
       - name: Verify multi-database projection recovery and ordering
-        run: cargo test --locked -p checkpoint-object-store --features projection-sets --lib --test projection_sets
+        run: cargo test --locked -p checkpoint-object-store --features projection-sets --lib --test projection_sets --test periodic_rebuild
       - name: Restore and admit a graph projection from its pinned receipt
         run: cargo test --locked -p replicated-graph --features projection-restore --test projection_bootstrap startup_requires_pinned_receipt_roster_build_and_local_admission -- --exact
       - name: Verify managed projection reads and independent process startup
@@ -145,6 +155,7 @@ jobs:
             managed_gateway::tests::cutover_tests::shared::vector::joint_frontier_requires_both_source_partitions
             managed_gateway::tests::cutover_tests::shared::vector::rollback::rollback_preserves_post_switch_update
             managed_gateway::tests::cutover_tests::shared::source_window::sql_commit_before_route_publication
+            managed_gateway::tests::cutover_tests::shared::source_window::writers::sqlite_writers_resume_after_guarded_submit
             managed_gateway::tests::projection::source_resume::reconnect_uses_applied_transaction_before_admitting_shadow
             managed_gateway::tests::projection::queued_projection_read_expires_and_reuses_connection
             managed_gateway::tests::local_tests::http_directory::projection_process::receipt_gates_process_listener_and_cold_restart
@@ -153,6 +164,19 @@ jobs:
           for case_name in "${cases[@]}"; do
             grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/projection-process.log"
           done
+      - name: Check managed publisher leases during cutover and after gateway restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p checkpoint-object-store --features projection-sets --bin projection-rebuild
+          export VELAGRAPH_PROJECTION_REBUILD="$GITHUB_WORKSPACE/target/debug/projection-rebuild"
+          test -x "$VELAGRAPH_PROJECTION_REBUILD"
+          case_name=managed_gateway::tests::projection::release::lease::leased_publication_survives_cutover_and_collection
+          cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/publisher-lease.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publisher-lease.log"
+          case_name=publication_guard::graph_service_serves_a_warm_bound_publisher_after_restart
+          cargo test --locked -p replicated-graph --features projection-restore --test public_service_process "$case_name" -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/publisher-restart.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publisher-restart.log"
       - name: Recover a verified publication after publisher process exit
         run: |
           set -euo pipefail

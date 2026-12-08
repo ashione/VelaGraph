@@ -1,7 +1,7 @@
 //! One admitted point read. No source, checkpoint or replica address comes from the wire.
 use super::{admitted, codec, projection_proto as pb, ResponseEnd};
 use crate::{
-    managed_gateway::{check_deadline, Error, QueryFailure},
+    managed_gateway::{check_deadline, Entity, Error, QueryFailure, Retained, SnapshotUse, State},
     routing::{
         projection::{ProjectionBinding, ProjectionTarget},
         RouteError,
@@ -13,9 +13,160 @@ use std::{
     time::{Duration, Instant},
 };
 use tonic::{Request, Response, Status};
-use velagraph::{ordered_projection::View, ExecutionControl};
+use velagraph::{
+    ordered_projection::{
+        replay::{Position, ProjectionLineage, QueryablePosition},
+        View,
+    },
+    ExecutionControl, Value,
+};
 
-pub(super) struct Handler(pub(super) Arc<ProjectionBinding>);
+#[cfg(all(test, target_os = "linux", feature = "projection-restore"))]
+type PinHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+#[derive(Clone)]
+pub(in crate::managed_gateway) enum Candidates {
+    Admitted([Arc<ProjectionBinding>; 2]),
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    Publisher {
+        root: Arc<checkpoint_object_store::projection_publication::Publisher>,
+        #[cfg(test)]
+        after_pin: PinHook,
+    },
+}
+
+#[derive(Clone)]
+pub(super) enum Handler {
+    Fixed(Arc<ProjectionBinding>),
+    Published {
+        state: Arc<State>,
+        record: Entity,
+        candidates: Candidates,
+    },
+}
+
+// Matches the caller-managed, single-partition publication record. The host
+// fixes the vertex and eligible bindings; the row cannot introduce an endpoint.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    graph: u64,
+    generation: u64,
+    lineage: ProjectionLineage,
+    applied: Position,
+    partition_version: u64,
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    publication: Option<LocalReceipt>,
+}
+#[cfg(all(target_os = "linux", feature = "projection-restore"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalReceipt {
+    checkpoint_id: String,
+    manifest_sha256: String,
+    source_sha256: String,
+}
+impl Release {
+    fn selects(&self, binding: &ProjectionBinding) -> bool {
+        #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+        if self.publication.is_some() {
+            return false;
+        }
+        let t = binding.target();
+        self.graph == t.graph.0.get()
+            && self.generation == t.generation.0.get()
+            && self.lineage == t.lineage
+            && self.applied.partition == t.partition
+    }
+}
+
+fn unavailable() -> Status {
+    codec::error(Error::Query(QueryFailure::Unavailable))
+}
+fn timeout() -> Status {
+    codec::error(Error::Query(QueryFailure::Timeout))
+}
+
+impl Handler {
+    fn select(
+        &self,
+        snapshot: Option<&Retained>,
+        _requested: &pb::Target,
+        _control: &ExecutionControl,
+    ) -> Result<(Arc<ProjectionBinding>, Option<Release>), Status> {
+        match self {
+            Self::Fixed(binding) => Ok((binding.clone(), None)),
+            Self::Published {
+                record, candidates, ..
+            } => {
+                let vertex = snapshot
+                    .ok_or_else(unavailable)?
+                    .snapshot
+                    .vertex(record.vertex())
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                let Some(Value::Text(text)) = vertex.properties.get("release") else {
+                    return Err(unavailable());
+                };
+                let release: Release = serde_json::from_str(text).map_err(|_| unavailable())?;
+                let binding = match candidates {
+                    Candidates::Admitted(bindings) => bindings
+                        .iter()
+                        .find(|b| release.selects(b))
+                        .cloned()
+                        .ok_or_else(unavailable)?,
+                    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+                    Candidates::Publisher {
+                        root,
+                        #[cfg(test)]
+                        after_pin,
+                    } => {
+                        // Both the committed graph record and the publisher's sealed
+                        // build must independently name this exact native checkpoint.
+                        let local = root.current().map_err(|_| unavailable())?;
+                        let b = local.build.as_ref().ok_or_else(unavailable)?;
+                        let target = ProjectionTarget {
+                            graph: crate::routing::directory::GraphId(b.owner.graph),
+                            generation: crate::routing::directory::GraphGeneration(
+                                b.owner.generation,
+                            ),
+                            lineage: b.lineage.clone(),
+                            partition: local.source.cut.partition,
+                        };
+                        let receipt = release.publication.as_ref().ok_or_else(unavailable)?;
+                        if receipt.checkpoint_id != local.receipt.checkpoint_id
+                            || receipt.manifest_sha256 != local.receipt.manifest_sha256
+                            || receipt.source_sha256 != local.source.sha256
+                            || release.graph != b.owner.graph.get()
+                            || release.generation != b.owner.generation.get()
+                            || release.lineage != b.lineage
+                            || release.applied != local.source.cut
+                            || release.partition_version != b.partition_version
+                        {
+                            return Err(unavailable());
+                        }
+                        if pb::Target::from(&target) != *_requested {
+                            return Err(codec::error(Error::Identity));
+                        }
+                        let pinned = root.pin(&local, _control).map_err(|_| unavailable())?;
+                        #[cfg(test)]
+                        {
+                            let pause = after_pin.lock().unwrap().take();
+                            if let Some(pause) = pause {
+                                pause();
+                            }
+                        }
+                        Arc::new(
+                            ProjectionBinding::leased(target, pinned, _control)
+                                .map_err(|_| unavailable())?,
+                        )
+                    }
+                };
+                Ok((binding, Some(release)))
+            }
+        }
+    }
+}
 
 impl From<&ProjectionTarget> for pb::Target {
     fn from(target: &ProjectionTarget) -> Self {
@@ -41,8 +192,25 @@ impl pb::projection_service_server::ProjectionService for Handler {
     ) -> Result<Response<pb::ObserveResponse>, Status> {
         let call = admitted(&request)?;
         let input = request.into_inner();
-        let target = pb::Target::from(self.0.target());
-        if input.target.as_ref() != Some(&target) {
+        let requested = input
+            .target
+            .as_ref()
+            .ok_or_else(|| codec::error(Error::Identity))?;
+        let matches =
+            |binding: &Arc<ProjectionBinding>| pb::Target::from(binding.target()) == *requested;
+        let allowed = match self {
+            Self::Fixed(binding) => matches(binding),
+            Self::Published {
+                candidates: Candidates::Admitted(c),
+                ..
+            } => c.iter().any(matches),
+            #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+            Self::Published {
+                candidates: Candidates::Publisher { root, .. },
+                ..
+            } => root.graph().get() == requested.graph_id,
+        };
+        if !allowed {
             return Err(codec::error(Error::Identity));
         }
         let floor = codec::required(input.minimum_offset).map_err(codec::error)?;
@@ -51,18 +219,81 @@ impl pb::projection_service_server::ProjectionService for Handler {
         let budget = Duration::from_millis(input.timeout_millis);
         check_deadline(budget).map_err(codec::error)?;
         let end = call.end.min(call.started + budget);
-        let binding = self.0.clone();
-        let work = call.work.clone();
-        let timeout = || codec::error(Error::Query(QueryFailure::Timeout));
-        let reading = tokio::task::spawn_blocking(move || {
-            let _permit = work;
-            let remaining = end
-                .checked_duration_since(Instant::now())
-                .ok_or_else(timeout)?;
-            let control =
-                ExecutionControl::new(Default::default(), remaining).map_err(|_| timeout())?;
-            let point = binding
-                .observe_point(binding.target(), floor, time, id, &control)
+        let reading = async {
+            let snapshot = match self {
+                Self::Fixed(_) => None,
+                Self::Published { state, .. } => {
+                    // An automatic fixed session may legally choose the common older
+                    // prefix of lagging shards. A fresh point must resolve the release
+                    // at the coordinator's sampled head or report unavailability.
+                    let config = &state.config;
+                    let summary = config
+                        .coordinator
+                        .reference()
+                        .summary(
+                            &config.binding.authority,
+                            config.binding.cohort.coordinator_epoch,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if summary.cohort != config.binding.cohort {
+                        return Err(unavailable());
+                    }
+                    let ttl = end
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(timeout)?;
+                    Some(
+                        state
+                            .capture(
+                                SnapshotUse::FixedSession(Some(summary.resolved_prefix)),
+                                ttl,
+                                end,
+                                call.work.clone(),
+                            )
+                            .await
+                            .map_err(|e| match e {
+                                Error::Capacity => codec::error(e),
+                                _ => unavailable(),
+                            })?,
+                    )
+                }
+            };
+            let handler = self.clone();
+            let work = call.work.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = work;
+                let remaining = end
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(timeout)?;
+                let control =
+                    ExecutionControl::new(Default::default(), remaining).map_err(|_| timeout())?;
+                let (binding, release) = handler.select(
+                    snapshot.as_deref(),
+                    input
+                        .target
+                        .as_ref()
+                        .ok_or_else(|| codec::error(Error::Identity))?,
+                    &control,
+                )?;
+                let target = pb::Target::from(binding.target());
+                if input.target.as_ref() != Some(&target) {
+                    return Err(codec::error(Error::Identity));
+                }
+                let observed = match release {
+                    Some(release) => binding.observe_published_point(
+                        QueryablePosition {
+                            applied: release.applied,
+                            version: release.partition_version,
+                        },
+                        floor,
+                        time,
+                        id,
+                        &control,
+                    ),
+                    None => binding
+                        .observe_point(binding.target(), floor, time, id, &control)
+                        .map(Some),
+                }
                 .map_err(|e| {
                     codec::error(match e {
                         RouteError::PlacementMismatch => Error::Identity,
@@ -71,37 +302,39 @@ impl pb::projection_service_server::ProjectionService for Handler {
                         }
                         _ => Error::Query(QueryFailure::Unavailable),
                     })
-                })?
-                .point;
-            use pb::observe_response::Outcome;
-            let outcome = match point.row {
-                None => Outcome::Pending(pb::Empty {}),
-                Some(row) => match row.ids {
-                    None => Outcome::Missing(pb::Empty {}),
-                    Some(ids) => Outcome::Present(pb::ProjectionRow { ids }),
-                },
-            };
-            let message = pb::ObserveResponse {
-                target: Some(target),
-                applied_offset: point.position.applied.offset,
-                partition_version: point.position.version,
-                outcome: Some(outcome),
-            };
-            if message.encoded_len() > super::MAX_RESPONSE_BYTES {
-                return Err(codec::error(Error::Capacity));
-            }
-            codec::bounded::validate_bytes::<pb::ObserveResponse>(&message.encode_to_vec())?;
-            Ok::<_, Status>(message)
-        });
+                })?;
+                let point = observed.ok_or_else(unavailable)?.point;
+                use pb::observe_response::Outcome;
+                let outcome = match point.row {
+                    None => Outcome::Pending(pb::Empty {}),
+                    Some(row) => match row.ids {
+                        None => Outcome::Missing(pb::Empty {}),
+                        Some(ids) => Outcome::Present(pb::ProjectionRow { ids }),
+                    },
+                };
+                let message = pb::ObserveResponse {
+                    target: Some(target),
+                    applied_offset: point.position.applied.offset,
+                    partition_version: point.position.version,
+                    outcome: Some(outcome),
+                };
+                if message.encoded_len() > super::MAX_RESPONSE_BYTES {
+                    return Err(codec::error(Error::Capacity));
+                }
+                codec::bounded::validate_bytes::<pb::ObserveResponse>(&message.encode_to_vec())?;
+                Ok::<_, Status>(message)
+            })
+            .await
+            .map_err(|_| unavailable())?
+        };
         let message = tokio::time::timeout_at(end.into(), reading)
             .await
-            .map_err(|_| timeout())?
-            .map_err(|_| codec::error(Error::Query(QueryFailure::Unavailable)))??;
+            .map_err(|_| timeout())?;
         if Instant::now() >= end {
             return Err(timeout());
         }
         call.budget.send_replace(end);
-        let mut response = Response::new(message);
+        let mut response = Response::new(message?);
         response.extensions_mut().insert(ResponseEnd(end));
         Ok(response)
     }

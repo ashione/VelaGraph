@@ -6,6 +6,7 @@ on:
       - 'scripts/probe_innodb_replay.py'
       - 'scripts/probe_innodb_managed.py'
       - 'scripts/probe_rollback_window.py'
+      - 'scripts/probe_rollback_writer.py'
       - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
       - 'scripts/test_probe_innodb_managed.py'
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
@@ -30,6 +31,7 @@ on:
       - 'scripts/probe_innodb_replay.py'
       - 'scripts/probe_innodb_managed.py'
       - 'scripts/probe_rollback_window.py'
+      - 'scripts/probe_rollback_writer.py'
       - 'crates/replicated-graph/src/managed_gateway*cutover*.rs'
       - 'scripts/test_probe_innodb_managed.py'
       - 'crates/replicated-graph/src/managed_gateway*projection*.rs'
@@ -109,14 +111,19 @@ jobs:
       - name: Check rollback against a committed but unpublished InnoDB transaction
         run: |
           set -euo pipefail
-          case_name=managed_gateway::tests::cutover_tests::shared::source_window::innodb_commit_before_route_publication
           cargo test --locked -p replicated-graph --features projection-restore --lib --no-run --message-format=json > "$RUNNER_TEMP/window-build.jsonl"
           exe=$(jq -ser '[.[] | select(.target.name=="replicated_graph" and .executable!=null) | .executable] | if length==1 then .[0] else error("expected one test binary") end' "$RUNNER_TEMP/window-build.jsonl")
-          docker run --rm --network none \
-            --mount "type=bind,src=$PWD/scripts,dst=$PWD/scripts,readonly" \
-            --mount "type=bind,src=$exe,dst=/window-test,readonly" \
-            vela-innodb-probe /window-test "$case_name" --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/vela-innodb-input/rollback-window.log"
-          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/vela-innodb-input/rollback-window.log"
+          cases=(
+            managed_gateway::tests::cutover_tests::shared::source_window::innodb_commit_before_route_publication
+            managed_gateway::tests::cutover_tests::shared::source_window::writers::innodb_writers_resume_after_guarded_submit
+          )
+          for case_name in "${cases[@]}"; do
+            docker run --rm --network none \
+              --mount "type=bind,src=$PWD/scripts,dst=$PWD/scripts,readonly" \
+              --mount "type=bind,src=$exe,dst=/window-test,readonly" \
+              vela-innodb-probe /window-test "$case_name" --exact --ignored --nocapture 2>&1 | tee -a "$RUNNER_TEMP/vela-innodb-input/rollback-window.log"
+            grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/vela-innodb-input/rollback-window.log"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

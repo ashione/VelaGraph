@@ -53,6 +53,40 @@ impl Drop for Source {
     }
 }
 
+struct Guard<'a> {
+    source: &'a mut Source,
+    cut: i64,
+    rows: [i64; 2],
+    held: bool,
+}
+
+impl<'a> Guard<'a> {
+    fn lock(source: &'a mut Source) -> anyhow::Result<Self> {
+        let (cut, rows) = source.guard()?;
+        Ok(Self {
+            source,
+            cut,
+            rows,
+            held: true,
+        })
+    }
+
+    fn release(&mut self) -> anyhow::Result<()> {
+        self.held = false;
+        self.source.ack("unlock")
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            // A failed/cancelled graph operation must release the live source
+            // transaction before another RPC, collection or fixture teardown.
+            let _ = self.release();
+        }
+    }
+}
+
 // The input source is fixed for this run and has exactly two rows. Keep its lock
 // from independent sampling through the guarded conditional write's response.
 async fn rollback(
@@ -62,17 +96,17 @@ async fn rollback(
     target: Publication,
     id: u8,
 ) -> anyhow::Result<Option<u64>> {
-    let (cut, rows) = source.guard()?;
-    let result = if expected.source_cut == cut && target.source_cut == cut {
+    let mut guard = Guard::lock(source)?;
+    let result = if expected.source_cut == guard.cut && target.source_cut == guard.cut {
         let session = client.open(Some(target.graph_version)).await;
         let matches = client
-            .matches_view(target, &session, rows.map(|n| n + 1000))
+            .matches_view(target, &session, guard.rows.map(|n| n + 1000))
             .await;
         client.close(session).await;
         if matches {
-            source.ack("challenge")?;
+            guard.source.ack("challenge")?;
             let receipt = client.write(id, replace_route(expected, target)).await;
-            source.ack("challenge")?;
+            guard.source.ack("challenge")?;
             Some(receipt)
         } else {
             None
@@ -80,7 +114,7 @@ async fn rollback(
     } else {
         None
     };
-    source.ack("unlock")?;
+    guard.release()?;
     Ok(result)
 }
 
@@ -246,3 +280,6 @@ async fn sql_commit_before_route_publication() -> anyhow::Result<()> {
 async fn innodb_commit_before_route_publication() -> anyhow::Result<()> {
     run_window("mariadb").await
 }
+
+#[path = "managed_gateway_queued_writer_cutover_tests.rs"]
+mod writers;

@@ -370,3 +370,6 @@ async fn check_queued_read() -> anyhow::Result<()> {
 
 #[path = "managed_gateway_projection_resume_tests.rs"]
 mod source_resume;
+
+#[path = "managed_gateway_projection_release_tests.rs"]
+mod release;
