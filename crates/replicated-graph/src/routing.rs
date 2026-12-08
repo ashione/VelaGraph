@@ -775,6 +775,15 @@ impl RoutedReadView {
     pub fn prepare_delete_vertex(&self, id: u64) -> Result<RoutedPreparedMutation> {
         self.prepared(self.graph().prepare_delete_vertex(id)?)
     }
+    /// Prepare one partition-local vertex cascade with a caller-supplied request ID.
+    /// Keep this exact preparation when retrying through the resolver.
+    pub fn prepare_delete_vertex_with_id(
+        &self,
+        id: u64,
+        request_id: RequestId,
+    ) -> Result<RoutedPreparedMutation> {
+        self.prepared(self.graph().prepare_delete_vertex_with_id(id, request_id)?)
+    }
     pub fn prepare_create_edge(&self, edge: &Edge) -> Result<RoutedPreparedMutation> {
         self.prepared(self.graph().prepare_create_edge(edge)?)
     }

@@ -235,6 +235,12 @@ async fn public_scenario() -> anyhow::Result<()> {
             }
         ))
     );
+    // graph/v2 has no bounded vertex cascade. Reject it before accepting the
+    // identity, and verify the existing cross-partition path remains readable.
+    let delete_id = "04".repeat(16);
+    let unsupported = json!({"external_id":delete_id,"mutation":{"type":"delete_vertex","vertex":{"partition":7,"id":"1"}}});
+    let (status, error) = post(service.address, "/preview1/writes:submit", unsupported).await?;
+    assert_eq!(status, 400, "{error}");
     let query = json!({"partition":7,"text":"g.V(1).out().path()"});
     let(status,opened)=post(service.address,"/preview1/queries:open",json!({"read":{"type":"minimum","version":"3"},"ttl_millis":60000,"query":query,"page_size":1})).await?;
     assert_eq!(status, 200, "{opened}");
@@ -257,8 +263,16 @@ async fn public_scenario() -> anyhow::Result<()> {
         .session
         .unwrap();
     assert_eq!(fixed_session.version, 3);
-    let(status,deleted)=post(service.address,"/preview1/writes:submit",json!({"external_id":"04040404040404040404040404040404","mutation":{"type":"delete_edge","edge":{"partition":7,"id":"10"}}})).await?;
+    let delete = json!({"external_id":delete_id,"mutation":{"type":"delete_edge","edge":{"partition":7,"id":"10"}}});
+    let (status, deleted) = submit_without_ack(service.address, &delete).await?;
     assert_eq!(status, 200, "{deleted}");
+    assert_eq!(
+        deleted["result"]["status"],
+        json!({"type":"committed","ordinal":"4","visible":true})
+    );
+    let (status, recovered) = post(service.address, "/preview1/writes:submit", delete).await?;
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(recovered, deleted);
     verify_fixed_session_after_delete(&mut fixed_queries, &fixed_session).await?;
     let fetch = json!({"session":session,"query":query,"cursor":null,"page_size":1});
     let (status, old) = post(service.address, "/preview1/queries:fetch", fetch.clone()).await?;

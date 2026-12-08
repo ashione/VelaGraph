@@ -130,3 +130,17 @@ qualification is tracked in [#397](https://github.com/ashione/VelaGraph/issues/3
 snapshots. Identity-free `new` is removed: provide the configured group/node.
 Catalog/routing keep the same candidate selection, epoch checks, prepared-write
 identity and absolute scoped deadlines; they never fall back to legacy JSON.
+
+### Retrying a graph/v1 vertex deletion
+
+On a single partition, use `RoutedReadView::prepare_delete_vertex_with_id(vertex_id,
+request_id)` and retain the returned mutation for `RouteResolver::commit_prepared`.
+The batch removes the vertex, its incoming and outgoing edges (including self-loops),
+and their adjacency entries at one shard sequence. A write that changes the shard
+after preparation causes a sequence conflict on the first submission. After confirmed
+commit, retrying the original preparation within deduplication retention preserves
+later writes, including a replacement vertex with the same numeric ID. Reusing the
+request ID for a different deletion returns an idempotency conflict.
+
+The managed graph/v2 HTTP and gRPC write contracts have separate mutation types.
+This routed Rust operation covers graph/v1 partition-local edges.
