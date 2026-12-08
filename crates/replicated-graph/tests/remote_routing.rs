@@ -23,6 +23,9 @@ use velagraph::{
     Edge, GremlinRow, KeyRange, ScanLimit, StorageNode, StorageNodeError, Value, Vertex,
 };
 
+#[path = "remote_routing/cascade_replay.rs"]
+mod cascade_replay;
+
 const BUDGET: Duration = Duration::from_secs(30);
 struct Process(Child);
 impl Drop for Process {
@@ -357,6 +360,7 @@ async fn scenario() -> anyhow::Result<()> {
             );
         }
         routed_transactions(&resolver)?;
+        cascade_replay::verify(&resolver)?;
         Ok(())
     })
     .await??;

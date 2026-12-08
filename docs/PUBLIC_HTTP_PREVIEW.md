@@ -109,6 +109,12 @@ The [Real precision correction and upgrade boundary](HTTP_REAL_PRECISION.md)
 explains non-transparent parser changes, original-ID compatibility and retained
 stored bits; identical old decimal text is not always the same recovery command.
 
+A `delete_vertex` submission, including one embedded in a `patch_vertices_if`
+row list, is rejected during request decoding. The service neither removes incident
+edges nor applies another row from that request. To delete one known edge, submit
+`delete_edge` with its partition-qualified ID. If the response is lost, resubmit
+the same command and external ID to recover the original transaction and ordinal.
+
 For a source stream mapped to a single vertex, an adapter can use
 `patch_vertex_if` to check a predecessor stored in a property such as
 `source_offset` and set the successor and payload together. The adapter owns

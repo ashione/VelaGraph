@@ -256,6 +256,24 @@ impl<S: StorageNode> GraphRecordStore<S> {
     /// Validate and prepare this mutation without writing it.
     /// Retain the returned value for retry after an uncertain commit outcome.
     pub fn prepare_delete_vertex(&self, id: u64) -> Result<PreparedGraphMutation> {
+        self.prepare_vertex_removal(id, None)
+    }
+
+    /// Bind a caller's stable request ID to the vertex and incident edges in this view.
+    /// Retain the prepared mutation for exact retries, including its sequence condition.
+    pub fn prepare_delete_vertex_with_id(
+        &self,
+        id: u64,
+        request_id: RequestId,
+    ) -> Result<PreparedGraphMutation> {
+        self.prepare_vertex_removal(id, Some(request_id))
+    }
+
+    fn prepare_vertex_removal(
+        &self,
+        id: u64,
+        request_id: Option<RequestId>,
+    ) -> Result<PreparedGraphMutation> {
         let view = self.storage_view()?;
         if self.get_vertex_in(&view, id)?.is_none() {
             return Err(Error::VertexNotFound(id));
@@ -271,7 +289,7 @@ impl<S: StorageNode> GraphRecordStore<S> {
             self.delete_edge_ops(edge, &mut operations);
         }
         operations.push(WriteOp::delete(vertex_key(self.partition, id)));
-        self.prepare_write(&view, operations, None)
+        self.prepare_write(&view, operations, request_id)
     }
 
     pub fn get_edge(&self, id: u64) -> Result<Option<Edge>> {
