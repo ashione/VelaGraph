@@ -1,3 +1,5 @@
+mod projection_checkpoint;
+
 use super::*;
 use serde_json::{json, Value};
 use std::sync::Mutex;

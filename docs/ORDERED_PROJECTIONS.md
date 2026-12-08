@@ -97,6 +97,15 @@ responses and publishes 128 replacements after seeding. It prints local point
 timings and the lengths of WAL and SST files after close. Results depend on
 row overlap, cache state, compaction and hardware.
 
+### Comparing independently built projections
+
+For consumers that treat sibling order as immaterial, compare the complete row ID
+roster and the multiset of visible child IDs **per row**, at the same logical
+source cut and valid time. Count duplicate IDs and distinguish an absent row
+from a present row with no visible entries. Point reads still return the order
+published by each writer. The native checkpoint regression exercises this
+comparison before and after a move, deletion, and repeated delivery.
+
 ## Bootstrapping a serving replica
 
 A builder can distribute a full projection through a native RocksDB checkpoint.
