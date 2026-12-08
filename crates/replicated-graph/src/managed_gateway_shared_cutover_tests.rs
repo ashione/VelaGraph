@@ -473,3 +473,6 @@ async fn shared_route_pins_complete_cross_shard_generations() -> anyhow::Result<
 
 #[path = "managed_gateway_vector_cutover_tests.rs"]
 mod vector;
+
+#[path = "managed_gateway_source_window_cutover_tests.rs"]
+mod source_window;

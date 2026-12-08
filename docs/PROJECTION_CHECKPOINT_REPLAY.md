@@ -321,16 +321,37 @@ release advances fails its compare-and-set. Readers pinned before the update
 keep their original values. This fixture uses two independent local RocksDB
 builds and explicitly maintains the images. Production replay scheduling,
 retention and rollback orchestration remain open. This acceptance covers an
-update already visible through the active release. Coordinating rollback with
-a source or graph write that has not yet advanced that release remains open.
+update already visible through the active release. The controlled-source comparison below exercises the interval before
+the active release advances.
 
 ```sh
 cargo test --locked -p replicated-graph --features projection-restore --lib rollback_preserves_post_switch_update -- --nocapture
 ```
 
+### Source committed before route publication
+
+A release-only conditional write checks graph state. When SQL has committed but
+the active release still points to its previous source cut, that same condition
+can succeed. The two-account regression exercises this control on a second
+route vertex. Its guarded caller holds a source transaction, reads both
+mapped rows and their commit position, verifies the proposed immutable graph
+version and the active cut, and submits the conditional release over gRPC
+only when they match. Existing graph sessions remain pinned throughout.
+The InnoDB job runs this comparison with a disposable MariaDB server and
+decodes the committed two-row binlog transaction. A local SQLite variant
+uses a logical position advanced by the fixture in the same transaction.
+
+The guard temporarily excludes writers to these two fixture rows. The check
+assumes an intact source session and a single source incarnation. It is an
+acceptance fixture, not a production rollback API. In particular there is no
+atomic handoff between an independently writable SQL source and a raw graph
+Submit. Production coordination that permits ongoing capture, source-session
+loss during submission, rebuild scheduling and retention still need integration.
+
 ### Linux InnoDB capture and managed read
 
-The `InnoDB snapshot boundary` workflow uses one disposable MariaDB instance.
+The snapshot and replay stages use one disposable MariaDB instance. The
+rollback-window comparison starts a separate instance and records its own log.
 After shutdown it retains the two raw binlogs, the sealed RocksDB checkpoint,
 the source incarnation, the opening and closing SQL cuts, ordered SQL rows,
 both GTID/XID receipts and a SHA-256 inventory in the run artifact.
