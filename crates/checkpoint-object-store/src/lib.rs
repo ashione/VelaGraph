@@ -4,6 +4,8 @@
 #[cfg(feature = "d2-cohort")]
 pub mod cohort;
 mod projection;
+#[cfg(all(unix, feature = "projection-sets"))]
+pub mod projection_publication;
 #[cfg(feature = "projection-sets")]
 pub mod projection_set;
 #[cfg(all(unix, feature = "projection-sets"))]

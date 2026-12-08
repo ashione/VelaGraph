@@ -180,6 +180,14 @@ row 0 containing ID 200 at 44/version 2. Once the first copy replays the
 retained event, its original client sees the same result. The test uses a
 local object store and an isolated single-event source.
 
+### Standard launcher for sealed baselines
+
+The default `graph-service` binary supports an explicit two-checkpoint configuration. It validates the native baseline and selects the published build per point request. This path serves preinstalled files in read-only mode. Configuration, restart behavior and field definitions are in the [service CLI guide](PUBLIC_SERVICE_CLI.md#serving-sealed-projection-checkpoints).
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process publication_guard::published_release_guards_delayed_http_batch_and_original_receipt -- --exact --nocapture
+```
+
 ### Independent managed process and cold restart
 
 Run the parent client and its private loopback service child with:
@@ -516,3 +524,150 @@ rename and removal; reopening the spool retries an interrupted retirement.
 Directory cleanup uses synchronous filesystem operations on the publisher worker.
 Keep serving replicas and other applications' files outside the spool. Choose
 the generation limit and byte reserve independently for the target volume.
+
+A rebuild worker can call
+`spool.begin_with_disk_budget(id, estimated_peak_bytes, reserve_bytes)`
+instead of `begin` before starting the new build. The estimate covers the
+additional peak on the spool filesystem, including work files, checkpoint files
+and compaction headroom. Existing generations already occupy disk space and
+are accounted for in the sampled free bytes. The call takes the sample under
+the spool lock and returns `Error::Io(StorageFull)` before creating a pending
+directory if the estimate would consume the reserve. Retry the same ID after
+capacity is available. Pending-count limits still apply. This check neither
+preallocates blocks nor accounts for future writes by other processes.
+
+### Periodically rebuild a local projection
+
+On Unix, build the timer entry point with
+`cargo build --locked -p checkpoint-object-store --features projection-sets --bin projection-rebuild`.
+Each invocation evaluates one tick, then exits. An empty JSON configuration
+leaves it disabled. To enable it, create a dedicated local directory for this
+publisher and use a configuration such as:
+
+```json
+{
+  "enabled": true,
+  "root": "/var/lib/velagraph/accounts-publisher",
+  "snapshot": "/var/lib/velagraph/input/accounts.json",
+  "interval_seconds": 3600,
+  "estimated_peak_bytes": 33554432,
+  "reserve_bytes": 67108864
+}
+```
+
+Configure the host timer to invoke `projection-rebuild /etc/velagraph/rebuild.json`
+at the desired polling frequency. For example, a once-per-minute cron entry is
+`* * * * * /usr/local/bin/projection-rebuild /etc/velagraph/rebuild.json`.
+The first tick is due immediately. Later ticks compare UTC Unix seconds with
+the last published generation's start tick. A trusted trigger can supply its
+timestamp as the second argument for reproducible scheduling. A busy publisher
+exits with an error; the next timer invocation retries. Timers are configured
+by the operator.
+
+The source supplies an atomically replaced, complete JSON snapshot of one
+ordered projection partition, at most 16 MiB, with strictly increasing row IDs:
+
+```json
+{"cut":{"partition":{"source":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"pair":1,"view":"first"},"offset":41},"rows":[{"id":1,"entries":[{"id":101,"from":0,"to":2}]}]}
+```
+
+A repeat at the same cut requires the same snapshot bytes. A changed source
+identity or a lower cut fails the build. The caller owns the atomic correspondence
+between these source rows and the declared cut. The worker builds a RocksDB
+checkpoint and verifies its set in the local filesystem object store. The spool
+lock admits one process per root. A retry resumes the original generation ID.
+Unsealed work may rebuild from the latest valid snapshot; sealed work reuses
+the original bytes and cut even when the upstream snapshot has advanced.
+
+After success, read `root/current.json` once. Pass its `receipt` and a roster
+mapping `member` to its single `source.cut` to `ProjectionCheckpointReader::download_set`
+using the local `root/objects` backend and prefix `rebuild`. Open the restored
+replica from `ready/member/db`. Old immutable receipts and caller-owned replica
+directories remain available across later rebuilds. The worker leaves these caller-owned directories in place. It operates on one trusted local filesystem and has been tested
+across worker restarts. Live CDC, coordinated gateway cutover and host power-loss
+durability require separate integration.
+
+### Pin and reclaim local serving copies
+
+On Unix, `projection-rebuild --read-current ROOT` opens one local point-read
+session on the publisher's current release. The command prints its generation
+and cut after it obtains the lease. Send one JSON request per line on stdin and
+read one reply per line on stdout. For example:
+
+```sh
+printf '%s\n' '{"time":1,"row_id":1}' | projection-rebuild --read-current /var/lib/velagraph/accounts-publisher
+```
+
+Keep stdin open for repeated reads on that generation. A new process opened after
+publication selects the new receipt. Replies include the pinned generation, source
+offset, native partition version and ordered row IDs. The checkpoint downloads
+into a dedicated, host-owned subdirectory `leased-read-cache-v1` on first use.
+Other processes reuse it read-only. Leave access to this cache to the reader and
+collector; use `download_set` into a separate directory for caller-owned replicas.
+
+Set `"collect_serving_cache": true` in an enabled timer configuration to reclaim
+older serving copies. Omitting this field preserves the original timer behavior.
+Ticks collect eligible copies before build admission, including when a build is
+not yet due, and again after publication. An open reader holds a shared advisory
+lock on the generation directory. Collection requires the exclusive lock before
+renaming it to the private retirement directory. Opening a session and retirement
+use the same namespace lock. Closing the session or terminating its process
+releases the lease. The next tick retries a skipped generation or finishes an
+interrupted retirement. A cleanup error after publication leaves the successful
+catalog acknowledgment in place and is reported on stderr. No PID inventory or
+timeout determines reader liveness.
+
+This local interface uses an immutable, single-partition RocksDB baseline
+on a trusted filesystem supporting Unix file locks and atomic rename. Keep an
+old receipt for rollback: its objects remain restorable after the serving copy
+is collected. The managed gRPC projection endpoint requires a graph ID, logical
+generation, physical lineage and an admitted replay replica. The rebuild receipt
+alone does not supply that binding. Its sessions and other hosts do not participate
+in these local leases.
+
+A caller that has already selected a release can save that exact `current.json`
+in its own file and pass it to the local read process:
+
+    projection-rebuild --read-selected ROOT SAVED_RELEASE.json
+
+The process checks the tick, source partition and offset, source digest, checkpoint
+ID and manifest digest before opening a session. It rechecks the catalog with
+the generation lease held. A superseded selection exits with
+`selected release unavailable` before the session greeting. The caller can select
+the current release again if its request permits that change. A session already
+opened continues reading its pinned generation. This check binds a local
+publication receipt; managed graph ID, logical generation and replica lineage
+still require a separate authoritative association.
+
+### Managed gRPC reads from a leased local publisher
+
+On Linux, build `graph-service` with `--features projection-restore`. Configure the
+timer with `"owner":{"graph":7,"generation":3}` for the build. At seal time the
+publisher inspects the completed RocksDB checkpoint for its physical lineage and
+partition version. The owner stays with that sealed input across retries. Use a
+new logical generation for a subsequent bound publication on this root. The
+operator supplies graph ownership in the trusted timer configuration.
+
+The timer writes the binding, exact source cut, source digest and checkpoint receipt
+to `current.json`. Run `projection-rebuild --read-current ROOT </dev/null` to
+materialize and verify the serving copy. Set `projection_publisher` in the managed
+startup configuration, for example:
+
+    {"record":{"partition":7,"id":1},"root":"/var/lib/velagraph/accounts-publisher","graph":7}
+
+Use the existing managed conditional write to publish the configured vertex's
+`release` property as JSON text. Copy `graph` and `generation` from `build.owner`,
+`lineage` and `partition_version` from `build`, and `applied` from `source.cut`.
+Include `publication` with `checkpoint_id` and `manifest_sha256` from `receipt`
+and `source_sha256` from `source.sha256`. During the interval between local and
+managed publication a new point read returns unavailable. The RPC accepts only
+the target identity; the checkpoint path and receipt come from the host.
+
+Each request checks the managed record at the certified coordinator prefix and
+the local publication. It takes a nonblocking shared lease on the generation,
+rechecks the release, and opens the database relative to that directory handle.
+The native open verifies lineage, source cut and version. The lease lasts through
+the point read. A cold copy, changed root, contended lease or mismatched release
+returns an error. Read requests never download data or wait for a collector.
+This opt-in mode requires a trusted local Unix filesystem and Linux procfs.
+The legacy sealed-checkpoint mode continues to use explicitly configured replicas.

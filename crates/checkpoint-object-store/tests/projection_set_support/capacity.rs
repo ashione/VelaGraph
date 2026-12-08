@@ -252,3 +252,86 @@ async fn bounded_spool_preserves_retries_and_drains_across_reopen() {
     }
     read_checked(&serving.join("ready"), 2, 0, 2);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_budget_refusal_preserves_admitted_reads_and_retry() {
+    use checkpoint_object_store::projection_spool::ProjectionSpool;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("spool");
+    let mut spool = ProjectionSpool::create(&root, NonZeroUsize::MIN).unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    let backend =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(objects.path()).unwrap());
+    let store = ProjectionCheckpointStore::new(
+        backend.clone(),
+        "fixture".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap();
+    let reader =
+        ProjectionCheckpointReader::new(backend, "fixture".into(), Limits::default()).unwrap();
+    let plan = roster();
+    let first = spool.begin("old").unwrap();
+    build_members(&first, 7);
+    let receipt = spool
+        .publish(&store, "old", &plan, async |_| Ok(()))
+        .await
+        .unwrap();
+    let old = tmp.path().join("old-serving");
+    reader.download_set(&receipt, &plan, &old).await.unwrap();
+    let (_, replicas) = recover(&old.join("ready"), 0, 2);
+    let (alpha, cuts) = &replicas[0];
+    let control = control();
+    let mut log = Log {
+        cuts: cuts.clone(),
+        suffix: 0,
+        gap: false,
+    };
+    let pinned = alpha.admit(&mut log, &control).unwrap().unwrap();
+    let retained_row = || pinned.point(cut(1).partition, 1, 5, &control).unwrap().ids;
+    assert_eq!(retained_row(), Some(children(5, 0)));
+
+    // No large files are allocated. Exercise peak alone, then reserve plus peak.
+    for (peak, reserve) in [(u64::MAX, 0), (1, u64::MAX)] {
+        let err = spool
+            .begin_with_disk_budget("next", peak, reserve)
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind()==std::io::ErrorKind::StorageFull));
+        assert_eq!(retained_row(), Some(children(5, 0)));
+        assert!(!root.join("pending-next").exists());
+    }
+    drop(spool);
+    let mut spool = ProjectionSpool::open(&root, NonZeroUsize::MIN).unwrap();
+    assert!(spool.pending().unwrap().is_empty());
+    let next = spool
+        .begin_with_disk_budget("next", 1 << 20, 1 << 20)
+        .unwrap();
+    build_members(&next, 2);
+    let receipt = spool
+        .publish(&store, "next", &plan, async |_| Ok(()))
+        .await
+        .unwrap();
+    let new = tmp.path().join("next-serving");
+    reader.download_set(&receipt, &plan, &new).await.unwrap();
+    // The replacement has rows 0..2; the already admitted old handle still has row 5.
+    read_checked(&new.join("ready"), 2, 0, 2);
+    let (_, fresh) = recover(&new.join("ready"), 0, 2);
+    let (alpha, cuts) = &fresh[0];
+    let mut log = Log {
+        cuts: cuts.clone(),
+        suffix: 0,
+        gap: false,
+    };
+    let admitted = alpha.admit(&mut log, &control).unwrap().unwrap();
+    assert_eq!(
+        admitted
+            .point(cut(1).partition, 1, 5, &control)
+            .unwrap()
+            .ids,
+        None
+    );
+    assert_eq!(retained_row(), Some(children(5, 0)));
+    println!("StorageFull twice; reopen pending=0; same ID published; old row 5 {:?}; replacement row 5 absent",retained_row());
+}

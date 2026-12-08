@@ -111,6 +111,10 @@ fn bound(map: &Catalog, partition: Partition) -> Result<Position> {
 
 /// Inspect an immutable builder checkpoint without opening a writable replica.
 pub fn verify_baseline(path: &Path, expected: &[Position]) -> Result<()> {
+    open_verified_baseline(path, expected).map(drop)
+}
+
+fn open_verified_baseline(path: &Path, expected: &[Position]) -> Result<(DB, Catalog)> {
     let expected = catalog(expected)?;
     // The RocksDB binding creates missing directories even for a read-only open.
     if !path.join("CURRENT").is_file() {
@@ -131,7 +135,44 @@ pub fn verify_baseline(path: &Path, expected: &[Position]) -> Result<()> {
             return Err(invalid("checkpoint already contains replayed events"));
         }
     }
-    Ok(())
+    Ok((db, cuts))
+}
+
+/// Read a single immutable baseline after validating its native format and cut.
+/// The caller verifies its receipt and keeps the directory alive for the handle.
+pub struct BaselineReader {
+    db: DB,
+    cut: Position,
+}
+impl BaselineReader {
+    pub fn open(path: &Path, cut: Position) -> Result<Self> {
+        let (db, _) = open_verified_baseline(path, &[cut])?;
+        Ok(Self { db, cut })
+    }
+    pub fn build_position(&self) -> Result<(ProjectionLineage, QueryablePosition)> {
+        let p = self.cut.partition;
+        Ok((
+            ProjectionLineage::from_db(&self.db)?,
+            QueryablePosition {
+                applied: self.cut,
+                version: head(&self.db.snapshot(), p.pair, p.view)?,
+            },
+        ))
+    }
+    pub fn point(&self, time: i64, id: u64, control: &ExecutionControl) -> Result<PointRead> {
+        control.check()?;
+        let p = self.cut.partition;
+        let snap = self.db.snapshot();
+        point_at_version(
+            &snap,
+            p.pair,
+            p.view,
+            head(&snap, p.pair, p.view)?,
+            time,
+            id,
+            control,
+        )
+    }
 }
 
 fn read_catalog(db: &DB) -> Result<Catalog> {
@@ -221,6 +262,10 @@ impl ReplayReplica {
     pub fn open(path: &Path, reuse_peer: bool) -> Result<Self> {
         let store = ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, false)?;
         let cuts = read_catalog(&store.db)?;
+        Self::from_store(store, cuts)
+    }
+
+    fn from_store(store: ProjectionStore, cuts: Catalog) -> Result<Self> {
         let observed = Mutex::new(cuts.values().map(|cut| cut.offset).collect());
         let lineage = ProjectionLineage::from_db(&store.db)?;
         Ok(Self {
@@ -432,6 +477,34 @@ pub struct OwnedServingProjection {
 }
 
 impl OwnedServingProjection {
+    /// Serve a sealed, single-partition checkpoint supplied by a trusted host.
+    /// This handle only reads the verified native baseline. It never polls a source.
+    pub fn open_checkpoint(
+        path: &Path,
+        lineage: &ProjectionLineage,
+        expected: QueryablePosition,
+    ) -> Result<Self> {
+        let (db, cuts) = open_verified_baseline(path, &[expected.applied])?;
+        let version = head(
+            &db.snapshot(),
+            expected.applied.partition.pair,
+            expected.applied.partition.view,
+        )?;
+        if version != expected.version {
+            return Err(invalid("checkpoint native partition version differs"));
+        }
+        let store = ProjectionStore {
+            db,
+            reuse_peer: false,
+            writes: Default::default(),
+        };
+        let replica = ReplayReplica::from_store(store, cuts)?;
+        replica.require_lineage(lineage)?;
+        Ok(Self {
+            replica: Arc::new(replica),
+        })
+    }
+
     pub fn serving(&self) -> ServingProjection<'_> {
         ServingProjection {
             replica: &self.replica,

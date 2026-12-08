@@ -479,6 +479,10 @@ impl Drop for ServiceProcess {
     }
 }
 async fn post(address: SocketAddr, path: &str, value: Value) -> anyhow::Result<(u16, Value)> {
+    post_body(address, path, Body::from(serde_json::to_vec(&value)?)).await
+}
+
+async fn post_body(address: SocketAddr, path: &str, body: Body) -> anyhow::Result<(u16, Value)> {
     tokio::time::timeout(BUDGET, async {
         let stream = tokio::net::TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -489,7 +493,7 @@ async fn post(address: SocketAddr, path: &str, value: Value) -> anyhow::Result<(
             .uri(path)
             .header("host", "localhost")
             .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&value)?))?;
+            .body(body)?;
         let response = sender.send_request(request).await?;
         let status = response.status().as_u16();
         let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024).await?;

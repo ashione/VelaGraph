@@ -3,15 +3,27 @@
 use anyhow::{bail, Context};
 use d2_raft::managed_rpc::{Client, Identity};
 use replicated_graph::{
-    managed_gateway::{Binding, LocalGraphRoute, RemoteConfig, Service},
+    managed_gateway::{Binding, Entity, LocalGraphRoute, RemoteConfig, Service},
     remote::RemoteIdentity,
+    routing::{
+        directory::{GraphGeneration, GraphId},
+        projection::{ProjectionBinding, ProjectionTarget},
+    },
 };
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
+};
+
+use velagraph::{
+    ordered_projection::replay::{
+        OwnedServingProjection, Position, ProjectionLineage, QueryablePosition,
+    },
+    ExecutionControl,
 };
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
@@ -114,11 +126,77 @@ struct MemberEndpoint {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Checkpoint {
+    path: PathBuf,
+    graph: std::num::NonZeroU64,
+    generation: std::num::NonZeroU64,
+    lineage: ProjectionLineage,
+    applied: Position,
+    partition_version: u64,
+}
+
+impl Checkpoint {
+    fn open(self, control: &ExecutionControl) -> anyhow::Result<Arc<ProjectionBinding>> {
+        anyhow::ensure!(
+            self.path.is_absolute(),
+            "projection checkpoint path must be absolute"
+        );
+        let read = OwnedServingProjection::open_checkpoint(
+            &self.path,
+            &self.lineage,
+            QueryablePosition {
+                applied: self.applied,
+                version: self.partition_version,
+            },
+        )
+        .context("projection checkpoint verification failed")?;
+        let target = ProjectionTarget {
+            graph: GraphId(self.graph),
+            generation: GraphGeneration(self.generation),
+            lineage: self.lineage,
+            partition: self.applied.partition,
+        };
+        Ok(Arc::new(ProjectionBinding::new(target, read, control)?))
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoints {
+    record: Entity,
+    candidates: [Checkpoint; 2],
+}
+impl Checkpoints {
+    fn open(self, timeout: Duration) -> anyhow::Result<(Entity, [Arc<ProjectionBinding>; 2])> {
+        let [a, b] = self.candidates;
+        anyhow::ensure!(
+            a.graph == b.graph
+                && a.applied.partition == b.applied.partition
+                && a.generation != b.generation
+                && a.lineage != b.lineage,
+            "expected two distinct generations and builds for one graph and source partition"
+        );
+        let control = ExecutionControl::new(Default::default(), timeout)?;
+        Ok((self.record, [a.open(&control)?, b.open(&control)?]))
+    }
+}
+#[cfg(all(target_os = "linux", feature = "projection-restore"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublisherConfig {
+    record: Entity,
+    root: PathBuf,
+    graph: std::num::NonZeroU64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceConfig {
     binding: Binding,
     coordinator: Endpoint,
     members: Vec<MemberEndpoint>,
     fixed_read_membership: Option<FixedReadMembership>,
+    projection_checkpoints: Option<Checkpoints>,
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    projection_publisher: Option<PublisherConfig>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +273,36 @@ async fn main() -> anyhow::Result<()> {
     let options = options(std::env::args().skip(1))?;
     let deadline = Duration::from_millis(options.timeout_ms);
     let mut config = read_config(Path::new(&options.config))?;
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    let publisher = if let Some(p) = config.projection_publisher.take() {
+        anyhow::ensure!(config.projection_checkpoints.is_none() && options.grpc.is_some() && options.http.ip().is_loopback() && p.root.is_absolute()
+            && config.binding.cohort.members.iter().any(|m|m.shard==u64::from(p.record.partition)),
+            "publisher requires exclusive projection mode, loopback, an absolute root and a configured record partition");
+        Some((
+            p.record,
+            checkpoint_object_store::projection_publication::Publisher::open(&p.root, p.graph)?,
+        ))
+    } else {
+        None
+    };
+    let projection = if let Some(checkpoints) = config.projection_checkpoints.take() {
+        anyhow::ensure!(
+            options.grpc.is_some() && options.http.ip().is_loopback(),
+            "projection checkpoints require loopback HTTP and gRPC"
+        );
+        anyhow::ensure!(
+            config
+                .binding
+                .cohort
+                .members
+                .iter()
+                .any(|m| m.shard == u64::from(checkpoints.record.partition)),
+            "release vertex partition is outside the configured cohort"
+        );
+        Some(checkpoints.open(deadline)?)
+    } else {
+        None
+    };
     let membership = config.fixed_read_membership.take();
     let (config, routes) = config.routes(deadline)?;
     let gateway = if let Some(m) = membership {
@@ -224,22 +332,50 @@ async fn main() -> anyhow::Result<()> {
             return Err(error.into());
         }
     };
-    let grpc = match options.grpc {
-        None => None,
-        Some(bind) => match gateway.bind_grpc(bind, deadline).await {
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    let serves_publisher = publisher.is_some();
+    let serves_checkpoints = projection.is_some();
+    let grpc = if let Some(bind) = options.grpc {
+        let bound = match projection {
+            Some((record, candidates)) => {
+                gateway
+                    .bind_grpc_with_published_projections(bind, deadline, record, candidates)
+                    .await
+            }
+            None => {
+                #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+                if let Some((record, root)) = publisher {
+                    gateway
+                        .bind_grpc_with_projection_publisher(bind, deadline, record, root)
+                        .await
+                } else {
+                    gateway.bind_grpc(bind, deadline).await
+                }
+                #[cfg(not(all(target_os = "linux", feature = "projection-restore")))]
+                gateway.bind_grpc(bind, deadline).await
+            }
+        };
+        match bound {
             Ok(grpc) => Some(grpc),
             Err(error) => {
                 http.shutdown().await;
                 gateway.shutdown().await;
                 return Err(error.into());
             }
-        },
+        }
+    } else {
+        None
     };
     let announce = (|| -> anyhow::Result<()> {
-        println!(
-            "{}",
-            serde_json::json!({"pid":std::process::id(),"http":http.local_addr(),"grpc":grpc.as_ref().map(|service|service.local_addr()),"grpc_api":grpc.as_ref().map(|_|"velagraph.public.managed.v1"),"state":"serving_live_managed_cohort","api":"velagraph.http.preview1","restore_supported":false,"production_ready":false})
-        );
+        let mut ready = serde_json::json!({"pid":std::process::id(),"http":http.local_addr(),"grpc":grpc.as_ref().map(|service|service.local_addr()),"grpc_api":grpc.as_ref().map(|_|"velagraph.public.managed.v1"),"state":"serving_live_managed_cohort","api":"velagraph.http.preview1","restore_supported":false,"production_ready":false});
+        if serves_checkpoints {
+            ready["projection_mode"] = "sealed_checkpoints".into();
+        }
+        #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+        if serves_publisher {
+            ready["projection_mode"] = "leased_publisher".into();
+        }
+        println!("{ready}");
         std::io::stdout().flush()?;
         Ok(())
     })();

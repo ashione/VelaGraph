@@ -1545,6 +1545,63 @@ impl Service {
             bind,
             deadline,
             reads,
+            None,
+        )
+        .await
+    }
+    /// Serve ObservePoint against the committed `release` property at a trusted
+    /// vertex. Both host-admitted builds must belong to the same graph and source
+    /// partition. Point requests still name their exact intended identity. An
+    /// unresolved release or unverified cut makes new point reads unavailable.
+    /// After replay passes a cut, this binding must have witnessed the exact
+    /// offset/version pair to continue serving it. A fresh binding starts cold.
+    /// Each request certifies the release at the sampled coordinator head.
+    pub async fn bind_grpc_with_published_projections(
+        &self,
+        bind: SocketAddr,
+        deadline: Duration,
+        record: Entity,
+        candidates: [Arc<crate::routing::projection::ProjectionBinding>; 2],
+    ) -> Result<GrpcService> {
+        let a = candidates[0].target();
+        let b = candidates[1].target();
+        if a.graph != b.graph || a.partition != b.partition || a == b {
+            return Err(Error::Identity);
+        }
+        grpc::bind(
+            self.state.clone(),
+            self.stop.subscribe(),
+            bind,
+            deadline,
+            GrpcReadServices::default(),
+            Some((record, grpc::projection::Candidates::Admitted(candidates))),
+        )
+        .await
+    }
+    /// Bind the existing point RPC to a host-selected publisher and committed graph record.
+    /// The collector shares the per-call lease with the actual native reader.
+    #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+    pub async fn bind_grpc_with_projection_publisher(
+        &self,
+        bind: SocketAddr,
+        deadline: Duration,
+        record: Entity,
+        root: checkpoint_object_store::projection_publication::Publisher,
+    ) -> Result<GrpcService> {
+        grpc::bind(
+            self.state.clone(),
+            self.stop.subscribe(),
+            bind,
+            deadline,
+            GrpcReadServices::default(),
+            Some((
+                record,
+                grpc::projection::Candidates::Publisher {
+                    root: Arc::new(root),
+                    #[cfg(test)]
+                    after_pin: Default::default(),
+                },
+            )),
         )
         .await
     }

@@ -94,15 +94,40 @@ impl ProjectionSpool {
 
     /// Reserve one generation slot before starting a build.
     pub fn begin(&mut self, id: &str) -> Result<PathBuf> {
+        self.begin_inner(id, None)
+    }
+
+    /// Admit a build only when the spool filesystem has space for the estimated
+    /// additional peak bytes and the requested free-space floor. Sampled under
+    /// the spool lock before creating the directory. This does not reserve blocks.
+    pub fn begin_with_disk_budget(
+        &mut self,
+        id: &str,
+        estimated_peak_bytes: u64,
+        reserve_bytes: u64,
+    ) -> Result<PathBuf> {
+        self.begin_inner(id, Some((estimated_peak_bytes, reserve_bytes)))
+    }
+
+    fn begin_inner(&mut self, id: &str, budget: Option<(u64, u64)>) -> Result<PathBuf> {
         safe_id(id)?;
         self.finish_retirement()?;
         if self.pending()?.len() >= self.limit.get() {
             return Err(Error::Limit);
         }
+        if let Some((peak, reserve)) = budget {
+            self.check_disk_budget(peak, reserve)?;
+        }
         let path = self.root.join(format!("pending-{id}"));
         fs::create_dir(&path)?;
         File::open(&self.root)?.sync_all()?;
         Ok(path)
+    }
+
+    /// Recheck free space before rebuilding an interrupted, unsealed input.
+    pub fn check_disk_budget(&self, peak: u64, reserve: u64) -> Result<()> {
+        let available = super::projection::filesystem_available(&self.root)?;
+        super::projection::check_disk_budget("projection build", available, peak, reserve)
     }
 
     /// Locate a generation for resuming a build. Never change an input after

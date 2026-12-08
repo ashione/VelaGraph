@@ -1321,6 +1321,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             Duration::from_secs(15),
             Default::default(),
+            None,
         )
         .await
         .unwrap();

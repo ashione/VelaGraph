@@ -556,6 +556,7 @@ pub(super) async fn bind(
     bind: SocketAddr,
     deadline: Duration,
     reads: GrpcReadServices,
+    published: Option<(Entity, projection::Candidates)>,
 ) -> Result<GrpcService> {
     if !bind.ip().is_loopback() || *gateway_stop.borrow() {
         return Err(Error::Rejected);
@@ -622,16 +623,23 @@ pub(super) async fn bind(
             state: state.clone(),
             deadline,
         });
-        let projection = reads.projection.map(|binding| Admitted {
-            inner: projection_proto::projection_service_server::ProjectionServiceServer::new(
-                projection::Handler(binding),
-            )
-            .max_decoding_message_size(MAX_REQUEST_BYTES)
-            .max_encoding_message_size(MAX_RESPONSE_BYTES),
-            drain: draining.clone(),
-            state: state.clone(),
-            deadline,
-        });
+        let projection = published
+            .map(|(record, candidates)| projection::Handler::Published {
+                state: state.clone(),
+                record,
+                candidates,
+            })
+            .or_else(|| reads.projection.map(projection::Handler::Fixed))
+            .map(|handler| Admitted {
+                inner: projection_proto::projection_service_server::ProjectionServiceServer::new(
+                    handler,
+                )
+                .max_decoding_message_size(MAX_REQUEST_BYTES)
+                .max_encoding_message_size(MAX_RESPONSE_BYTES),
+                drain: draining.clone(),
+                state: state.clone(),
+                deadline,
+            });
         let queries = QueryServiceServer::new(handler)
             .max_decoding_message_size(MAX_REQUEST_BYTES)
             .max_encoding_message_size(MAX_RESPONSE_BYTES);
@@ -926,4 +934,4 @@ impl GraphService for Handler {
 }
 
 #[path = "managed_gateway_grpc_projection.rs"]
-mod projection;
+pub(super) mod projection;

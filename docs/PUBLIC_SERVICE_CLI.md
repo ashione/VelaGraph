@@ -103,6 +103,26 @@ check. Library Gateway, coordinator and GraphService legacy wires are retired
 in #275/#277/#279. Cross-language, HTTP-surface and readiness gates remain;
 see [current RPC audit](RPC_MIGRATION_STATUS.md).
 
+## Serving sealed projection checkpoints
+
+The ordinary `graph-service` binary can serve two preinstalled, immutable RocksDB projection checkpoints on its loopback listeners. Omit `projection_checkpoints` to retain the usual service configuration. Enabling it requires both `--http` and `--grpc`. Successful startup adds `"projection_mode":"sealed_checkpoints"` to the announcement.
+
+Start with two trusted single-partition release JSON objects from the publisher. Each contains `graph`, `generation`, physical `lineage` as the native byte array, `applied` (source incarnation, pair, view and offset), and `partition_version`. Use absolute paths to the native checkpoint directories containing `CURRENT`. For example, this overlays a working cohort configuration with a release vertex and the two local paths:
+
+```sh
+jq --slurpfile old release-g3.json --slurpfile new release-g4.json \
+   --arg a /srv/vela/g3/ready/accounts/db --arg b /srv/vela/g4/ready/accounts/db \
+   '.projection_checkpoints = {record:{partition:7,id:1},
+      candidates:[($old[0] + {path:$a}), ($new[0] + {path:$b})]}' \
+   service.json > service-with-projections.json
+```
+
+Use the normal startup command with `--config service-with-projections.json`. Provision and verify artifact contents before launch, and keep both directories immutable while serving. The operator binds the logical graph and generation to each independently verified build. On one read-only native handle per candidate the server checks the format, exact source roster and sealed baseline, build identity, and native partition version. A replay cursor or mismatch rejects startup before either public listener opens. This mode opens existing files directly. Remote object transport, artifact digest verification and live source replay stay with the provisioning workflow.
+
+The publisher creates the configured vertex and conditionally updates its `release` property through the managed write API. Store the complete serialized release JSON as a managed `Text` value, omitting the local `path` field. Configuring the checkpoint files alone leaves that vertex untouched. Each new `ProjectionService.ObservePoint` request checks its explicit target against that committed property. Protect publication writes using the trusted loopback deployment boundary. An unavailable release, a checkpoint behind its cut, or an unproved historical offset/version pair returns `UNAVAILABLE / QUERY_UNAVAILABLE`. A retired target under a valid release returns `FAILED_PRECONDITION / IDENTITY_MISMATCH`. After a valid publication has been verified, a higher caller minimum returns `Pending`. A fixed graph session keeps its pinned graph version across publication while its owning process lives. Restart opens the checkpoints again and requires fresh cut evidence. The service can verify the current sealed pair; a numerically later checkpoint cannot prove a prior pair.
+
+An in-flight point read that has selected the old release and read its replica can finish with the old target, applied offset, partition version and row, even after another call on the same connection observes the new release. A fresh call requesting the retired target then receives `IDENTITY_MISMATCH`.
+
 ## Process acceptance scope
 
 `public_service_process` starts three independent durable managed node processes
