@@ -41,10 +41,15 @@ fn changes(updated: bool, reverse: bool) -> Value {
     } else {
         json!({"op":"set", "id":30, "entries":[entry(6,0,10)]})
     };
-    json!([
-        {"op":"set", "id":10, "entries":left},
-        {"op":"set", "id":20, "entries":right}, last
-    ])
+    let mut rows = vec![
+        json!({"op":"set", "id":10, "entries":left}),
+        json!({"op":"set", "id":20, "entries":right}),
+        last,
+    ];
+    if !updated {
+        rows.push(json!({"op":"set", "id":50, "entries":[entry(15,0,20)]}));
+    }
+    Value::Array(rows)
 }
 
 fn check_contents(version: u64, mut point: impl FnMut(u64, i64) -> PointRead) {
@@ -57,12 +62,23 @@ fn check_contents(version: u64, mut point: impl FnMut(u64, i64) -> PointRead) {
             } else {
                 vec![7, 7]
             },
-            if version == 1 { vec![8] } else { vec![2, 8] },
+            match version {
+                1 => vec![8],
+                2 => vec![2, 8],
+                3 => vec![8, 12],
+                _ => panic!("unexpected test version {version}"),
+            },
         ),
         (10, vec![], vec![]),
     ] {
         let last = (version == 1).then(|| if time < 10 { vec![6] } else { vec![] });
-        for (parent, expected) in [(10, Some(left)), (20, Some(right)), (30, last), (40, None)] {
+        for (parent, expected) in [
+            (10, Some(left)),
+            (20, Some(right)),
+            (30, last),
+            (40, None),
+            (50, Some(vec![15])),
+        ] {
             let mut result = point(parent, time);
             assert_eq!(result.version, version);
             if let Some(ids) = &mut result.ids {
@@ -108,9 +124,9 @@ fn ffi_point(handle: u64, version: u64, parent: u64, time: i64) -> PointRead {
 
 fn parents(version: u64) -> Vec<u64> {
     if version == 1 {
-        vec![10, 20, 30]
+        vec![10, 20, 30, 50]
     } else {
-        vec![10, 20]
+        vec![10, 20, 50]
     }
 }
 
@@ -223,4 +239,21 @@ fn replay_parent_contents_survive_redelivery_after_reopen() {
     check(&reopened, next, 2);
     reopened.apply(&event, &control).unwrap();
     check(&reopened, next, 2);
+
+    let latest = Position { offset: 12, ..cut };
+    let replacement = Event {
+        position: latest,
+        previous: next.offset,
+        changes: serde_json::from_value(json!([
+            {"op":"set", "id":20, "entries":[entry(8,0,10), entry(12,5,10)]}
+        ]))
+        .unwrap(),
+    };
+    reopened.apply(&replacement, &control).unwrap();
+    check(&reopened, latest, 3);
+    drop(reopened);
+    let replica = ReplayReplica::open(&db, true).unwrap();
+    check(&replica, latest, 3);
+    replica.apply(&event, &control).unwrap();
+    check(&replica, latest, 3);
 }
