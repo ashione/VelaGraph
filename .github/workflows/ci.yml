@@ -153,7 +153,7 @@ jobs:
           cargo test --locked --test managed_process --no-run --message-format=json > "$TMPDIR/cargo.jsonl"
           member=$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "managed_process" and .executable != null) | .executable] | select(length == 1) | first' "$TMPDIR/cargo.jsonl")
           docker pull "$RUNTIME_IMAGE"
-          python3 scripts/raft-compose/fixed_read.py --member "$member" \
+          python3 scripts/raft-compose/fixed_read.py --placement-probe "$member" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
       - name: Retain five-container election evidence
@@ -163,6 +163,7 @@ jobs:
           name: fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/result.json
+            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/*-placement.json
             ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/*.log
           if-no-files-found: warn
           retention-days: 7

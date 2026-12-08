@@ -15,6 +15,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from placement import graph_keys
 from run import Cluster, NODES, sha256, until
 
 # The managed gateway's fixed mapping is partition == shard. Group 9 coordinates 7 and 8.
@@ -286,7 +287,69 @@ def verify_fresh_fixture(address):
         post(address, "queries:close", dict(session=session))
 
 
-def scenario(binary, root, topology):
+def fixed_inventory(reports, config, containers, version):
+    vertices = [(v["partition"], int(v["id"])) for _, v, _ in LABEL_VERTICES]
+    edges = [(s["partition"], int(s["id"]), label, eid, t["partition"], int(t["id"]))
+             for _, eid, s, t, label in LABEL_EDGES]
+    roles = {(shard, node): name for name, shard, node in MEMBERS}
+    by_shard = {r["shard"]: r for r in reports}
+    if len(reports) != 2 or len(config["members"]) != 2 or set(by_shard) != {7, 8}:
+        raise ValueError("expected exactly two participant inventories")
+    inventory = []
+    for route in config["members"]:
+        identity = route["identity"]
+        partition = identity["target"]["shard"]
+        report = by_shard[partition]
+        service = roles[(partition, identity["node"])]
+        expected = graph_keys(partition, vertices, edges)
+        actual = sorted(bytes(k).hex() for k in report["keys"])
+        if (report["identity"] != identity or identity["group"] != partition or report["endpoint"] != route["endpoint"]
+                or report["epoch"] != identity["target"]["epoch"] or report["version"] != version
+                or report["applied_prefix"] < version or actual != expected):
+            raise ValueError(f"incorrect placement on {service} at V{version}: {report}")
+        inventory.append(dict(service=service, container=containers[service], partition=partition,
+                              vertices=[dict(vertex=v, labels=labels) for _, v, labels in LABEL_VERTICES
+                                        if v["partition"] == partition],
+                              owned_edges=[edge(i, s, t, label)["edge"] for _, i, s, t, label in LABEL_EDGES
+                                           if s["partition"] == partition],
+                              expected_keys=expected, actual_keys=actual,
+                              **{k: v for k, v in report.items() if k != "keys"}))
+    if {r["partition"] for r in inventory} != {7, 8} or len({r["container"] for r in inventory}) != 2:
+        raise ValueError("expected two distinct owners")
+    return inventory
+
+
+def collect_placement(helper, root, phase, config, containers, version):
+    path = root / f"{phase}-placement.json"
+    env = dict(os.environ, FIXED_PLACEMENT_ROUTES=json.dumps(config),
+               FIXED_PLACEMENT_VERSION=str(version), FIXED_PLACEMENT_OUTPUT=str(path))
+    with (root / f"{phase}-placement.log").open("w") as log:
+        subprocess.run([helper, "compose_fixed::placement", "--exact", "--ignored", "--nocapture"],
+                       env=env, stdout=log, stderr=subprocess.STDOUT, timeout=25, check=True)
+    reports = json.loads(path.read_text())
+    inventory = fixed_inventory(reports, config, containers, version)
+    if phase == "after":
+        # Keep the real reports intact. Both partitions own an edge numbered 10.
+        swapped = [dict(r, keys=r["keys"].copy()) for r in reports]
+        indices = []
+        for r in swapped:
+            canonical = b"graph/v2/p/" + r["shard"].to_bytes(4, "big") + b"/edge/" + (10).to_bytes(8, "big")
+            indices.append(r["keys"].index(list(canonical)))
+        left, right = (r["keys"] for r in swapped)
+        i, j = indices
+        left[i], right[j] = right[j], left[i]
+        try:
+            fixed_inventory(swapped, config, containers, version)
+        except ValueError as exc:
+            (root / "wrong-owner-placement.json").write_text(json.dumps(
+                dict(version=version, swapped_edge_id=10, rejection=str(exc), reports=swapped), indent=2))
+        else:
+            raise AssertionError("equal-ID edge records on the wrong shards were accepted")
+    return inventory
+
+
+def scenario(binary, root, topology, placement=None):
+    inventories = {}
     # Discover the elected identity before constructing each gateway route.
     old_name, old_status, config = routes(topology, None, 0)
     stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
@@ -296,6 +359,8 @@ def scenario(binary, root, topology):
             old_version = seed_label_fixture(address)
             before = read_cut(address, old_version, [10])
             labels_before = read_label_paths(address, old_version)
+            if placement:
+                inventories["before"] = placement("before", config, old_version)
             worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
             worker.start()
             committed_after(commits, 0, time.monotonic() + 10)
@@ -353,8 +418,11 @@ def scenario(binary, root, topology):
                 if isinstance(item, Exception):
                     raise item
             labels_after = read_label_paths(recovered, old_version)
+            if placement:
+                inventories["after"] = placement("after", config, old_version)
             quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
-            return dict(quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
+            return dict(**({"placement": inventories} if placement else {}),
+                        quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
                         label_paths=dict(vertices=[dict(vertex=v, labels=labels) for _, v, labels in LABEL_VERTICES],
                                          edges=[edge(i, s, t, label)["edge"] for _, i, s, t, label in LABEL_EDGES],
                                          before=labels_before, after=labels_after),
@@ -429,9 +497,12 @@ def main():
     parser.add_argument("--member", required=True, type=Path, help="Linux managed_process test executable")
     parser.add_argument("--gateway", required=True, type=Path, help="host graph-service executable")
     parser.add_argument("--image", required=True, help="compatible local Linux runtime image")
+    parser.add_argument("--placement-probe", type=Path, help="host managed_process executable for exact-version key checks")
     args = parser.parse_args()
     if not all(os.access(p, os.X_OK) for p in [args.member, args.gateway]):
         parser.error("both binaries must be executable")
+    if args.placement_probe and not os.access(args.placement_probe, os.X_OK):
+        parser.error("placement probe must be executable on the host")
     root = Path(tempfile.mkdtemp(prefix="velagraph-fixed-compose-"))
     print(f"Evidence directory: {root}", flush=True)
     image_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True).strip()
@@ -443,7 +514,12 @@ def main():
                       for name, _, _ in MEMBERS}
         if len(set(containers.values())) != 5 or not all(containers.values()):
             raise RuntimeError(f"expected five distinct running containers: {containers}")
-        result = scenario(args.gateway.resolve(), root, cluster)
+        def placement(phase, config, version):
+            return collect_placement(args.placement_probe.resolve(), root, phase, config, containers, version)
+
+        result = scenario(args.gateway.resolve(), root, cluster, placement if args.placement_probe else None)
+        if args.placement_probe:
+            result["placement_probe_sha256"] = sha256(args.placement_probe)
         victim = containers[result["old_leader"][0]]
         follower = containers[result["quorum_loss"]["killed_follower"]]
         for killed_id in (victim, follower):
