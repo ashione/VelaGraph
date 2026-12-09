@@ -11,6 +11,7 @@ pub struct Meter {
     puts: AtomicU64,
     gets: AtomicU64,
     pub blob_gets: AtomicU64,
+    pub created_blobs: AtomicU64,
     pub obstruct_during_blob: Mutex<Option<std::path::PathBuf>>,
     sent: AtomicU64,
     read: AtomicU64,
@@ -42,7 +43,11 @@ impl ObjectStore for Meter {
                 source: std::io::Error::other("interrupted").into(),
             });
         }
-        self.inner.put_opts(p, data, o).await
+        let result = self.inner.put_opts(p, data, o).await?;
+        if p.as_ref().contains("/blobs/") {
+            self.created_blobs.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(result)
     }
     async fn put_multipart_opts(
         &self,
