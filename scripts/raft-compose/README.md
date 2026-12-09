@@ -148,3 +148,20 @@ in both directions before the fault and again at the original version through
 the replacement gateway after later writes. The `label_paths` evidence retains
 the vertex and edge tuples, exact query text, expected paths and returned
 pages. These additional reads run outside the election recovery timer.
+
+The Linux Compose job also passes `--placement-probe "$member"`. On another
+host architecture, pass the host build of the same `managed_process` target.
+The probe gets the coordinator's terminal proof for the original version and
+uses the mapped loopback endpoints to read each participant's versioned storage
+snapshot. The driver compares all graph keys against the fixture tuples,
+including source-owned edge records and both endpoints' labeled adjacency keys.
+`result.json` retains `placement.before` and `placement.after` with endpoint,
+container ID, replica identity, version, applied prefix, local sequence, and
+expected and observed keys. Both inventories run outside the recovery timer.
+The job retains both raw participant reports and a negative control that exchanges
+the two edge-10 records while preserving the key count on each shard.
+The eight seed receipts must advance from V1 through V8. The result records
+the fault-to-visible-ack time for the writer's interrupted request ID separately
+from the fault-to-fixed-read and fault-to-final-verification times.
+The external fixture runner continues to record its configured endpoint and
+lifecycle evidence separately.

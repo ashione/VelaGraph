@@ -6,18 +6,23 @@ import subprocess
 
 
 def expected_keys(partition, vertices, edges):
-    prefix = b"graph/v2/p/" + partition.to_bytes(4, "big") + b"/"
-    keys = [prefix + b"vertex/" + vertex.to_bytes(8, "big")
-            for owner, vertex, _ in vertices if owner == partition]
-    # All fixture edges connect local vertex 1 on the indicated partitions.
-    endpoint = (1).to_bytes(8, "big") + b"/"
-    for source, label, edge, target in edges:
-        edge_id = edge.to_bytes(8, "big")
-        qualified = label.encode() + b"/" + source.to_bytes(4, "big") + edge_id
+    # The observed fixture's edge endpoints all have local ID 1.
+    return graph_keys(partition, [(owner, vertex) for owner, vertex, _ in vertices],
+                      [(source, 1, label, edge, target, 1) for source, label, edge, target in edges])
+
+
+def graph_keys(partition, vertices, edges):
+    def key(kind, local_id):
+        return (b"graph/v2/p/" + partition.to_bytes(4, "big") + b"/" + kind
+                + b"/" + local_id.to_bytes(8, "big"))
+
+    keys = [key(b"vertex", vertex) for owner, vertex in vertices if owner == partition]
+    for source, origin, label, edge, target, end in edges:
+        suffix = b"/" + label.encode() + b"/" + source.to_bytes(4, "big") + edge.to_bytes(8, "big")
         if source == partition:
-            keys.extend([prefix + b"edge/" + edge_id, prefix + b"out/" + endpoint + qualified])
+            keys.extend([key(b"edge", edge), key(b"out", origin) + suffix])
         if target == partition:
-            keys.append(prefix + b"in/" + endpoint + qualified)
+            keys.append(key(b"in", end) + suffix)
     return sorted(key.hex() for key in keys)
 
 

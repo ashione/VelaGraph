@@ -83,3 +83,60 @@ async fn member() -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Read each participant's storage keys at the exact certified cut used by the gateway.
+#[tokio::test]
+#[ignore = "requires the running local managed fixture"]
+async fn placement() -> anyhow::Result<()> {
+    #[derive(Deserialize)]
+    struct Route {
+        identity: Identity,
+        endpoint: SocketAddr,
+    }
+
+    #[derive(Deserialize)]
+    struct Routes {
+        coordinator: Route,
+        members: Vec<Route>,
+    }
+
+    fn client(route: &Route) -> anyhow::Result<Client> {
+        anyhow::ensure!(
+            route.endpoint.ip().is_loopback(),
+            "expected a loopback fixture endpoint"
+        );
+        Ok(Client::new_grpc(
+            route.endpoint,
+            route.identity.clone(),
+            BUDGET,
+        )?)
+    }
+
+    let routes: Routes = serde_json::from_str(&std::env::var("FIXED_PLACEMENT_ROUTES")?)?;
+    let version = std::env::var("FIXED_PLACEMENT_VERSION")?.parse()?;
+    let coordinator = client(&routes.coordinator)?;
+    let proof = NodeRef::Remote(&coordinator)
+        .terminal(&authority(), 1, version)
+        .await?;
+    let mut participants = Vec::new();
+    for route in routes.members {
+        let member = client(&route)?;
+        let snap = NodeRef::Remote(&member)
+            .read_terminal(&route.identity.target, limit(), &proof)
+            .await?;
+        let keys: Vec<_> = snap
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(b"graph/v2/p/"))
+            .collect();
+        participants.push(serde_json::json!({
+            "identity": route.identity, "endpoint": route.endpoint, "shard": snap.shard,
+            "epoch": snap.epoch, "version": snap.version, "applied_prefix": snap.applied_prefix,
+            "local_sequence": snap.local_sequence, "keys": keys,
+        }));
+    }
+    atomic_json(
+        Path::new(&std::env::var("FIXED_PLACEMENT_OUTPUT")?),
+        &participants,
+    )
+}
