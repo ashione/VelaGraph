@@ -278,6 +278,8 @@ async fn upload_rejects_over_budget_member_before_native_open() {
 
 #[tokio::test]
 async fn sealed_set_retry_restores_order_and_positions() {
+    use std::sync::atomic::Ordering;
+
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let sealed = dir.join("input");
@@ -286,20 +288,50 @@ async fn sealed_set_retry_restores_order_and_positions() {
     let store = writer(backend.clone());
     let read = reader(backend.clone(), Limits::default());
     let plan = roster();
-    let old = store.upload_set(&sealed, "old", &plan).await.unwrap();
-    let beta = sha(b"projection-set-v1/new/beta");
-    for failure in [
-        Key::from(format!("fixture/projections/{beta}/checkpoint.json")),
-        object("new"),
-    ] {
-        *backend.fail_before.lock().unwrap() = Some(failure);
-        assert!(store.upload_set(&sealed, "new", &plan).await.is_err());
-        assert!(backend.get(&object("new")).await.is_err());
-        *backend.fail_before.lock().unwrap() = None;
+    let previous = dir.join("previous");
+    build(&previous, 11);
+    let old = store.upload_set(&previous, "old", &plan).await.unwrap();
+    // All subsequent attempts have only the sealed checkpoints available.
+    for name in plan.keys() {
+        fs::remove_dir_all(sealed.join(name).join("work")).unwrap();
     }
-    read.download_set(&old, &plan, &dir.join("old"))
-        .await
-        .unwrap();
+    for generation in ["partial", "new"] {
+        let member_key = |name: &str| {
+            let id = sha(format!("projection-set-v1/{generation}/{name}").as_bytes());
+            Key::from(format!("fixture/projections/{id}/checkpoint.json"))
+        };
+        let before_set = generation == "new";
+        let failure = if before_set {
+            object(generation)
+        } else {
+            member_key("beta")
+        };
+        *backend.fail_before.lock().unwrap() = Some(failure);
+        assert!(store.upload_set(&sealed, generation, &plan).await.is_err());
+        backend.head(&member_key("alpha")).await.unwrap();
+        let beta = backend.head(&member_key("beta")).await;
+        if before_set {
+            beta.unwrap();
+        } else {
+            assert!(matches!(beta, Err(object_store::Error::NotFound { .. })));
+        }
+        assert!(matches!(
+            backend.head(&object(generation)).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        let dst = dir.join(format!("old-after-{generation}"));
+        read.download_set(&old, &plan, &dst).await.unwrap();
+        read_checked(&dst.join("ready"), 11, 0, 1);
+        *backend.fail_before.lock().unwrap() = None;
+        let blobs = backend.created_blobs.load(Ordering::Relaxed);
+        assert!(blobs > 0);
+        let resumed = store.upload_set(&sealed, generation, &plan).await.unwrap();
+        assert_eq!(backend.created_blobs.load(Ordering::Relaxed), blobs);
+        let dst = dir.join(format!("resumed-{generation}"));
+        read.download_set(&resumed, &plan, &dst).await.unwrap();
+        read_checked(&dst.join("ready"), 23, 0, 1);
+    }
     let receipt = store.upload_set(&sealed, "new", &plan).await.unwrap();
     let mut reordered = plan.clone();
     reordered.get_mut("alpha").unwrap().reverse();
@@ -427,11 +459,24 @@ async fn incomplete_swapped_or_corrupt_members_never_become_ready() {
         .download_set(&r, &missing, &d.join("missing"))
         .await
         .is_err());
-    for mutation in ["swap", "mixed", "corrupt", "missing"] {
+    // A valid beta receipt from another set has the right partition and cut.
+    // Re-pin the envelope so only the member identity can explain rejection.
+    let other = store.upload_set(&root, "other", &plan).await.unwrap();
+    let other_raw = backend
+        .get(&object("other"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(sha(&other_raw), other.manifest_sha256);
+    let other_set: Value = serde_json::from_slice(&other_raw).unwrap();
+    for mutation in ["swap", "mixed", "foreign-beta", "corrupt", "missing"] {
         let mut m = original.clone();
         match mutation {
             "swap" => m["members"]["alpha"] = m["members"]["beta"].clone(),
             "mixed" => m["generation"] = json!("other"),
+            "foreign-beta" => m["members"]["beta"] = other_set["members"]["beta"].clone(),
             "corrupt" => m["members"]["beta"]["manifest_sha256"] = json!("0".repeat(64)),
             _ => {
                 m["members"].as_object_mut().unwrap().remove("beta");
@@ -454,7 +499,12 @@ async fn incomplete_swapped_or_corrupt_members_never_become_ready() {
             manifest_sha256: sha(encoded.as_bytes()),
         };
         let dst = d.join(mutation);
-        assert!(read.download_set(&forged, &plan, &dst).await.is_err());
+        let err = read.download_set(&forged, &plan, &dst).await.unwrap_err();
+        if mutation == "foreign-beta" {
+            assert!(
+                matches!(err, Error::Invalid(reason) if reason == "unexpected member identity")
+            );
+        }
         assert!(!dst.join("ready").exists());
     }
     backend.put(&object("base"), raw.into()).await.unwrap();
