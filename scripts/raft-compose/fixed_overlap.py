@@ -117,6 +117,18 @@ def http_outcome(fn, *args):
         return dict(http=e.code, error=json.load(e))
 
 
+def check_submit_outcome(response, expected):
+    if response["http"] == 200:
+        prior = response["result"]
+        visible = prior.get("status", {}).get("visible")
+        check(isinstance(visible, bool) and prior == {
+            **expected, "status": {**expected["status"], "visible": visible}
+        }, (prior, expected))
+    else:
+        check(response == dict(http=503, error={"api": "velagraph.http.preview1",
+                                               "error": {"code": "outcome_unknown"}}), response)
+
+
 def run(args, root, cluster, evidence):
     events = evidence["events"]
     def record(stage, **details):
@@ -172,12 +184,14 @@ def run(args, root, cluster, evidence):
         record("released_after_exit")
         old_read, old_write = read.result(timeout=7), write.result(timeout=7)
         record("original_responses", read=old_read, write=old_write)
-        for response in (old_read, old_write):
-            if response['http'] != 200:
-                check((response['http'], response['error']) in [
-                    (http, {"api": "velagraph.http.preview1", "error": {"code": code}})
-                    for http, code in ((503,"outcome_unknown"), (503,"query_unavailable"), (504,"query_deadline"))
-                ], response)
+        if old_read['http'] != 200:
+            check((old_read['http'], old_read['error']) in [
+                (http, {"api": "velagraph.http.preview1", "error": {"code": code}})
+                for http, code in ((503, "outcome_unknown"), (503, "query_unavailable"), (504, "query_deadline"))
+            ], old_read)
+        expected = dict(type="write", external_id=body["external_id"], transaction_id=bytes(prepared["transaction"]).hex(),
+                        status=dict(type="committed", ordinal="9", visible=True))
+        check_submit_outcome(old_write, expected)
 
     new, promoted, config = f.routes(cluster, old, status["term"])
     record("replacement_leader", name=new, term=promoted["term"], routes=config)
@@ -191,13 +205,7 @@ def run(args, root, cluster, evidence):
             retry = pool.submit(timed, f.post, addr, "writes:submit", body)
             read_at, evidence["recovered_v8"] = full_read.result(timeout=15)
             ack_at, receipt = retry.result(timeout=7)
-        expected = dict(type="write", external_id=body["external_id"], transaction_id=bytes(prepared["transaction"]).hex(),
-                        status=dict(type="committed", ordinal="9", visible=True))
-        check(receipt == expected, (receipt, expected))
-        if old_write['http'] == 200:
-            prior = old_write['result']
-            check(prior['external_id'] == receipt['external_id'] and prior['transaction_id'] == receipt['transaction_id']
-                  and prior['status']['ordinal'] == '9', prior)
+        check(receipt == expected and receipt["status"]["visible"] is True, (receipt, expected))
         events.extend(sorted([
             dict(stage="v8_complete", monotonic_ns=read_at, elapsed_ms=(read_at-fault)/1e6),
             dict(stage="original_id_visible", monotonic_ns=ack_at, elapsed_ms=(ack_at-fault)/1e6, receipt=receipt),
