@@ -378,7 +378,17 @@ impl ServiceProcess {
         drain_ms: u64,
         http: SocketAddr,
     ) -> anyhow::Result<Self> {
+        Self::start_on(config, output, drain_ms, http, "127.0.0.1:0".parse()?).await
+    }
+    async fn start_on(
+        config: &Path,
+        output: PathBuf,
+        drain_ms: u64,
+        http: SocketAddr,
+        grpc: SocketAddr,
+    ) -> anyhow::Result<Self> {
         let http_string = http.to_string();
+        let grpc_string = grpc.to_string();
         let mut command = Command::new(env!("CARGO_BIN_EXE_graph-service"));
         if !http.ip().is_loopback() {
             command.arg("--allow-insecure-network");
@@ -389,7 +399,7 @@ impl ServiceProcess {
             "--http",
             &http_string,
             "--grpc",
-            "127.0.0.1:0",
+            &grpc_string,
             "--allow-insecure-development",
             "--timeout-ms",
             "15000",

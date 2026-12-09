@@ -2,6 +2,10 @@
 //! process and this HTTP client. Not multi-host or global recovery evidence.
 include!("support/public_service_fixture.rs");
 
+#[cfg(unix)]
+#[path = "public_service_process/owner_replacement.rs"]
+mod owner_replacement;
+
 #[path = "public_service_process/fixed_membership.rs"]
 mod fixed_membership;
 
