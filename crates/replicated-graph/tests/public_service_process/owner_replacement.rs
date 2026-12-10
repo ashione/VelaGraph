@@ -1,8 +1,11 @@
 use super::*;
-use replicated_graph::managed_gateway::{Error, GatewayClient, Operation, Query, Reply, Session};
+use replicated_graph::managed_gateway::{
+    EdgeData, Entity, Error, GatewayClient, Mutation, Operation, Query, Reply, Session, Write,
+    WriteStatus,
+};
 use replicated_graph::remote::query::{QualifiedElement, QueryCompleteness, QueryRow};
 
-async fn open(client: &GatewayClient, version: Option<u64>) -> anyhow::Result<Session> {
+pub(super) async fn open(client: &GatewayClient, version: Option<u64>) -> anyhow::Result<Session> {
     let op = Operation::OpenSession {
         version,
         ttl_millis: 60_000,
@@ -23,7 +26,7 @@ fn traverse(session: &Session) -> Operation {
     }
 }
 
-async fn paths(
+pub(super) async fn paths(
     client: &GatewayClient,
     session: &Session,
     v: u64,
@@ -106,12 +109,63 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     assert_eq!(status, 200, "{body}");
     paths(&cached, &old, 3, &[10]).await?;
 
+    let peer_v4 = open(&surviving, Some(4)).await?;
+    paths(&surviving, &peer_v4, 4, &[10, 11]).await?;
+    let attempted = Write {
+        external_id: [5; 16],
+        mutation: Mutation::CreateEdge {
+            edge: EdgeData {
+                id: 12,
+                from: Entity {
+                    partition: 7,
+                    id: 1,
+                },
+                to: Entity {
+                    partition: 8,
+                    id: 2,
+                },
+                label: "link".into(),
+                properties: BTreeMap::new(),
+            },
+        },
+    };
+    let absent = Reply::Write {
+        external_id: attempted.external_id,
+        transaction_id: None,
+        status: WriteStatus::Absent,
+    };
+    let caller_budget = Duration::from_secs(1);
+
     // HTTP 100 Continue pins an admitted request while actual SIGTERM closes
     // both listeners. B must make an independent admission during this window.
     let mut held = admitted_partial_probe(http).await?;
     tokio::try_join!(owner.graceful_stop(), async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         wait_ingress_closed(http, grpc).await?;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            cached
+                .request(Operation::Submit(attempted.clone()), caller_budget)
+                .await,
+            Err(Error::Unknown)
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            surviving
+                .request(Operation::Status(attempted.clone()), BUDGET)
+                .await?,
+            absent
+        );
+        // An Absent status is a point-in-time observation. Check again after A exits.
+        let (status, committed) =
+            post(peer.address, "/preview1/writes:submit", edge(6, "13")).await?;
+        assert_eq!(status, 200, "{committed}");
+        assert_eq!(
+            committed["result"]["status"],
+            json!({"type":"committed","ordinal":"5","visible":true})
+        );
+        paths(&surviving, &peer_v4, 4, &[10, 11]).await?;
+        eprintln!("drain: warm Submit id=05*16 budget={caller_budget:?} elapsed={elapsed:?} result=Unknown; B status=Absent; B committed edge 13 at V5");
         // The old HTTP/2 connection can already be closed here. Only the
         // reachable peer and replacement must return a typed ownership error.
         let during_drain = cached.request(traverse(&old), BUDGET).await.unwrap_err();
@@ -122,7 +176,8 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
         );
         let new = open(&surviving, None).await?;
         assert_ne!(old.incarnation, new.incarnation);
-        paths(&surviving, &new, 4, &[10, 11]).await?;
+        assert_eq!(new.incarnation, peer_v4.incarnation);
+        paths(&surviving, &new, 5, &[10, 11, 13]).await?;
         // Getting A's complete response after B's read proves the old owner
         // actually remained live for the whole overlap.
         held.write_all(b"{}").await?;
@@ -136,7 +191,7 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
             + 4;
         let data: Value = serde_json::from_slice(&response[body..])?;
         assert_eq!(data["state"], "fixed_session_read_captured");
-        assert_eq!(data["version"], 4);
+        assert_eq!(data["version"], 5);
         Ok(())
     })?;
     assert_eq!(
@@ -144,6 +199,31 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
         Err(Error::Unknown)
     );
 
+    assert_eq!(
+        surviving
+            .request(Operation::Status(attempted.clone()), BUDGET)
+            .await?,
+        absent
+    );
+    paths(&surviving, &peer_v4, 4, &[10, 11]).await?;
+    // Only this explicit submit to B can now admit the original command.
+    let committed = surviving
+        .request(Operation::Submit(attempted.clone()), BUDGET)
+        .await?;
+    assert!(
+        matches!(&committed, Reply::Write { external_id, transaction_id: Some(_),
+        status: WriteStatus::Committed { ordinal: 6, visible: true } } if *external_id == attempted.external_id),
+        "{committed:?}"
+    );
+    assert_eq!(
+        surviving
+            .request(Operation::Status(attempted), BUDGET)
+            .await?,
+        committed
+    );
+    eprintln!(
+        "after A exit: B status=Absent before explicit Submit; recovered receipt={committed:?}"
+    );
     // Keep the original GatewayClient and its cached tonic channel. Rebinding
     // the sockets preserves the endpoint and binding, but changes the owner.
     let mut replacement = ServiceProcess::start_on(
@@ -157,7 +237,7 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     assert_eq!((replacement.address, replacement.grpc), (http, grpc));
     let new = open(&cached, None).await?;
     assert_ne!(old.incarnation, new.incarnation);
-    paths(&cached, &new, 4, &[10, 11]).await?;
+    paths(&cached, &new, 6, &[10, 11, 12, 13]).await?;
     assert_eq!(
         cached.request(traverse(&old), BUDGET).await,
         Err(Error::SessionUnavailable)
@@ -166,7 +246,7 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     assert_eq!(historical.incarnation, new.incarnation);
     paths(&cached, &historical, 3, &[10]).await?;
     eprintln!(
-        "rebound {grpc}; old V3 handle rejected, explicit V4 edges [10, 11], explicit V3 edge [10]"
+        "rebound {grpc}; old V3 handle rejected, explicit V6 edges [10, 11, 12, 13], explicit V3 edge [10]"
     );
     replacement.graceful_stop().await?;
     peer.graceful_stop().await?;

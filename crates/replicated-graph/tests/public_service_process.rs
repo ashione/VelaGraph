@@ -1306,9 +1306,19 @@ async fn admitted_partial_probe_with_timeout(
     address: SocketAddr,
     timeout_ms: u64,
 ) -> anyhow::Result<tokio::net::TcpStream> {
+    admitted_post(address, "/preview1/readiness", 2, timeout_ms).await
+}
+
+#[cfg(unix)]
+async fn admitted_post(
+    address: SocketAddr,
+    path: &str,
+    content_len: usize,
+    timeout_ms: u64,
+) -> anyhow::Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut socket = tokio::net::TcpStream::connect(address).await?;
-    socket.write_all(format!("POST /preview1/readiness HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\nx-velagraph-timeout-ms: {timeout_ms}\r\n\r\n").as_bytes()).await?;
+    socket.write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {content_len}\r\nExpect: 100-continue\r\nConnection: close\r\nx-velagraph-timeout-ms: {timeout_ms}\r\n\r\n").as_bytes()).await?;
     let mut interim = Vec::new();
     tokio::time::timeout(BUDGET, async {
         while !interim.ends_with(b"\r\n\r\n") {
@@ -1700,3 +1710,6 @@ async fn public_interfaces_fail_closed_without_coordinator_quorum_and_recover() 
     service.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "public_service_process/restore_admission.rs"]
+mod restore_admission;
