@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::{path::Path, *};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
 pub type Meter = ObservedStore<memory::InMemory>;
@@ -11,6 +11,7 @@ pub type Meter = ObservedStore<memory::InMemory>;
 pub struct ObservedStore<S> {
     inner: S,
     before_put: Option<fn(&Path, &PutPayload)>,
+    pub trace_io: AtomicBool,
     puts: AtomicU64,
     gets: AtomicU64,
     pub blob_gets: AtomicU64,
@@ -49,6 +50,9 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
         if let Some(observe) = self.before_put {
             observe(p, &data);
         }
+        if self.trace_io.load(Ordering::Relaxed) {
+            eprintln!("object_io PUT {} {}", p, data.content_length());
+        }
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.sent
             .fetch_add(data.content_length() as u64, Ordering::Relaxed);
@@ -78,7 +82,19 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
                 std::fs::create_dir(path).unwrap();
             }
         }
+        let trace = self.trace_io.load(Ordering::Relaxed);
+        if trace {
+            assert!(!o.head && o.range.is_none(), "expected a full GET");
+            eprintln!("object_io GET {p}");
+        }
         let result = self.inner.get_opts(p, o).await?;
+        if trace {
+            eprintln!(
+                "object_io response {} {}",
+                p,
+                result.range.end - result.range.start
+            );
+        }
         if let Some(head) = self.advance_on_get.lock().unwrap().take() {
             head.store(3, Ordering::Release);
         }

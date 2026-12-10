@@ -458,6 +458,49 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+### Cost of resuming a sealed set after publisher exit
+
+The current upload API requires atomic create. For each distinct chunk it attempts
+a create, reads back the stored body and checks the length and SHA-256. Its
+verified-chunk cache lasts one upload attempt. The public object metadata in the
+locked `object_store` 0.14.2 interface has no required content digest. The local
+file backend derives its ETag from inode, modification time and length, and
+supplies no object version. A member manifest authenticates the expected chunks
+but cannot establish that those bytes still exist.
+
+In the Linux `projection_sets` process fixture the publisher was killed after
+both member manifests reached the local file backend and before the set manifest
+PUT. A fresh process resumed the sealed set with the following payload costs.
+Each GET in this successful publication was read completely and checked.
+
+| Object kind | PUT calls | PUT bytes | GET calls | GET bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Chunks | 6 | 13,085 | 6 | 13,085 |
+| Two member manifests | 2 | 3,328 | 2 | 3,328 |
+| Final set manifest | 1 | 714 | 1 | 714 |
+
+The six chunk creates found existing objects. In a separate run, changing one
+next-only chunk without changing its length failed verification before the set
+was published. After removal of that damaged chunk, retry created exactly one
+chunk and restored both generations. Each complete restore issued 11 GETs in
+this fixture. The counts measure payloads at the ObjectStore boundary. Physical
+disk writes, HTTP framing and remote bandwidth require independent measurement.
+
+**Possible opt-in reuse contract.** A backend could return a provider-verified
+whole-object SHA-256, length and immutable version for the exact store, namespace
+and chunk key. The version must remain readable under the published reference
+through its retention window, including concurrent replacement or deletion.
+Missing objects follow the existing create-and-verify path. An unavailable proof
+falls back to full verification; a conflicting digest fails publication. Native
+catalog, member generation, roster, final set receipt and restore checks still
+apply. Benchmark the combined request count and bytes in both directions for
+existing chunks, cold uploads and missing chunks before enabling a provider.
+This interface is a proposal and has no provider implementation in this test.
+
+To reproduce, run the `publisher_exit::` tests in the `projection_sets` target
+with `--features projection-sets -- --nocapture --test-threads=1`. Each
+`io_phase` scopes the following per-key PUT, GET and response records.
+
 ## Measuring recovery
 
 The following macOS/Linux harness uses real local RocksDB databases, a synthetic

@@ -2,6 +2,7 @@
 use super::*;
 use object_store::{local::LocalFileSystem, PutPayload};
 use std::{
+    collections::BTreeSet,
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{Child, Command},
@@ -141,16 +142,65 @@ async fn worker() {
         Err(Error::Store(object_store::Error::NotFound { .. }))
     ));
     assert!(!absent.exists());
+    eprintln!("io_phase old-before");
+    backend.trace_io.store(true, Ordering::Relaxed);
     restore(&reader, &root.join("old-before"), &old, 0).await;
+    backend.trace_io.store(false, Ordering::Relaxed);
     assert!(!sealed.join("builder").exists());
+    let damaged = std::env::var(PHASE).unwrap() == "repair";
+    if damaged {
+        // The supervisor chose a blob absent from the old set. The damaged
+        // object still has the correct key and length and both manifests exist.
+        let digest = fs::read_to_string(root.join("damaged-digest")).unwrap();
+        let expected_key = format!("fixture/blobs/{digest}");
+        let blob = root.join("objects").join(&expected_key);
+        assert_ne!(sha(&fs::read(&blob).unwrap()), digest);
+        eprintln!("io_phase corrupt-publication");
+        backend.trace_io.store(true, Ordering::Relaxed);
+        let error = store
+            .upload_set(&sealed, "next", &plan(10))
+            .await
+            .unwrap_err();
+        backend.trace_io.store(false, Ordering::Relaxed);
+        assert!(matches!(error, Error::Integrity(key) if key == expected_key));
+        assert!(matches!(
+            backend.head(&object("next")).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        fs::remove_file(blob).unwrap();
+        eprintln!(
+            "rejected same-length corrupt blob {digest}; retry from sealed input with blob missing"
+        );
+    }
+    eprintln!("io_phase resume-publication");
+    let before = backend.counts();
+    let blob_puts = BLOB_PUTS.load(Ordering::Relaxed);
+    let blob_bytes = BLOB_BYTES.load(Ordering::Relaxed);
+    backend.trace_io.store(true, Ordering::Relaxed);
     let resumed = store.upload_set(&sealed, "next", &plan(10)).await.unwrap();
+    backend.trace_io.store(false, Ordering::Relaxed);
+    let after = backend.counts();
+    let [puts, gets, upload, download] = std::array::from_fn(|i| after[i] - before[i]);
     assert_eq!(resumed.checkpoint_id, next.checkpoint_id);
     assert_eq!(resumed.manifest_sha256, next.manifest_sha256);
-    let attempts = BLOB_PUTS.load(Ordering::Relaxed);
-    let bytes = BLOB_BYTES.load(Ordering::Relaxed);
+    let attempts = BLOB_PUTS.load(Ordering::Relaxed) - blob_puts;
+    let bytes = BLOB_BYTES.load(Ordering::Relaxed) - blob_bytes;
     // Retransmission is measured, not required. Avoid making redundant PUTs a contract.
-    assert_eq!(backend.created_blobs.load(Ordering::Relaxed), 0);
+    let created = backend.created_blobs.load(Ordering::Relaxed);
+    assert_eq!(created, u64::from(damaged));
+    if damaged {
+        let digest = fs::read_to_string(root.join("damaged-digest")).unwrap();
+        assert_eq!(
+            sha(&fs::read(root.join("objects/fixture/blobs").join(&digest)).unwrap()),
+            digest
+        );
+    }
+    eprintln!(
+        "retry totals: PUT={puts} upload_bytes={upload} GET={gets} download_bytes={download}"
+    );
     for (receipt, delta, other) in [(&resumed, 10, &old), (&old, 0, &resumed)] {
+        eprintln!("io_phase restore-{}", receipt.checkpoint_id);
+        backend.trace_io.store(true, Ordering::Relaxed);
         restore(
             &reader,
             &root.join(format!("after-{delta}")),
@@ -158,6 +208,7 @@ async fn worker() {
             delta,
         )
         .await;
+        eprintln!("io_phase crossed-{}", receipt.checkpoint_id);
         let crossed = Receipt {
             manifest_sha256: other.manifest_sha256.clone(),
             ..receipt.clone()
@@ -168,9 +219,10 @@ async fn worker() {
             Err(Error::Integrity(_))
         ));
         assert!(!dst.exists());
+        backend.trace_io.store(false, Ordering::Relaxed);
     }
     eprintln!(
-        "recovery pid={} old={} next={} retry blob PUTs={attempts} payload_bytes={bytes} newly_created_blobs=0",
+        "recovery pid={} old={} next={} retry blob PUTs={attempts} payload_bytes={bytes} newly_created_blobs={created}",
         std::process::id(), old.manifest_sha256, resumed.manifest_sha256
     );
 }
@@ -191,6 +243,22 @@ fn spawn_worker(root: &Path, phase: &str) -> Child {
 
 #[tokio::test]
 async fn killed_before_set_create_recovers_old_and_resumes_sealed_members() {
+    publisher_exit(false).await;
+}
+
+#[tokio::test]
+async fn retry_detects_same_length_corruption_and_repairs_missing_blob() {
+    publisher_exit(true).await;
+}
+
+fn blob_names(root: &Path) -> BTreeSet<String> {
+    fs::read_dir(root.join("objects/fixture/blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+async fn publisher_exit(damage: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["objects", "old", "next"] {
@@ -212,6 +280,7 @@ async fn killed_before_set_create_recovers_old_and_resumes_sealed_members() {
         .unwrap();
     fs::write(root.join("old-receipt"), serde_json::to_vec(&old).unwrap()).unwrap();
     fs::remove_dir_all(root.join("old")).unwrap();
+    let old_blobs = blob_names(root);
     let mut child = spawn_worker(root, "interrupt");
     let start = Instant::now();
     while !root.join("proposed.json").exists() {
@@ -230,5 +299,21 @@ async fn killed_before_set_create_recovers_old_and_resumes_sealed_members() {
     let exit = child.wait().unwrap();
     assert_eq!(exit.signal(), Some(9));
     eprintln!("publisher pid={} signal=9 before set PUT", child.id());
-    assert!(spawn_worker(root, "recover").wait().unwrap().success());
+    let phase = if damage {
+        let populated = blob_names(root);
+        let digest = populated
+            .difference(&old_blobs)
+            .next()
+            .expect("next-only blob");
+        let path = root.join("objects/fixture/blobs").join(digest);
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(sha(&bytes), *digest);
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+        fs::write(root.join("damaged-digest"), digest).unwrap();
+        "repair"
+    } else {
+        "recover"
+    };
+    assert!(spawn_worker(root, phase).wait().unwrap().success());
 }
