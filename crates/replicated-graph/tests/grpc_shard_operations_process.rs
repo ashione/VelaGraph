@@ -1785,3 +1785,6 @@ async fn failover_with_pending_retry() -> anyhow::Result<()> {
     snapshots.close(fresh, BUDGET).await?;
     cluster.stop()
 }
+
+#[path = "support/typed_membership.rs"]
+mod typed_membership;

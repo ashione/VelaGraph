@@ -91,3 +91,21 @@ cover slow peers, outbound admission, old-protocol rejection and cleanup/reopen.
 The existing multi-process cluster and D1 suites exercise actual control calls
 through membership, writes/reads, failover, restart and capacity rejection.
 These are correctness/resource checks, not a throughput or multi-host HA claim.
+
+The following regression starts four loopback `graph-node` processes. It uses
+the control server's blocking learner operation, then replaces the leader in
+the voter set. The client sends each membership command once. After election,
+the test compares the returned indexes with the new leader's committed log
+and applied membership in RocksDB. The unsupported-version check sends the
+same prospective voter set with version 2 before submitting it with version 1.
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::replacing_leader_via_typed_control_preserves_fixed_graph_and_retry -- --exact --nocapture
+```
+
+The removed process can still page its original V1 snapshot and refuses a new
+snapshot. The successor accepts the original graph mutation again at V1 and
+exposes the next vertex at V2. Managed gateway voter filtering has a separate
+regression, `fixed_membership::independent_gateway_refreshes_fixed_read_voters`
+in `public_service_process`. The four-node run uses one source version.
