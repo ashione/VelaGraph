@@ -1,4 +1,7 @@
 #![cfg(feature = "projection-sets")]
+#[cfg(unix)]
+#[path = "projection_set_support/consumer_exit.rs"]
+mod consumer_exit;
 #[path = "projection_set_support/partial_reopen.rs"]
 mod partial_reopen;
 #[cfg(unix)]

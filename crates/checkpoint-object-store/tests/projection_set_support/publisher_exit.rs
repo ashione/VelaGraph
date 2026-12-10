@@ -14,7 +14,7 @@ const PHASE: &str = "VELAGRAPH_SET_EXIT_PHASE";
 static BLOB_PUTS: AtomicU64 = AtomicU64::new(0);
 static BLOB_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn plan(delta: u64) -> Roster {
+pub(super) fn plan(delta: u64) -> Roster {
     let mut plan = roster();
     for position in plan.values_mut().flatten() {
         position.offset += delta;
@@ -22,7 +22,7 @@ fn plan(delta: u64) -> Roster {
     plan
 }
 
-fn seal(dir: &Path, delta: u64) {
+pub(super) fn seal(dir: &Path, delta: u64) {
     let source = dir.join("builder");
     fs::create_dir(&source).unwrap();
     for (name, cuts) in plan(delta) {
@@ -45,7 +45,11 @@ fn seal(dir: &Path, delta: u64) {
 async fn restore(reader: &ProjectionCheckpointReader, root: &Path, receipt: &Receipt, delta: u64) {
     let plan = plan(delta);
     reader.download_set(receipt, &plan, root).await.unwrap();
-    for (name, cuts) in plan {
+    check_ready(root, delta);
+}
+
+pub(super) fn check_ready(root: &Path, delta: u64) {
+    for (name, cuts) in plan(delta) {
         let replica = ReplayReplica::open(&root.join("ready").join(name).join("db"), true).unwrap();
         let mut log = Log {
             cuts: cuts.clone(),
@@ -66,6 +70,10 @@ async fn restore(reader: &ProjectionCheckpointReader, root: &Path, receipt: &Rec
             };
             assert_eq!(ids.ids, expected);
             for &id in expected {
+                assert_eq!(
+                    handle.point(pos.partition, 3, id, &control()).unwrap().ids,
+                    Some(vec![])
+                );
                 assert_eq!(
                     handle.point(pos.partition, 1, id, &control()).unwrap().ids,
                     Some(children(id, delta))
