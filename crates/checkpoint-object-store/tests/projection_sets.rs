@@ -1,6 +1,9 @@
 #![cfg(feature = "projection-sets")]
 #[path = "projection_set_support/partial_reopen.rs"]
 mod partial_reopen;
+#[cfg(unix)]
+#[path = "projection_set_support/publisher_exit.rs"]
+mod publisher_exit;
 #[path = "projection_set_support/store.rs"]
 mod store;
 use checkpoint_object_store::{
