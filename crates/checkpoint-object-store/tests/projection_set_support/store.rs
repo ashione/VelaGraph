@@ -2,12 +2,16 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::{path::Path, *};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
+pub type Meter = ObservedStore<memory::InMemory>;
+
 #[derive(Debug, Default)]
-pub struct Meter {
-    inner: memory::InMemory,
+pub struct ObservedStore<S> {
+    inner: S,
+    before_put: Option<fn(&Path, &PutPayload)>,
+    pub trace_io: AtomicBool,
     puts: AtomicU64,
     gets: AtomicU64,
     pub blob_gets: AtomicU64,
@@ -21,19 +25,34 @@ pub struct Meter {
     // Withhold one blob body while a specific member is being restored.
     pub stall_blob_after: Mutex<Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<()>)>>,
 }
-impl Meter {
+impl<S: Default> ObservedStore<S> {
+    pub fn observing(inner: S, before_put: fn(&Path, &PutPayload)) -> Self {
+        Self {
+            inner,
+            before_put: Some(before_put),
+            ..Self::default()
+        }
+    }
+}
+impl<S> ObservedStore<S> {
     pub fn counts(&self) -> [u64; 4] {
         [&self.puts, &self.gets, &self.sent, &self.read].map(|n| n.load(Ordering::Relaxed))
     }
 }
-impl std::fmt::Display for Meter {
+impl<S> std::fmt::Display for ObservedStore<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("metered object store")
     }
 }
 #[async_trait]
-impl ObjectStore for Meter {
+impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
     async fn put_opts(&self, p: &Path, data: PutPayload, o: PutOptions) -> Result<PutResult> {
+        if let Some(observe) = self.before_put {
+            observe(p, &data);
+        }
+        if self.trace_io.load(Ordering::Relaxed) {
+            eprintln!("object_io PUT {} {}", p, data.content_length());
+        }
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.sent
             .fetch_add(data.content_length() as u64, Ordering::Relaxed);
@@ -63,7 +82,19 @@ impl ObjectStore for Meter {
                 std::fs::create_dir(path).unwrap();
             }
         }
+        let trace = self.trace_io.load(Ordering::Relaxed);
+        if trace {
+            assert!(!o.head && o.range.is_none(), "expected a full GET");
+            eprintln!("object_io GET {p}");
+        }
         let result = self.inner.get_opts(p, o).await?;
+        if trace {
+            eprintln!(
+                "object_io response {} {}",
+                p,
+                result.range.end - result.range.start
+            );
+        }
         if let Some(head) = self.advance_on_get.lock().unwrap().take() {
             head.store(3, Ordering::Release);
         }
