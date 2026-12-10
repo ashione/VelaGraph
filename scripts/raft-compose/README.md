@@ -110,6 +110,28 @@ python3 scripts/raft-compose/fixed_read.py --member /path/to/linux/managed_proce
   --gateway /path/to/host/graph-service --image IMAGE
 ```
 
+To stop the elected leader while a cross-shard V8 query and an edge write are
+both active on the same HTTP gateway, run the following on Linux with the host
+and container using compatible binaries from the same checkout:
+
+```sh
+python3 scripts/raft-compose/fixed_overlap.py --member "$MEMBER" --gateway "$GATEWAY" --image "$RUNTIME_IMAGE"
+```
+
+Use `--native` in place of `--image "$RUNTIME_IMAGE"` for five loopback Raft
+processes. The host must provide curl with HTTP/2 support. Two test-only gRPC
+proxies hold successful upstream replies: the coordinator's V8 terminal proof
+and the target participant's Prepared status for the actual transaction. The
+driver confirms the current leader still has quorum, sends SIGKILL, verifies
+exit and releases both replies unchanged. After explicitly binding a gateway
+to the replacement, the original-ID retry and the paired V8 read run concurrently.
+The overlap.json file in the printed directory contains both elapsed times
+from kill dispatch, endpoints, receipts, paths, and the minority error.
+The native driver releases its temporary database directories on exit.
+The Linux CI job starts a fresh five-container cluster for this case after the
+fixed-read placement check. The same run artifact retains `overlap.json` and
+the two proxies’ held and released witness records alongside the placement results.
+
 For a separately provisioned test fixture, supply its endpoints and lifecycle
 controller using the [external fixture instructions](external-fixed.md).
 
