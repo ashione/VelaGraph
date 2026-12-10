@@ -169,31 +169,46 @@ async fn accepted_graph_sockets_are_capped_and_released() -> anyhow::Result<()> 
             stream.write_all(b"PRI * HTTP/2.0\r\n").await?;
             held.push(stream);
         }
-        // These are incomplete handshakes, not Metadata slots. Observe the
-        // service-owned ESTABLISHED sockets, excluding clients and Raft ports.
-        #[cfg(target_os = "linux")]
-        timeout(Duration::from_secs(2), async {
-            loop {
-                if server_connections(address.port()).unwrap() == 32 {
-                    break;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        // No held peer has finished its HTTP/2 preface yet. Connection 33 must
+        // close without ever serving HTTP/2, even while all 32 are handshaking.
         let mut excess = TcpStream::connect(address).await?;
-        excess.write_all(b"PRI * HTTP/2.0\r\n").await?;
-        closed(&mut excess).await?;
         #[cfg(target_os = "linux")]
-        assert_eq!(server_connections(address.port())?, 32);
-        drop(held.pop());
-        #[cfg(target_os = "linux")]
+        let excess_peer = excess.local_addr()?;
         timeout(Duration::from_secs(2), async {
-            while server_connections(address.port()).unwrap() != 31 {
-                sleep(Duration::from_millis(10)).await;
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            // An admitted peer can reply immediately to a complete preface.
+            if let Err(e) = excess.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await {
+                ensure!(matches!(e.kind(), BrokenPipe | ConnectionReset), "{e}");
+            }
+            let mut byte = [0];
+            match excess.read(&mut byte).await {
+                Ok(0) => Ok(()),
+                Err(e) if e.kind() == ConnectionReset => Ok(()),
+                outcome => anyhow::bail!("excess connection returned {outcome:?}"),
             }
         })
-        .await?;
+        .await??;
+        #[cfg(target_os = "linux")]
+        wait_for_socket_release(address, excess_peer).await?;
+        // Identify all 32 admitted sockets by a transport response on each
+        // original stream. No reconnect or process-wide socket count is involved.
+        for stream in &mut held {
+            stream.write_all(b"\r\nSM\r\n\r\n").await?;
+            let mut header = [0; 9];
+            stream.read_exact(&mut header).await?;
+            // The server connection preface begins with SETTINGS on stream 0.
+            ensure!(
+                header[3..] == [4, 0, 0, 0, 0, 0],
+                "invalid server preface {header:?}"
+            );
+        }
+        let mut released = held.pop().unwrap();
+        #[cfg(target_os = "linux")]
+        let released_peer = released.local_addr()?;
+        released.shutdown().await?;
+        closed(&mut released).await?;
+        #[cfg(target_os = "linux")]
+        wait_for_socket_release(address, released_peer).await?;
         let mut replacement = H2::connect(address, 65535).await?;
         replacement.unary().await?;
         drop(replacement);
@@ -210,7 +225,9 @@ async fn closed(stream: &mut TcpStream) -> anyhow::Result<()> {
         let mut bytes = [0; 4096];
         for _ in 0..16 {
             match stream.read(&mut bytes).await {
-                Ok(0) | Err(_) => return Ok(()),
+                Ok(0) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
+                Err(e) => return Err(e.into()),
                 Ok(_) => {}
             }
         }
@@ -218,34 +235,37 @@ async fn closed(stream: &mut TcpStream) -> anyhow::Result<()> {
     })
     .await?
 }
+// This fixture binds IPv4 loopback. An exact server/client tuple identifies
+// its socket even if other listeners in this test process share a port number.
 #[cfg(target_os = "linux")]
-fn server_connections(port: u16) -> anyhow::Result<usize> {
-    let mut owned = std::collections::BTreeSet::new();
-    for fd in std::fs::read_dir("/proc/self/fd")? {
-        if let Ok(path) = std::fs::read_link(fd?.path()) {
-            let path = path.to_string_lossy();
-            if let Some(inode) = path
-                .strip_prefix("socket:[")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                owned.insert(inode.to_owned());
-            }
-        }
+async fn wait_for_socket_release(server: SocketAddr, peer: SocketAddr) -> anyhow::Result<()> {
+    fn proc_address(addr: SocketAddr) -> anyhow::Result<String> {
+        let SocketAddr::V4(v4) = addr else {
+            anyhow::bail!("expected IPv4 loopback, got {addr}")
+        };
+        Ok(format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(v4.ip().octets()),
+            v4.port()
+        ))
     }
-    let mut count = 0;
-    for path in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
-        for line in std::fs::read_to_string(path)?.lines().skip(1) {
-            let f = line.split_whitespace().collect::<Vec<_>>();
-            if f.len() > 9
-                && f[3] == "01"
-                && owned.contains(f[9])
-                && u16::from_str_radix(f[1].rsplit(':').next().unwrap(), 16)? == port
-            {
-                count += 1;
+    let server = proc_address(server)?;
+    let peer = proc_address(peer)?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let table = std::fs::read_to_string("/proc/self/net/tcp")?;
+            let retained = table.lines().skip(1).any(|line| {
+                let f: Vec<_> = line.split_whitespace().collect();
+                f.len() > 9 && f[1] == server && f[2] == peer && f[9] != "0"
+            });
+            if !retained {
+                return anyhow::Ok(());
             }
+            sleep(Duration::from_millis(10)).await;
         }
-    }
-    Ok(count)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("server retained socket {server} -> {peer}"))?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

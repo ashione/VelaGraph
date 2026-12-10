@@ -1412,6 +1412,13 @@ async fn remote_transactions_survive_client_exit_lost_reply_and_cluster_restart(
     timeout(Duration::from_secs(100), remote_transaction_recovery()).await?
 }
 
+async fn control_status(address: SocketAddr) -> anyhow::Result<d2_raft::NodeStatus> {
+    match send_control(&address.to_string(), ControlRequest::Status).await? {
+        ControlResponse::Status(status) => Ok(status),
+        other => anyhow::bail!("unexpected status: {other:?}"),
+    }
+}
+
 async fn remote_transaction_recovery() -> anyhow::Result<()> {
     use replicated_graph::{run_blocking, RemoteStorageNode};
     use velagraph::{StorageNode, StorageNodeError, TransactionError, WriteOp};
@@ -1423,16 +1430,46 @@ async fn remote_transaction_recovery() -> anyhow::Result<()> {
     };
     let reader = adapter(endpoint, id.node, BUDGET)?;
     let follower = (cluster.leader + 1) % 3;
-    let other = adapter(
-        cluster.grpc(follower),
-        cluster.identity(follower).node,
-        BUDGET,
+    // The leader can serve before this follower has opened its graph listener.
+    // Local metadata checks endpoint identity and activation without exercising Begin.
+    let addr = cluster.grpc(follower);
+    let member = cluster.identity(follower);
+    timeout(BUDGET, async {
+        loop {
+            match Client::connect(addr, member, Duration::from_millis(500)).await {
+                Ok(mut client) => {
+                    let metadata = client.metadata(SHARD).await?;
+                    ensure!(
+                        metadata == (SHARD, 3, 0),
+                        "wrong initial follower metadata: {metadata:?}"
+                    );
+                    return anyhow::Ok(());
+                }
+                Err(RemoteError::Unavailable) => sleep(Duration::from_millis(25)).await,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("follower {} graph listener {addr} readiness", member.node))??;
+    let (leader_status, follower_status) = tokio::try_join!(
+        control_status(cluster.addresses[4 * cluster.leader + 1]),
+        control_status(cluster.addresses[4 * follower + 1])
     )?;
+    ensure!(
+        leader_status.id == id.node
+            && follower_status.id == member.node
+            && leader_status.leader == Some(id.node)
+            && follower_status.leader == Some(id.node)
+            && matches!((leader_status.raft, follower_status.raft), (Some(l), Some(f))
+                if l.role == openraft::ServerState::Leader && f.role == openraft::ServerState::Follower && l.term == f.term),
+        "transaction fixture roles: leader={leader_status:?}, follower={follower_status:?}"
+    );
+    let other = adapter(addr, member.node, BUDGET)?;
     run_blocking(move || -> anyhow::Result<()> {
-        assert!(matches!(
-            other.begin_v1(transaction_options(1)),
-            Err(TransactionError::Node(StorageNodeError::NotLeader { .. }))
-        ));
+        let begin = other.begin_v1(transaction_options(1)).map(drop);
+        assert!(matches!(begin, Err(TransactionError::Node(StorageNodeError::NotLeader { .. }))),
+            "follower Begin returned {begin:?}; setup leader={leader_status:?}, follower={follower_status:?}");
         let mut wrong_epoch = transaction_options(1);
         wrong_epoch.epoch = 2;
         assert!(matches!(
