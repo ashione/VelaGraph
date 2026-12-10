@@ -190,10 +190,25 @@ page replay, graceful owner removal, stale tokens after restart, and exact
 original-ID status responses through the surviving ingress. It does not inject
 a lost ACK, demonstrate crash/partition recovery or establish concurrent-write
 throughput. The public CLI's existing startup checks still apply; this test is
-not continuous readiness or load-balancer health discovery. FixedSession/job
-failover, overload/rolling removal and automatic balancing remain separate
-[#221](https://github.com/ashione/VelaGraph/issues/221) acceptance; the issue stays
-open. No listener or execution semantics change in this test/contract slice.
+not continuous readiness or load-balancer health discovery. Overload during removal, load-balancer discovery and
+job recovery have separate acceptance criteria in
+[#221](https://github.com/ashione/VelaGraph/issues/221).
+
+To reproduce the two-process rolling-removal check on Linux, run this command
+twice. Each invocation starts new gateways and backend state.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  owner_replacement::warm_fixed_client_rejects_old_owner_after_same_address_replacement \
+  -- --exact --nocapture --test-threads=1
+```
+
+An admitted HTTP body holds A alive after SIGTERM closes both listeners. A
+client with a warmed gRPC channel attempts a new Submit to A. B checks its
+status with the same ID and command while A drains and again after A exits.
+The test checks B's pre-existing fixed session and a fresh traversal against
+exact cross-shard paths after a separate write. The client explicitly selects
+B for recovery and logs the original call budget and elapsed time.
 
 ## Live versus fixed-read capture readiness
 

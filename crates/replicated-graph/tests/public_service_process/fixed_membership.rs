@@ -19,6 +19,7 @@ type Fixed = pb::fixed_session_service_client::FixedSessionServiceClient<tonic::
 struct Forward {
     upstream: ManagedServiceClient<tonic::transport::Channel>,
     calls: Arc<AtomicUsize>,
+    request_lookups: Arc<Mutex<Vec<Vec<u8>>>>,
     next_reply: Arc<Mutex<Option<Gate>>>,
 }
 
@@ -28,6 +29,14 @@ impl ManagedService for Forward {
         &self,
         request: tonic::Request<wire::Request>,
     ) -> Result<tonic::Response<wire::Reply>, tonic::Status> {
+        if let Some(wire::operation::Kind::LookupRequest(lookup)) = request
+            .get_ref()
+            .operation
+            .as_ref()
+            .and_then(|op| op.kind.as_ref())
+        {
+            self.request_lookups.lock().unwrap().push(lookup.id.clone());
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.next_reply.lock().unwrap().take();
         // Forward the original request and retain the real upstream response.
@@ -56,6 +65,7 @@ impl Proxy {
         let forward = Forward {
             upstream: ManagedServiceClient::new(grpc_channel(upstream).await?),
             calls: Arc::default(),
+            request_lookups: Arc::default(),
             next_reply: Arc::default(),
         };
         let service = ManagedServiceServer::new(forward.clone());
@@ -357,3 +367,7 @@ async fn scenario() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "peer_admission.rs"]
+mod peer_admission;
