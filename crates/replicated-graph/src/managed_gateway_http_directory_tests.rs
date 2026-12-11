@@ -538,3 +538,139 @@ mod refresh;
 #[cfg(feature = "projection-restore")]
 #[path = "managed_gateway_projection_process_tests.rs"]
 mod projection_process;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchanged_graph_accepts_its_pending_create_after_peer_generation_change(
+) -> anyhow::Result<()> {
+    use crate::routing::{
+        directory::{GraphGeneration, GraphRoute},
+        RouteError,
+    };
+
+    fn vertex(id: u64, label: &str) -> Vertex {
+        let mut v = Vertex::new(id);
+        v.labels.push(label.into());
+        v
+    }
+
+    async fn point(
+        client: &mut DirectoryServiceClient<tonic::transport::Channel>,
+        graph: GraphId,
+        id: u64,
+        seq: u64,
+        label: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let response = client
+            .get_vertex(DirectoryVertexRequest {
+                graph_id: graph.0.get(),
+                vertex_id: Some(id),
+                timeout_millis: 5000,
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            (
+                response.graph_id,
+                response.vertex_id,
+                response.shard_sequence
+            ),
+            (graph.0.get(), id, seq)
+        );
+        assert_eq!(
+            response.vertex,
+            label.map(|label| public_proto::Vertex {
+                id,
+                labels: vec![label.into()],
+                properties: vec![],
+            })
+        );
+        Ok(())
+    }
+
+    let _gate = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let gw = f.gateway().await;
+    let bind = "127.0.0.1:0".parse()?;
+    let (a, b) = (GraphId(1.try_into()?), GraphId(2.try_into()?));
+    let layout = VertexPartitionsV1::new(1)?;
+    let (am, ad, first) = populate_partition(&f.cluster, 1, 1, 201, vec![vertex(0, "a1")]).await?;
+    let (bm, bd, second) = populate_partition(&f.cluster, 2, 1, 202, vec![vertex(0, "b")]).await?;
+    let (sm, sd, shadow) = populate_partition(&f.cluster, 3, 1, 203, vec![vertex(0, "a2")]).await?;
+    let old = Arc::new(GraphDirectory::new(vec![
+        (a, layout, first),
+        (b, layout, second.clone()),
+    ])?);
+    let listener = gw
+        .bind_grpc_with_graph_directory(bind, BUDGET, old.clone())
+        .await?;
+    let mut client =
+        DirectoryServiceClient::connect(format!("http://{}", listener.local_addr())).await?;
+    point(&mut client, a, 0, 1, Some("a1")).await?;
+    point(&mut client, b, 0, 1, Some("b")).await?;
+    let rid = [7; 16];
+    let (old_a, pending_b) = run_blocking(move || -> anyhow::Result<_> {
+        Ok((
+            old.prepare_create_vertex(a, &vertex(7, "old_a"), rid, BUDGET)?,
+            old.prepare_create_vertex(b, &vertex(7, "pending_b"), rid, BUDGET)?,
+        ))
+    })
+    .await??;
+    point(&mut client, b, 7, 1, None).await?;
+    drop(client);
+    listener.shutdown().await;
+
+    // The host explicitly rebinds its static directory. Only A changes generation.
+    let active = Arc::new(GraphDirectory::with_generations(vec![
+        (
+            a,
+            GraphRoute {
+                generation: GraphGeneration(2.try_into()?),
+                layout,
+                resolver: shadow,
+            },
+        ),
+        (
+            b,
+            GraphRoute {
+                generation: GraphGeneration::INITIAL,
+                layout,
+                resolver: second,
+            },
+        ),
+    ])?);
+    let listener = gw
+        .bind_grpc_with_graph_directory(bind, BUDGET, active.clone())
+        .await?;
+    let mut client =
+        DirectoryServiceClient::connect(format!("http://{}", listener.local_addr())).await?;
+    point(&mut client, a, 0, 1, Some("a2")).await?;
+    point(&mut client, b, 0, 1, Some("b")).await?;
+    let writes = active.clone();
+    run_blocking(move || -> anyhow::Result<()> {
+        assert!(matches!(
+            writes.commit_create_vertex(a, &old_a, BUDGET),
+            Err(RouteError::PlacementMismatch)
+        ));
+        let new_a = writes.prepare_create_vertex(a, &vertex(7, "new_a"), rid, BUDGET)?;
+        writes.commit_create_vertex(a, &new_a, BUDGET)?;
+        Ok(())
+    })
+    .await??;
+    point(&mut client, a, 7, 2, Some("new_a")).await?;
+    point(&mut client, b, 7, 1, None).await?;
+    // First delivery and duplicate use the exact preparation made on B before the rebind.
+    for _ in 0..2 {
+        let writes = active.clone();
+        let request = pending_b.clone();
+        run_blocking(move || writes.commit_create_vertex(b, &request, BUDGET)).await??;
+        point(&mut client, b, 7, 2, Some("pending_b")).await?;
+        point(&mut client, a, 7, 2, Some("new_a")).await?;
+    }
+    listener.shutdown().await;
+    gw.shutdown().await;
+    for node in [am, ad, bm, bd, sm, sd] {
+        f.cluster.in_group(node.group_id()).shutdown(&node).await;
+    }
+    f.stop().await;
+    Ok(())
+}

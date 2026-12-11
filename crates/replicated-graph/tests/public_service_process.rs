@@ -9,6 +9,9 @@ mod owner_replacement;
 #[path = "public_service_process/fixed_membership.rs"]
 mod fixed_membership;
 
+#[path = "public_service_process/graph_page_isolation.rs"]
+mod graph_page_isolation;
+
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
 

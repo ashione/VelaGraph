@@ -569,10 +569,7 @@ async fn scenario(store: Arc<dyn ObjectStore>, local_backend: Option<&Path>) -> 
     Ok(())
 }
 
-pub(super) async fn stage_vertex_prefix<'a>(
-    writer: &'a CheckpointStore,
-    sources: &Path,
-) -> anyhow::Result<StagedPrefix<'a>> {
+async fn durable_prefix_nodes(sources: &Path) -> [NodeHandle; 3] {
     let cluster = Cluster::new();
     let durable = |shard: u64| {
         let group = cluster.in_group(shard);
@@ -582,6 +579,14 @@ pub(super) async fn stage_vertex_prefix<'a>(
     let c = durable(9).await;
     let a = durable(7).await;
     let b = durable(8).await;
+    [c, a, b]
+}
+
+pub(super) async fn stage_vertex_prefix<'a>(
+    writer: &'a CheckpointStore,
+    sources: &Path,
+) -> anyhow::Result<StagedPrefix<'a>> {
+    let [c, a, b] = durable_prefix_nodes(sources).await;
     let graph = graph(&c, &a, &b);
     let write = snapshot(&graph)
         .await
@@ -725,3 +730,6 @@ async fn graph_prefix_restore_requires_the_published_graph_and_generation() -> a
     }
     Ok(())
 }
+
+#[path = "independent_graph_restore_tests.rs"]
+mod independent_graph_restore_tests;
