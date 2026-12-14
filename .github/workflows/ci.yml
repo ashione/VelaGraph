@@ -163,6 +163,9 @@ jobs:
           python3 scripts/raft-compose/fixed_overlap.py --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
+          python3 scripts/raft-compose/fixed_network_cut.py --member "$member" \
+            --gateway target/debug/graph-service
+
       - name: Verify recorded Compose evidence
         run: |
           git diff --quiet HEAD --
@@ -184,6 +187,10 @@ jobs:
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.json
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.log
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/network-cut.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.log
           if-no-files-found: warn
           retention-days: 7
 

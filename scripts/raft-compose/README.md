@@ -284,3 +284,80 @@ write receipt on retry and a subsequent new write. The JSON records whether
 the original gateway served the recovery or a gateway was explicitly rebound.
 Recovery time starts at the restart call and ends after checking the pinned
 V8 paths. This native loopback drill has no multi-host or timing SLA.
+
+### Keep nodes alive while cutting Raft links
+
+On the same Linux host, use the already-built `managed_process` test binary and
+the real public HTTP gateway:
+
+```sh
+python3 scripts/raft-compose/fixed_network_cut.py --member "$MEMBER" --gateway "$GATEWAY"
+```
+
+Each ordered pair of shard 7 voters gets its own loopback relay to the typed
+Raft gRPC listener. The test-only transport changes socket delivery, not the
+Raft roster, peer identities, or graph RPC. Initially all six links are enabled.
+A typed witness holds the actual shard 7 Prepare request before forwarding
+it. The driver then closes existing streams and refuses new connects while
+all nodes, the original gateway, and the graph RPC handler remain alive.
+Both new V8 reads fail without a successful page. The released write
+returns an uncertain outcome, and a status request proves its originally
+admitted identity is still pending. The unaffected data group and
+coordinator each advance their quorum probe.
+
+Only the links between the two other voters are restored first. After a
+higher-term election and explicit route rebind, confirm the same pending
+transaction. Paired V8 reads and a retry with the **same request ID and
+payload** must complete within 30 seconds of that partial heal. V9 has exactly the expected extra edge. The driver next
+rotates to a different two-voter connection, including the original leader
+while leaving the first replacement isolated. After a second higher-term
+election, the same receipt and V9 results must survive, exact labeled V8 is
+unchanged, and a new write independently advances to V10. The evidence keeps
+process IDs, affected links, active stream and rejection counts, exact reads
+and receipts, terms, and both elapsed times. Elapsed time from the initial
+cut includes the intentional fault hold; the acceptance timer starts at
+partial heal. See `network-cut.json` in the printed evidence directory.
+
+This is a separate **single-host loopback** drill, not another Compose run,
+automatic routing, a multi-host network fault, or a production availability
+guarantee. It requires Python 3.11+ and curl with HTTP/2 support.
+
+### Isolate a replicated coordinator failure
+
+```sh
+python3 scripts/raft-compose/fixed_coordinator.py --member "$MEMBER" --gateway "$GATEWAY"
+```
+
+This native loopback drill starts three coordinator voters, three partition-7
+voters and one partition-8 voter in separate processes with fresh durable
+directories. A test-only proxy holds the successful coordinator Commit command
+reply while the original HTTP Submit remains active. The driver kills only the
+coordinator leader and verifies that the old route cannot certify a fresh read.
+After explicit rebinding, a read-only status lookup must recover the original
+V9 decision before any retry. The gateway must reopen the exact labeled V8
+paths, and retrying the same external ID must finish the same V9 transaction
+without duplicating the edge or changing V8. The driver removes the coordinator
+majority while verifying both data leaders still advance; fresh V8 opens and
+the status lookup must return errors, not rows or a receipt.
+
+The printed `coordinator.json` records the independent voting rosters, terms,
+commit witness, requests, complete results and elapsed times from kill dispatch.
+This is not the five-container data-voter drill, automatic route failover,
+or a physical-host test.
+
+Add `--dual-leader` to test two successive failures before the original write
+becomes visible. First replace only the coordinator and verify the old V8
+paths while the original data leader is still live. Then kill that partition-7
+leader. The second gateway's static data route is now dead even if shard 7 has
+elected another voter: V8 opens fail in both directions, but read-only status
+still reports the same committed V9 ordinal with visibility unconfirmed.
+After independently confirming the higher term in shard 7 and rebinding that
+route, the original V8 reads and original-ID retry must succeed exactly once.
+
+After V9 was observed visible, stop the last surviving shard-7 follower.
+The live coordinator must still report the durable ordinal, but it can no
+longer certify current cohort visibility; fresh exact reads fail rather than
+returning partial rows. This is not rollback, deletion or a proof of data loss.
+The unaffected coordinator and shard 8 must each advance a quorum observation
+sampled after the rejected requests. The options do not change service routing,
+membership or readiness behavior.

@@ -9,6 +9,16 @@ async fn member() -> anyhow::Result<()> {
     let id: u64 = std::env::var("FIXED_NODE")?.parse()?;
     let peers: BTreeMap<u64, String> = serde_json::from_str(&std::env::var("FIXED_PEERS")?)?;
     anyhow::ensure!(peers.contains_key(&id) && matches!(shard, 7..=9));
+    let relays: BTreeMap<u64, SocketAddr> = match std::env::var("FIXED_TEST_RAFT_RELAYS") {
+        Ok(value) => serde_json::from_str(&value)?,
+        Err(std::env::VarError::NotPresent) => BTreeMap::new(),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        relays.is_empty()
+            || (shard == 7 && relays.keys().eq(peers.keys().filter(|&&peer| peer != id))),
+        "relay mode requires each other voter in the approved shard 7 roster exactly once"
+    );
     let reopening = match std::env::var("FIXED_REOPEN").as_deref() {
         Ok("1") => true,
         Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -32,7 +42,7 @@ async fn member() -> anyhow::Result<()> {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let (handle, _raft_server) = Cluster::new()
         .in_group(shard)
-        .start_durable_grpc_for_test(id, &data, listener, stopped)
+        .start_durable_grpc_for_test(id, &data, listener, stopped, relays)
         .await?;
     let node = Arc::new(handle);
     let mut identity = identity(shard);
