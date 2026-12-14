@@ -3,7 +3,7 @@
 use super::*;
 use super::{grpc_codec as codec, public_proto as wire};
 use crate::routing::{
-    directory::{GraphDirectory, GraphId},
+    directory::{GraphDirectory, GraphGeneration, GraphId},
     RouteError,
 };
 use prost::Message;
@@ -797,6 +797,15 @@ impl DirectoryService for DirectoryHandler {
         let id = input
             .vertex_id
             .ok_or_else(|| codec::error(Error::Protocol))?;
+        let expected = input
+            .expected_graph_generation
+            .map(|value| {
+                value
+                    .try_into()
+                    .map(GraphGeneration)
+                    .map_err(|_| codec::error(Error::Protocol))
+            })
+            .transpose()?;
         let budget = Duration::from_millis(input.timeout_millis);
         check_deadline(budget).map_err(codec::error)?;
         let end = call.end.min(call.started + budget);
@@ -808,10 +817,12 @@ impl DirectoryService for DirectoryHandler {
             let remaining = end
                 .checked_duration_since(Instant::now())
                 .ok_or_else(timeout)?;
-            let (shard_sequence, vertex) =
-                directory.get_vertex(graph, id, remaining).map_err(|e| {
+            let observation = directory
+                .observe_vertex(graph, expected, id, remaining)
+                .map_err(|e| {
                     codec::error(match e {
                         RouteError::UnknownGraph(_) => Error::UnknownGraph,
+                        RouteError::GraphGenerationMismatch => Error::Identity,
                         RouteError::Storage(velagraph::StorageNodeError::Timeout { .. }) => {
                             Error::Query(QueryFailure::Timeout)
                         }
@@ -821,15 +832,21 @@ impl DirectoryService for DirectoryHandler {
                         _ => Error::Query(QueryFailure::Unavailable),
                     })
                 })?;
-            let vertex = vertex
+            let vertex = observation
+                .vertex
                 .map(codec::directory_record)
                 .transpose()
                 .map_err(codec::error)?;
             let message = wire::DirectoryVertexResponse {
                 graph_id: input.graph_id,
                 vertex_id: id,
-                shard_sequence,
+                shard_sequence: observation.shard_sequence,
                 vertex,
+                graph_generation: if expected.is_some() || input.include_graph_generation {
+                    observation.generation.0.get()
+                } else {
+                    0 // Preserve the original wire response for strict legacy codecs.
+                },
             };
             if message.encoded_len() > MAX_RESPONSE_BYTES {
                 return Err(codec::error(Error::Capacity));

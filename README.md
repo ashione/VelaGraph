@@ -189,8 +189,9 @@ still rejects unsupported requests; it is not silently upgraded to managed reads
 
 For multiple graphs, the [static directory](docs/D3_STATIC_CATALOG.md#selecting-a-graph-and-logical-partition)
 routes point reads by graph ID and vertex ID. Its Rust API also binds prepared
-vertex creates and retries to the configured graph and generation. A host can
-opt into HTTP and gRPC point-read listeners when embedding the gateway.
+vertex creates and retries to the configured graph and generation. The opt-in
+HTTP and gRPC point-read listeners can report or require a graph generation.
+This does not select a historical dataset or publish a new graph generation.
 
 For exact supported steps and entrypoints, start with:
 

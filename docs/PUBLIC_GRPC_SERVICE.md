@@ -29,7 +29,18 @@ Supply a nonzero `graph_id`, a present `vertex_id` (zero is valid), and
 `timeout_millis` from 1 to 60000. Listener and transport deadlines can shorten
 this budget. The response echoes both IDs and returns the selected shard's
 snapshot sequence. A successful miss omits the vertex. A hit carries its labels
-and typed properties. The sequence is local to that shard.
+and typed properties. The sequence is local to that shard and generation.
+
+Set `include_graph_generation = true` to discover the configured nonzero
+`graph_generation`, or supply `expected_graph_generation` as a nonzero guard.
+A guarded success also returns `graph_generation`, including on a miss.
+An explicit zero is invalid; a different generation returns
+`FAILED_PRECONDITION / IDENTITY_MISMATCH` before any route fetch. This is a
+match against the listener's active configuration, not historical lookup.
+If neither option is used, the response omits the generation (generated clients
+read zero), preserving the original wire shape. An older strict server rejects
+new request fields; callers requiring a generation must not fall back to an
+unguarded query if the fields are rejected or the generation is missing.
 
 HTTP and gRPC use the same static graph directory and pinned D3 read. Unknown
 graphs return `NOT_FOUND / UNKNOWN_GRAPH`. Missing placements and unavailable
