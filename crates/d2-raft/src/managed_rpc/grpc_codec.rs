@@ -1242,6 +1242,7 @@ impl From<Operation> for pb::Operation {
                     limit: Some(limit.into()),
                     proof: Some(proof.into()),
                 }),
+                Operation::ObserveReplica { target } => Kind::ObserveReplica(target.into()),
                 Operation::ReadVoters { target } => Kind::ReadVoters(target.into()),
                 Operation::Visibility { target } => Kind::Visibility(target.into()),
                 Operation::PrepareRetained(v) => Kind::PrepareRetained((*v).into()),
@@ -1334,6 +1335,9 @@ impl TryFrom<pb::Operation> for Operation {
                 limit: required(v.limit)?.try_into()?,
                 proof: required(v.proof)?.try_into()?,
             },
+            Kind::ObserveReplica(target) => Operation::ObserveReplica {
+                target: target.try_into()?,
+            },
             Kind::ReadVoters(target) => Operation::ReadVoters {
                 target: target.try_into()?,
             },
@@ -1341,6 +1345,50 @@ impl TryFrom<pb::Operation> for Operation {
                 target: target.try_into()?,
             },
             Kind::PrepareRetained(v) => Operation::PrepareRetained(Box::new(v.try_into()?)),
+        })
+    }
+}
+impl From<ReplicaSample> for pb::ReplicaSample {
+    fn from(s: ReplicaSample) -> Self {
+        use openraft::ServerState as R;
+        use pb::ObservedRole as W;
+        let role = match s.role {
+            R::Learner => W::Learner,
+            R::Follower => W::Follower,
+            R::Candidate => W::Candidate,
+            R::Leader => W::Leader,
+            R::Shutdown => W::Shutdown,
+        };
+        Self {
+            term: Some(s.term),
+            role: role as i32,
+            incarnation: s.incarnation.to_vec(),
+            applied_prefix: s.applied_prefix,
+        }
+    }
+}
+impl TryFrom<pb::ReplicaSample> for ReplicaSample {
+    type Error = Error;
+    fn try_from(s: pb::ReplicaSample) -> Result<Self, Error> {
+        use openraft::ServerState as R;
+        use pb::ObservedRole as W;
+        let role = match W::try_from(s.role).map_err(|_| Error::Protocol)? {
+            W::Learner => R::Learner,
+            W::Follower => R::Follower,
+            W::Candidate => R::Candidate,
+            W::Leader => R::Leader,
+            W::Shutdown => R::Shutdown,
+            W::Unspecified => return Err(Error::Protocol),
+        };
+        let incarnation = array(s.incarnation)?;
+        if incarnation == [0; 16] {
+            return Err(Error::Protocol);
+        }
+        Ok(Self {
+            term: required(s.term)?,
+            role,
+            incarnation,
+            applied_prefix: s.applied_prefix,
         })
     }
 }
@@ -1357,6 +1405,7 @@ impl From<Value> for pb::Value {
                 Value::HistorySynced(v) => Kind::HistorySynced(v.into()),
                 Value::Request(v) => Kind::Request(v.into()),
                 Value::Journal(v) => Kind::Journal(v.into()),
+                Value::ReplicaSample(s) => Kind::ReplicaSample(s.into()),
                 Value::ReadVoters(index, voters) => Kind::ReadVoters(pb::ReadVoters {
                     membership_index: Some(index),
                     voters: voters.into_iter().collect(),
@@ -1389,6 +1438,7 @@ impl TryFrom<pb::Value> for Value {
             Kind::HistorySynced(v) => Value::HistorySynced(v.try_into()?),
             Kind::Request(v) => Value::Request(v.try_into()?),
             Kind::Journal(v) => Value::Journal(v.try_into()?),
+            Kind::ReplicaSample(s) => Value::ReplicaSample(s.try_into()?),
             Kind::ReadVoters(v) => {
                 let index = required(v.membership_index)?;
                 if v.voters.is_empty()
