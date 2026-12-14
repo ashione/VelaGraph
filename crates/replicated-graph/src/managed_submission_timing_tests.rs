@@ -326,6 +326,16 @@ async fn public_submit_queue_expiry_preserves_admitted_write_and_skips_waiters()
     let accepted = create(63, 7, 1);
     let independent = create(64, 8, 2);
     let conflicting = create(65, 7, 1);
+    let invalid = Write {
+        external_id: [66; 16],
+        mutation: Mutation::PatchVertexIf {
+            vertex: entity(7, 1),
+            conditions: PropertyConditions::new(),
+            patch: patch(Value::Integer(66)),
+        },
+    };
+    // Status also validates its command. Probe the same unused ID with a valid payload.
+    let invalid_id_probe = create(66, 7, 1);
     let first = tokio::spawn({
         let client = GatewayClient::new(g.local_addr(), bound());
         let op = Operation::Submit(accepted.clone());
@@ -345,13 +355,17 @@ async fn public_submit_queue_expiry_preserves_admitted_write_and_skips_waiters()
         panic!("expected admitted pending write, got {pending:?}");
     };
 
-    for (case, waiter) in [("independent", &independent), ("conflicting", &conflicting)] {
+    for (case, waiter, probe) in [
+        ("independent", &independent, &independent),
+        ("conflicting", &conflicting, &conflicting),
+        ("malformed conditions", &invalid, &invalid_id_probe),
+    ] {
         // An expired stream may close its physical connection. Warm a fresh
         // channel per waiter so both timed submits start on a live connection.
         let client = GatewayClient::new(g.local_addr(), bound());
         assert!(matches!(
             client
-                .request(Operation::Status(waiter.clone()), budget)
+                .request(Operation::Status(probe.clone()), budget)
                 .await
                 .unwrap(),
             Reply::Write {
@@ -393,7 +407,11 @@ async fn public_submit_queue_expiry_preserves_admitted_write_and_skips_waiters()
         call(&g, Operation::Submit(accepted)).await.unwrap(),
         committed_reply
     );
-    for waiter in [&independent, &conflicting] {
+    assert_eq!(
+        call(&g, Operation::Submit(invalid)).await,
+        Err(Error::Protocol)
+    );
+    for waiter in [&independent, &conflicting, &invalid_id_probe] {
         assert!(matches!(
             call(&g, Operation::Status(waiter.clone())).await.unwrap(),
             Reply::Write {

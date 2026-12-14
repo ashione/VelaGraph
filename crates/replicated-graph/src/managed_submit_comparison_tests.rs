@@ -39,7 +39,7 @@ fn percentiles_us(samples: impl Iterator<Item = Duration>) -> [u128; 3] {
     [50, 95, 99].map(|p| samples[(p * samples.len()).div_ceil(100) - 1])
 }
 
-async fn compare_arm(trial: usize, same_vertex: bool) {
+async fn compare_arm(trial: usize, same_vertex: bool, conditions: &PropertyConditions) {
     let f = Fixture::new().await;
     let (servers, config) = remote_config(&f).await;
     let (gateway, reports) =
@@ -63,23 +63,29 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     let mut timeouts = 0;
     let mut not_visible = 0;
     let mut errors = Vec::new();
+    let write = |id: u8, partition| {
+        let vertex = entity(partition, 1);
+        let patch = patch(Value::Integer(i64::from(id)));
+        let mutation = if conditions.is_empty() {
+            Mutation::PatchVertex { vertex, patch }
+        } else {
+            Mutation::PatchVertexIf {
+                vertex,
+                patch,
+                conditions: conditions.clone(),
+            }
+        };
+        Write {
+            external_id: [id; 16],
+            mutation,
+        }
+    };
     let start = Instant::now();
     for pair in 0..PAIRS {
         let [first, other] = if pair % 2 == 0 { [7, 8] } else { [8, 7] };
         let second = if same_vertex { first } else { other };
         let id = 3 + pair * 2;
-        let send = |id: u8, partition| {
-            submit_write(
-                client.clone(),
-                Write {
-                    external_id: [id; 16],
-                    mutation: Mutation::PatchVertex {
-                        vertex: entity(partition, 1),
-                        patch: patch(Value::Integer(i64::from(id))),
-                    },
-                },
-            )
-        };
+        let send = |id, partition| submit_write(client.clone(), write(id, partition));
         let (left, right) = tokio::join!(send(id, first), send(id + 1, second));
         for (result, id, partition) in [(left, id, first), (right, id + 1, second)] {
             match result {
@@ -109,6 +115,7 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
         assert_eq!(sample.completion, Completion::Returned);
         for phase in [
             Phase::Queue,
+            Phase::Canonical,
             Phase::Snapshot,
             Phase::Admission,
             Phase::Execute,
@@ -120,6 +127,7 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     // Derive expected state from the submitted values in returned commit order.
     // Read both partitions at every exact V, including the one left untouched.
     commits.sort_unstable();
+    let first_ordinal = commits.iter().find(|(_, id, _)| *id == 3).unwrap().0;
     let mut weights = [None; 2];
     for (index, (version, id, partition)) in commits.into_iter().enumerate() {
         assert_eq!(version, 3 + index as u64);
@@ -144,12 +152,17 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
         }
         close(&gateway, session).await;
     }
+    // Retry a superseded patch by its original ID outside the timed window.
+    assert_eq!(
+        submit_write(client.clone(), write(3, 7)).await.unwrap(),
+        Some(first_ordinal)
+    );
     let latest = open(&gateway, None).await;
     assert_eq!(latest.version, 2 + attempts as u64);
     close(&gateway, latest).await;
 
     let phase = |p: Phase| percentiles_us(samples.iter().map(|s| s.phases[p as usize].elapsed));
-    let post_queue = percentiles_us(
+    let non_queue = percentiles_us(
         samples
             .iter()
             .map(|s| s.elapsed - s.phases[Phase::Queue as usize].elapsed),
@@ -159,9 +172,9 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
     } else {
         "disjoint"
     };
-    eprintln!("submit_comparison trial={trial} workload={workload} attempts={attempts} visible={visible} not_visible={not_visible} deadline_exceeded={timeouts} other_errors={} wall_us={} visible_per_s={:.2} queue_us={:?} post_queue_us={post_queue:?} snapshot_us={:?} admission_us={:?} execute_us={:?}",
-        errors.len(), wall.as_micros(), attempts as f64 / wall.as_secs_f64(),
-        phase(Phase::Queue), phase(Phase::Snapshot), phase(Phase::Admission), phase(Phase::Execute));
+    eprintln!("submit_comparison trial={trial} workload={workload} conditions={} attempts={attempts} visible={visible} not_visible={not_visible} deadline_exceeded={timeouts} other_errors={} wall_us={} visible_per_s={:.2} queue_us={:?} non_queue_us={non_queue:?} locked_canonical_us={:?} snapshot_us={:?} admission_us={:?} execute_us={:?}",
+        conditions.len(), errors.len(), wall.as_micros(), attempts as f64 / wall.as_secs_f64(),
+        phase(Phase::Queue), phase(Phase::Canonical), phase(Phase::Snapshot), phase(Phase::Admission), phase(Phase::Execute));
     gateway.shutdown().await;
     for server in servers {
         server.shutdown().await;
@@ -174,6 +187,18 @@ async fn compare_arm(trial: usize, same_vertex: bool) {
 async fn public_submit_partition_contention_comparison() {
     let _test = TEST_GATE.lock().await;
     for (trial, same_vertex) in [false, true, true, false].into_iter().enumerate() {
-        compare_arm(trial + 1, same_vertex).await;
+        compare_arm(trial + 1, same_vertex, &PropertyConditions::new()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "opt-in conditional Submit comparison; run alone with --ignored --nocapture"]
+async fn public_submit_conditional_contention_comparison() {
+    let _test = TEST_GATE.lock().await;
+    let conditions = (0..128)
+        .map(|i| (format!("absent-{i}"), PropertyCondition::Missing))
+        .collect();
+    for (trial, same_vertex) in [false, true, true, false].into_iter().enumerate() {
+        compare_arm(trial + 1, same_vertex, &conditions).await;
     }
 }
