@@ -13,6 +13,7 @@ mod query;
 mod table;
 mod transaction;
 use adjacency::Adj;
+pub use checkpoint::{IncrementalCheckpointReceipt, IncrementalCheckpointRelease};
 use table::Table;
 const SHARDS: usize = 256;
 const INDEX_FEE: usize = 256;
@@ -38,6 +39,9 @@ pub enum IncrementalMemoryError {
     /// Invalid checkpoint contents or violated in-memory state invariants.
     #[error("invalid state: {0}")]
     InvalidState(String),
+    /// The selected checkpoint is not the exact artifact/cut in the trusted receipt.
+    #[error("checkpoint does not match the expected receipt")]
+    CheckpointReceiptMismatch,
     /// Local checkpoint filesystem failure; distinct from malformed contents.
     #[error("checkpoint I/O: {0}")]
     Io(#[source] std::io::Error),
@@ -269,6 +273,28 @@ impl IncrementalGraph {
     /// Return this graph or view's identity and local publication sequence.
     pub fn token(&self) -> Result<IncrementalToken> {
         Ok(self.read()?.token())
+    }
+    /// Install a complete, already validated snapshot into a COW graph.
+    ///
+    /// Build or restore `staged` separately from the active graph. The caller
+    /// must first verify the relationship between its source cut and `expected`;
+    /// metadata is opaque and this method does not infer replay completeness.
+    /// Active writes that advance the token make the install fail with
+    /// `TransactionConflict`. Previously acquired reads keep their old graph.
+    ///
+    /// The staged identity must differ from the active identity. Installation
+    /// assigns one new *local* sequence after `expected`, rather than adopting
+    /// the staged graph's sequence. Active limits remain in force, including
+    /// the coexistence cost at install time. Staging is a separate graph with
+    /// its own construction limits, not a process-wide memory reservation.
+    /// Failure consumes the staged graph but installs nothing. This does not
+    /// sync a checkpoint or perform a distributed promotion.
+    pub fn activate_snapshot(
+        &self,
+        expected: &IncrementalToken,
+        staged: Self,
+    ) -> Result<IncrementalToken> {
+        publication::activate_snapshot(self, expected, staged)
     }
     /// Pin a view and start a private, optimistic transaction.
     pub fn begin(&self) -> Result<IncrementalTransaction<'_>> {
