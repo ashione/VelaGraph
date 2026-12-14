@@ -20,7 +20,11 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 ## 当前开发优先级
 
-按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据；托管容器记录可用[离线校验器](../scripts/raft-compose/README.md)复核，不能替代物理多机结果。
+按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。
+
+多图点读可选返回当前配置的图代次，也可要求代次完全匹配。宿主仍负责切换静态目录。点读无法证明权威发布或写入接续已完成。
+
+同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据；托管容器记录可用[离线校验器](../scripts/raft-compose/README.md)复核，不能替代物理多机结果。
 
 [同机 Raft 链路断开演练](../scripts/raft-compose/README.md#keep-nodes-alive-while-cutting-raft-links)验证进程仍在线时失去多数派与恢复。
 

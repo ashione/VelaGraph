@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     catalog::{Catalog, Placement},
     routing::{
-        directory::{GraphDirectory, GraphId, VertexPartitionsV1},
+        directory::{GraphDirectory, GraphGeneration, GraphId, GraphRoute, VertexPartitionsV1},
         RemoteReplica, RouteResolver,
     },
     run_blocking,
@@ -159,6 +159,8 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
         graph_id,
         vertex_id,
         timeout_millis: 5000,
+        expected_graph_generation: None,
+        include_graph_generation: false,
     };
     let mut plain_client =
         DirectoryServiceClient::connect(format!("http://{}", default_grpc.local_addr())).await?;
@@ -180,8 +182,13 @@ async fn public_graph_directory_selects_exact_graph_and_fails_closed() -> anyhow
             .await?
             .into_inner();
         assert_eq!(
-            (typed.graph_id, typed.vertex_id, typed.shard_sequence),
-            (graph.parse()?, id, sequence.parse()?)
+            (
+                typed.graph_id,
+                typed.vertex_id,
+                typed.shard_sequence,
+                typed.graph_generation
+            ),
+            (graph.parse()?, id, sequence.parse()?, 0)
         );
         let record = typed.vertex.unwrap();
         assert_eq!(record.id, id);
@@ -359,6 +366,8 @@ async fn directory_remote_point_reads_check_epoch_and_report_deadlines() -> anyh
         graph_id: 1,
         vertex_id: Some(0),
         timeout_millis,
+        expected_graph_generation: None,
+        include_graph_generation: false,
     };
     let mut checks = Vec::new();
     for (id, expected) in [(0, Some(0)), (1, None)] {
@@ -454,6 +463,8 @@ async fn public_directory_rejects_a_live_wrong_group_until_the_binding_is_correc
         graph_id,
         vertex_id: Some(0),
         timeout_millis: 5000,
+        expected_graph_generation: None,
+        include_graph_generation: false,
     };
     // Only graph 1's configured endpoint changes on the second bind. Both
     // live replicas match on node, shard, epoch, sequence and vertex ID.
@@ -540,6 +551,242 @@ mod refresh;
 mod projection_process;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_http_and_grpc_reject_stale_generation_even_at_same_sequence(
+) -> anyhow::Result<()> {
+    let _gate = TEST_GATE.lock().await;
+    let fixture = Fixture::new().await;
+    let gateway = fixture.gateway().await;
+    let graph = GraphId(1.try_into()?);
+    let other = GraphId(2.try_into()?);
+    let old_generation = GraphGeneration::INITIAL;
+    let rebuilt_generation = GraphGeneration(u64::MAX.try_into()?);
+    let layout = VertexPartitionsV1::new(1)?;
+    let mut nodes = Vec::new();
+    let mut routes = Vec::new();
+    for (groups, label) in [(1, "original"), (2, "neighbor"), (3, "rebuilt")] {
+        let mut vertex = Vertex::new(0);
+        vertex.labels.push(label.into());
+        let (meta, data, route) =
+            populate_partition(&fixture.cluster, groups, 1, 50 + groups, vec![vertex]).await?;
+        nodes.push((meta, data));
+        routes.push(route);
+    }
+    let build = |a: usize, generation| {
+        GraphDirectory::with_generations(vec![
+            (
+                graph,
+                GraphRoute {
+                    generation,
+                    layout,
+                    resolver: routes[a].clone(),
+                },
+            ),
+            (
+                other,
+                GraphRoute {
+                    generation: old_generation,
+                    layout,
+                    resolver: routes[1].clone(),
+                },
+            ),
+        ])
+        .map(Arc::new)
+    };
+    let old = build(0, old_generation)?;
+    let rebuilt = build(2, rebuilt_generation)?;
+    let reader = old.clone();
+    let pinned = run_blocking(move || reader.read_view_for_vertex(graph, 0, BUDGET)).await??;
+    let bind = "127.0.0.1:0".parse()?;
+    let old_http = gateway
+        .bind_http_with_graph_directory(bind, BUDGET, old.clone())
+        .await?;
+    let old_grpc = gateway
+        .bind_grpc_with_graph_directory(bind, BUDGET, old)
+        .await?;
+    let new_http = gateway
+        .bind_http_with_graph_directory(bind, BUDGET, rebuilt.clone())
+        .await?;
+    let new_grpc = gateway
+        .bind_grpc_with_graph_directory(bind, BUDGET, rebuilt)
+        .await?;
+    let mut first =
+        DirectoryServiceClient::connect(format!("http://{}", old_grpc.local_addr())).await?;
+    let mut next =
+        DirectoryServiceClient::connect(format!("http://{}", new_grpc.local_addr())).await?;
+    let request = |graph, vertex, expected| DirectoryVertexRequest {
+        graph_id: graph,
+        vertex_id: Some(vertex),
+        timeout_millis: 5000,
+        expected_graph_generation: expected,
+        include_graph_generation: false,
+    };
+    let point = |graph: u64, vertex: u64, expected: Option<u64>| {
+        let mut value = json!({"graph_id": graph.to_string(), "vertex_id": vertex.to_string()});
+        if let Some(expected) = expected {
+            value["expected_graph_generation"] = json!(expected.to_string());
+        }
+        value
+    };
+    let before = first.get_vertex(request(1, 0, Some(1))).await?.into_inner();
+    let after = next
+        .get_vertex(request(1, 0, Some(u64::MAX)))
+        .await?
+        .into_inner();
+    assert_eq!(
+        (before.graph_id, before.vertex_id, before.shard_sequence),
+        (after.graph_id, after.vertex_id, after.shard_sequence)
+    );
+    assert_eq!(
+        (before.graph_generation, after.graph_generation),
+        (1, u64::MAX)
+    );
+    assert_eq!(before.vertex.unwrap().labels, ["original"]);
+    assert_eq!(after.vertex.unwrap().labels, ["rebuilt"]);
+    for (http, grpc, generation, label) in [
+        (&old_http, &mut first, 1, "original"),
+        (&new_http, &mut next, u64::MAX, "rebuilt"),
+    ] {
+        let (status, response) =
+            http_post(http.local_addr(), PATH, point(1, 0, Some(generation))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response["result"]["graph_generation"],
+            generation.to_string()
+        );
+        assert_eq!(response["result"]["shard_sequence"], "1");
+        assert_eq!(response["result"]["vertex"]["labels"], json!([label]));
+        let mut discover = point(1, 8, None);
+        discover["include_graph_generation"] = json!(true);
+        let (status, miss) = http_post(http.local_addr(), PATH, discover).await;
+        assert_eq!(status, 200);
+        assert_eq!(miss["result"]["graph_generation"], generation.to_string());
+        assert!(miss["result"]["vertex"].is_null());
+        let absent = grpc
+            .get_vertex(DirectoryVertexRequest {
+                include_graph_generation: true,
+                ..request(1, 8, None)
+            })
+            .await?
+            .into_inner();
+        assert_eq!(absent.graph_generation, generation);
+        assert!(absent.vertex.is_none());
+        let untouched = grpc.get_vertex(request(2, 0, Some(1))).await?.into_inner();
+        assert_eq!(
+            (untouched.graph_generation, untouched.shard_sequence),
+            (1, 1)
+        );
+        assert_eq!(untouched.vertex.unwrap().labels, ["neighbor"]);
+        let (status, neighbor) = http_post(http.local_addr(), PATH, point(2, 0, Some(1))).await;
+        assert_eq!(status, 200);
+        assert_eq!(neighbor["result"]["graph_generation"], "1");
+        assert_eq!(neighbor["result"]["vertex"]["labels"], json!(["neighbor"]));
+    }
+    let old_read = run_blocking(move || pinned.get_vertex(0)).await??;
+    assert_eq!(old_read.unwrap().labels, ["original"]);
+
+    // Before and after stopping the rebuilt catalog, generation mismatch is
+    // the same typed error, not a storage error, miss, or fallback to either graph.
+    for offline in [false, true] {
+        if offline {
+            let node = &nodes[2].0;
+            fixture
+                .cluster
+                .in_group(node.group_id())
+                .shutdown(node)
+                .await;
+        }
+        let addr = new_http.local_addr();
+        for (input, code, reason) in [
+            (point(1, 0, Some(1)), 409, "identity_mismatch"),
+            (point(3, 0, Some(1)), 404, "unknown_graph"),
+            (point(1, 0, Some(0)), 400, "invalid_argument"),
+            (
+                json!({"graph_id":"1","vertex_id":"0","expected_graph_generation":null}),
+                400,
+                "invalid_argument",
+            ),
+            (
+                json!({"graph_id":"1","vertex_id":"0","expected_graph_generation":1}),
+                400,
+                "invalid_argument",
+            ),
+            (
+                json!({"graph_id":"1","vertex_id":"0","expected_graph_generation":"01"}),
+                400,
+                "invalid_argument",
+            ),
+        ] {
+            let (status, error) = http_post(addr, PATH, input).await;
+            assert_eq!(
+                (status, error["error"]["code"].as_str()),
+                (code, Some(reason))
+            );
+            assert!(error.get("result").is_none());
+        }
+        for (input, code, reason) in [
+            (
+                request(1, 0, Some(1)),
+                Code::FailedPrecondition,
+                Reason::IdentityMismatch,
+            ),
+            (request(3, 0, Some(1)), Code::NotFound, Reason::UnknownGraph),
+            (
+                request(1, 0, Some(0)),
+                Code::InvalidArgument,
+                Reason::InvalidArgument,
+            ),
+        ] {
+            let error = next.get_vertex(input).await.unwrap_err();
+            assert_eq!(
+                (error.code(), decode_grpc_error_detail(&error)?.reason),
+                (code, reason as i32)
+            );
+        }
+    }
+    assert_eq!(
+        http_post(new_http.local_addr(), PATH, point(1, 0, Some(u64::MAX)))
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        next.get_vertex(request(1, 0, Some(u64::MAX)))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    let healthy = next.get_vertex(request(2, 0, Some(1))).await?.into_inner();
+    assert_eq!(healthy.vertex.unwrap().labels, ["neighbor"]);
+    let legacy = first.get_vertex(request(1, 0, None)).await?.into_inner();
+    assert_eq!(legacy.graph_generation, 0);
+    let (_, legacy_http) = http_post(old_http.local_addr(), PATH, point(1, 0, None)).await;
+    assert!(legacy_http["result"].get("graph_generation").is_none());
+    drop((first, next));
+    old_grpc.shutdown().await;
+    new_grpc.shutdown().await;
+    old_http.shutdown().await;
+    new_http.shutdown().await;
+    gateway.shutdown().await;
+    for (i, (meta, data)) in nodes.into_iter().enumerate() {
+        if i != 2 {
+            fixture
+                .cluster
+                .in_group(meta.group_id())
+                .shutdown(&meta)
+                .await;
+        }
+        fixture
+            .cluster
+            .in_group(data.group_id())
+            .shutdown(&data)
+            .await;
+    }
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unchanged_graph_accepts_its_pending_create_after_peer_generation_change(
 ) -> anyhow::Result<()> {
     use crate::routing::{
@@ -565,6 +812,8 @@ async fn unchanged_graph_accepts_its_pending_create_after_peer_generation_change
                 graph_id: graph.0.get(),
                 vertex_id: Some(id),
                 timeout_millis: 5000,
+                expected_graph_generation: None,
+                include_graph_generation: false,
             })
             .await?
             .into_inner();

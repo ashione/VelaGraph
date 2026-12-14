@@ -774,12 +774,24 @@ pub(super) fn directory_vertex(
     bytes: &[u8],
     end: Instant,
 ) -> Result<(u16, Vec<u8>)> {
-    use crate::routing::{directory::GraphId, RouteError};
+    use crate::routing::{
+        directory::{GraphGeneration, GraphId},
+        RouteError,
+    };
+    fn some_string<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<String>, D::Error> {
+        String::deserialize(deserializer).map(Some)
+    }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Point {
         graph_id: String,
         vertex_id: String,
+        #[serde(default, deserialize_with = "some_string")]
+        expected_graph_generation: Option<String>,
+        #[serde(default)]
+        include_graph_generation: bool,
     }
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Err(Error::Protocol);
@@ -791,12 +803,23 @@ pub(super) fn directory_vertex(
             .map_err(|_| Error::Protocol)?,
     );
     let id = uint(&point.vertex_id)?;
+    let expected = point
+        .expected_graph_generation
+        .as_deref()
+        .map(|value| {
+            uint(value)?
+                .try_into()
+                .map(GraphGeneration)
+                .map_err(|_| Error::Protocol)
+        })
+        .transpose()?;
     before_deadline(end)?;
     let remaining = end.saturating_duration_since(Instant::now());
-    let read = directory.get_vertex(graph, id, remaining);
-    let (sequence, vertex) = match read {
+    let read = directory.observe_vertex(graph, expected, id, remaining);
+    let observation = match read {
         Ok(point) => point,
         Err(RouteError::UnknownGraph(_)) => return Err(Error::UnknownGraph),
+        Err(RouteError::GraphGenerationMismatch) => return Err(Error::Identity),
         Err(RouteError::Storage(velagraph::StorageNodeError::ResourceExhausted(_))) => {
             return Err(Error::Capacity)
         }
@@ -809,12 +832,20 @@ pub(super) fn directory_vertex(
             )
         }
     };
-    encode_directory_vertex(&point.graph_id, &point.vertex_id, sequence, vertex.as_ref())
+    encode_directory_vertex(
+        &point.graph_id,
+        &point.vertex_id,
+        (expected.is_some() || point.include_graph_generation)
+            .then_some(observation.generation.0.get()),
+        observation.shard_sequence,
+        observation.vertex.as_ref(),
+    )
 }
 
 fn encode_directory_vertex(
     graph_id: &str,
     vertex_id: &str,
+    generation: Option<u64>,
     sequence: u64,
     vertex: Option<&velagraph::Vertex>,
 ) -> Result<(u16, Vec<u8>)> {
@@ -829,6 +860,8 @@ fn encode_directory_vertex(
         kind: &'static str,
         graph_id: &'a str,
         vertex_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        graph_generation: Option<String>,
         shard_sequence: String,
         vertex: Option<Record<'a>>,
     }
@@ -861,6 +894,7 @@ fn encode_directory_vertex(
                 kind: "d3_vertex",
                 graph_id,
                 vertex_id,
+                graph_generation: generation.map(|value| value.to_string()),
                 shard_sequence: sequence.to_string(),
                 vertex: vertex.map(|v| Record {
                     id: v.id.to_string(),
@@ -886,12 +920,12 @@ fn directory_response_stops_visiting_properties_at_the_byte_limit() {
         .properties
         .insert("last".into(), Value::Real(f64::NAN));
     assert_eq!(
-        encode_directory_vertex("1", "3", 1, Some(&vertex)),
+        encode_directory_vertex("1", "3", Some(1), 1, Some(&vertex)),
         Err(Error::Capacity)
     );
     vertex.properties.remove("first");
     assert_eq!(
-        encode_directory_vertex("1", "3", 1, Some(&vertex)),
+        encode_directory_vertex("1", "3", Some(1), 1, Some(&vertex)),
         Err(Error::Protocol)
     );
 }

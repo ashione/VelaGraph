@@ -97,6 +97,8 @@ async fn late_catalog_page_cannot_replace_a_newer_public_route() -> anyhow::Resu
         graph_id,
         vertex_id: Some(vertex_id),
         timeout_millis: 30_000,
+        expected_graph_generation: None,
+        include_graph_generation: false,
     };
     let b_before = client.get_vertex(get(2, 1)).await?.into_inner();
     assert_eq!(b_before.vertex.as_ref().unwrap().labels, ["b"]);

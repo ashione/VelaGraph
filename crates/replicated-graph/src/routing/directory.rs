@@ -45,6 +45,14 @@ pub struct GraphPreparedVertexCreate {
     mutation: RoutedPreparedMutation,
 }
 
+/// A point result from one graph generation and one pinned shard view.
+#[derive(Debug, PartialEq)]
+pub struct GraphVertexObservation {
+    pub generation: GraphGeneration,
+    pub shard_sequence: u64,
+    pub vertex: Option<Vertex>,
+}
+
 /// Active dataset, partitioning contract and static routing configuration for one graph.
 pub struct GraphRoute {
     pub generation: GraphGeneration,
@@ -159,8 +167,31 @@ impl GraphDirectory {
         vertex: u64,
         timeout: Duration,
     ) -> Result<(u64, Option<velagraph::Vertex>)> {
-        let view = self.read_view_for_vertex(graph, vertex, timeout)?;
-        Ok((view.sequence(), view.get_vertex(vertex)?))
+        let observed = self.observe_vertex(graph, None, vertex, timeout)?;
+        Ok((observed.shard_sequence, observed.vertex))
+    }
+
+    /// Optionally require a generation before doing any metadata or data RPC.
+    /// A match selects the same immutable route that supplies the returned stamp.
+    pub fn observe_vertex(
+        &self,
+        graph: GraphId,
+        expected: Option<GraphGeneration>,
+        vertex: u64,
+        timeout: Duration,
+    ) -> Result<GraphVertexObservation> {
+        let route = self.entry(graph)?;
+        if expected.is_some_and(|generation| generation != route.generation) {
+            return Err(RouteError::GraphGenerationMismatch);
+        }
+        let view = route
+            .resolver
+            .read_view(route.layout.partition(vertex), timeout)?;
+        Ok(GraphVertexObservation {
+            generation: route.generation,
+            shard_sequence: view.sequence(),
+            vertex: view.get_vertex(vertex)?,
+        })
     }
 
     /// Open the pinned D3 partition view that owns this vertex. Run via `run_blocking`.

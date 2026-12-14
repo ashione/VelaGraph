@@ -54,7 +54,15 @@ generation to a different dataset, including on rollback. Replica elections,
 shard epoch changes and ordinary writes do not advance the graph generation.
 
 The replacement directory routes fresh lookups to the configured dataset.
-Pinned views retain their original snapshot and deadline. A vertex-create
+Pinned views retain their original snapshot and deadline. In Rust,
+`observe_vertex(graph, expected_generation, vertex, timeout)` returns the selected
+generation and shard sequence with the point result, including a miss. An
+explicit nonmatching generation fails before consulting metadata or any replica;
+it does not select another route. The public [HTTP](PUBLIC_HTTP_PREVIEW.md#graph-qualified-d3-point-reads)
+and [gRPC](PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads) adapters expose opt-in
+discovery or an explicit match condition. A shard's sequence must not be compared
+across generations: independently built datasets can return the same sequence
+for the same vertex with different data. A vertex-create
 preparation from a different generation is rejected even if both configurations
 name the same physical groups. The host owns durable configuration, verification
 of the shadow dataset and the handoff between directories. It must drain old
