@@ -1,5 +1,6 @@
 import io
 import json
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -26,10 +27,28 @@ class FixedTrafficTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 check_page(dict(session=SESSION, query=QUERY, page=bad), QUERY, ROWS, 8)
 
+    def test_open_and_close_have_separate_client_intervals(self):
+        calls = []
+
+        def opened(*args):
+            calls.append(time.monotonic_ns())
+            return dict(session=SESSION, query=QUERY, page=PAGE)
+
+        def closed(address, action, body):
+            calls.append(time.monotonic_ns())
+            self.assertEqual((action, body), ("queries:close", dict(session=SESSION)))
+
+        with patch("fixed_traffic.f.open_query", side_effect=opened), patch("fixed_traffic.f.post", side_effect=closed):
+            result = query_page("127.0.0.1:0", QUERY, ROWS, 8)
+        self.assertTrue(result["open_start_ns"] <= calls[0] <= result["open_finish_ns"]
+                        <= result["close_start_ns"] <= calls[1] <= result["close_finish_ns"])
+
     def test_structured_error_cannot_carry_partial_result(self):
         body = dict(api="velagraph.http.preview1", error=dict(code="query_unavailable"))
         with patch("fixed_traffic.f.open_query", side_effect=http_error(body)):
-            self.assertEqual(query_page("127.0.0.1:0", QUERY, ROWS, 8), dict(http=503, error=body))
+            result = query_page("127.0.0.1:0", QUERY, ROWS, 8)
+            self.assertLess(result.pop("open_start_ns"), result.pop("open_finish_ns"))
+            self.assertEqual(result, dict(http=503, error=body))
         with patch("fixed_traffic.f.open_query", side_effect=http_error(dict(body, rows=ROWS[:1]))):
             with self.assertRaisesRegex(RuntimeError, "unexpected loaded query response"):
                 query_page("127.0.0.1:0", QUERY, ROWS, 8)
