@@ -210,7 +210,8 @@ def run(args, root, cluster, evidence):
             dict(stage="v8_complete", monotonic_ns=read_at, elapsed_ms=(read_at-fault)/1e6),
             dict(stage="original_id_visible", monotonic_ns=ack_at, elapsed_ms=(ack_at-fault)/1e6, receipt=receipt),
         ], key=lambda event: event["monotonic_ns"]))
-        check(f.post(addr, "writes:submit", body) == receipt, "duplicate changed receipt")
+        evidence["duplicate_receipt"] = f.post(addr, "writes:submit", body)
+        check(evidence["duplicate_receipt"] == receipt, "duplicate changed receipt")
         evidence["v9"] = f.read_cut(addr, 9, [10, 21])
         evidence["reread_v8"] = f.read_cut(addr, 8, [10])
         latest = f.post(addr, "queries:open", dict(read=dict(type="latest"), ttl_millis=60000,
@@ -234,6 +235,8 @@ def main():
     print(f"Evidence: {root}", flush=True)
     evidence = dict(environment="single-host Docker Compose" if args.image else "single-host loopback processes",
                     member_sha256=f.sha256(args.member), gateway_sha256=f.sha256(args.gateway), events=[], passed=False)
+    if args.image:
+        evidence.update(f.compose_provenance())
     try:
         with topology(args, root, evidence) as (cluster, ids):
             evidence["members"] = ids

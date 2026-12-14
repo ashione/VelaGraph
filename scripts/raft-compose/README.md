@@ -132,6 +132,30 @@ The Linux CI job starts a fresh five-container cluster for this case after the
 fixed-read placement check. The same run artifact retains `overlap.json` and
 the two proxies’ held and released witness records alongside the placement results.
 
+Validate a freshly extracted Actions evidence archive without rebuilding or running
+Docker:
+
+```sh
+python3 scripts/raft-compose/verify_hosted_evidence.py /path/to/extracted-artifact \
+  --revision "$checkout" --tree "$tree" --actions-run "$run_id" "$attempt" \
+  --member-sha256 "$member_digest" --gateway-sha256 "$gateway_digest"
+```
+
+Supply the expected checkout, tree, Actions run/attempt and independent binary
+digests from the build. CI hashes the Cargo-selected test executable and the
+graph-service binary before running either Compose fixture. The validator runs
+in the existing Linux Test job after both drivers succeed. A failure still
+reaches the diagnostic artifact upload.
+
+The verifier checks that the two runs used separate containers and the same
+binaries, checks raw V8 inventories and HTTP results, and cross-checks the
+held/released RPC witnesses and the original visible write receipt. The CI job
+runs it before uploading. Keep the Actions run, attempt and SHA-256 with any
+archived copy; the verifier checks content, not who produced it. Pre-revision
+overlap records can only be inspected with `--revision FULL_SHA --allow-legacy-overlap`
+and a separately verified Actions ZIP digest. This reports content-only validation.
+Neither this check nor the underlying Compose runs are multi-machine evidence.
+
 For a separately provisioned test fixture, supply its endpoints and lifecycle
 controller using the [external fixture instructions](external-fixed.md).
 
