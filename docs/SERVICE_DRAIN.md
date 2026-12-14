@@ -54,3 +54,37 @@ shorter than the drain grace period. These are controlled loopback tests, not
 multi-host failure, network partition, all-cancellation remote resource
 reclamation, or write-ack delivery guarantees. Library adapter tests separately
 cover protocol-level request admission and cancellation behavior.
+
+## Two gateways during one rolling removal
+
+Run the Unix process regression from the repository root with loopback
+networking enabled.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  session_capacity::rolling_drain_rejects_new_work_and_fences_same_address_pages \
+  -- --exact --nocapture
+```
+
+Two real gateways share a coordinator and two data processes. Each gateway
+owns a separate V4 session over the same labeled cross-shard paths. A TCP
+connection to A is established and left idle. On a second connection, HTTP
+100 Continue for a V4 fetch confirms admission before SIGTERM. The client
+holds the fetch body until both A listeners refuse new connections and B
+has served the checks below.
+
+- The idle socket sends its first HTTP request only after listener closure.
+  A valid V4 open must return HTTP 503 `rejected_outcome_uncertain` without
+  data. A disconnect, timeout or a failed reconnect cannot satisfy this check.
+  This HTTP/1 adapter serves one request per connection.
+- B rejects A's cursor, commits edge 9 and serves all three V5 paths in edge
+  order 9, 10, 11. B's retained V4 and A's admitted fetch still return edge
+  11 on page two. With the same page size, V5 would return edge 10 there.
+- After A exits successfully, a new process binds both original addresses
+  with the same configuration. It can open its own V4 session and read V5.
+  Both B and the replacement reject the old A cursor with HTTP 410 and gRPC
+  `FAILED_PRECONDITION / SESSION_UNAVAILABLE`. B's V4 cursor still works.
+
+The fixture chooses the gateways explicitly on one host. Sessions stay
+owner-local. This exercise does not cover automatic balancing, session
+migration or multi-host deployment.

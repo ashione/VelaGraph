@@ -163,6 +163,12 @@ async fn blocked(
 async fn retained(address: SocketAddr, lease: &Lease) -> anyhow::Result<()> {
     let (status, body) = post(address, FETCH, lease.fetch_json()).await?;
     assert_eq!(status, 200, "{body}");
+    check_retained(&body, lease);
+    Ok(())
+}
+fn check_retained(body: &Value, lease: &Lease) {
+    assert_eq!(body["result"]["cursor"], lease.fetch_json()["cursor"]);
+    assert_eq!(body["result"]["page_size"], 1);
     assert_eq!(body["result"]["session"], session_json(&lease.session));
     assert_eq!(body["result"]["query"], query_json());
     assert_eq!(
@@ -171,7 +177,6 @@ async fn retained(address: SocketAddr, lease: &Lease) -> anyhow::Result<()> {
             "rows":[path(11)],"offset":1,"total":2,"next":null,"completeness":"unverified"
         })
     );
-    Ok(())
 }
 async fn current(client: &mut QueryServiceClient<Channel>) -> anyhow::Result<pb::Session> {
     let opened = client.open(grpc_open(5, 3)).await?.into_inner();
@@ -186,15 +191,15 @@ async fn current(client: &mut QueryServiceClient<Channel>) -> anyhow::Result<pb:
     Ok(session)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> anyhow::Result<()> {
+async fn seeded_pair(
+    dir: &Path,
+) -> anyhow::Result<(ServiceProcess, ServiceProcess, [NodeProcess; 3])> {
     let (coordinator, left, right) = tokio::try_join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true),
     )?;
-    let dir = tempfile::tempdir()?;
-    let config = dir.path().join("service.json");
+    let config = dir.join("service.json");
     fs::write(
         &config,
         serde_json::to_vec(&json!({
@@ -203,8 +208,8 @@ async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> any
                        {"endpoint":right.ready.control,"identity":identity(8),"graph_endpoint":right.ready.graph}]
         }))?,
     )?;
-    let mut owner = ServiceProcess::start(&config, dir.path().join("owner.stdout")).await?;
-    let mut peer = ServiceProcess::start(&config, dir.path().join("peer.stdout")).await?;
+    let owner = ServiceProcess::start(&config, dir.join("owner.stdout")).await?;
+    let peer = ServiceProcess::start(&config, dir.join("peer.stdout")).await?;
     assert_ne!(owner.child.id(), peer.child.id());
     for (index, command) in [
         vertex(1, 7, "1"),
@@ -222,6 +227,13 @@ async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> any
             json!({"type":"committed","ordinal":(index+1).to_string(),"visible":true})
         );
     }
+    Ok((owner, peer, [coordinator, left, right]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path()).await?;
     let owner_channel = grpc_channel(owner.grpc).await?;
     let mut owner_rpc = QueryServiceClient::new(owner_channel.clone());
     let mut owner_ready = ReadinessServiceClient::new(owner_channel);
@@ -358,5 +370,134 @@ async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> any
     );
     peer.graceful_stop().await?;
     eprintln!("owner_capacity owner_liveness=200 owner_http_open=429 owner_grpc_open=RESOURCE_EXHAUSTED owner_http_capture=429 owner_grpc_capture=RESOURCE_EXHAUSTED original_v4_slots=4 owner_v4_cursor=[11] peer_v5=[9,10,11] foreign_http=410 foreign_grpc=SESSION_UNAVAILABLE cross_protocol_reclaims=[1,1] peer_v5_after_owner_drain=[9,10,11]");
+    Ok(())
+}
+
+// A connection can predate SIGTERM without having an admitted HTTP request.
+// Use the already connected socket directly. No client reconnect or retry.
+#[cfg(unix)]
+async fn late_open(socket: tokio::net::TcpStream) -> anyhow::Result<()> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+    let request = axum::http::Request::post(OPEN)
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&http_open(4, 1))?))?;
+    let check = async {
+        let response = sender.send_request(request).await?;
+        let status = response.status().as_u16();
+        let bytes = to_bytes(Body::new(response.into_body()), 4096).await?;
+        bad(
+            (status, serde_json::from_slice(&bytes)?),
+            503,
+            "rejected_outcome_uncertain",
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(check, async { Ok(connection.await?) })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn reject_foreign(
+    service: &ServiceProcess,
+    rpc: &mut QueryServiceClient<Channel>,
+    lease: &Lease,
+) -> anyhow::Result<()> {
+    bad(
+        post(service.address, FETCH, lease.fetch_json()).await?,
+        410,
+        "session_unavailable",
+    );
+    rpc_error(
+        &rpc.fetch(lease.fetch()).await.unwrap_err(),
+        Code::FailedPrecondition,
+        Reason::SessionUnavailable,
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path()).await?;
+    let (http, grpc) = (owner.address, owner.grpc);
+    let old_pid = owner.child.id();
+    let mut peer_rpc = QueryServiceClient::new(grpc_channel(peer.grpc).await?);
+    let old = http_lease(http).await?;
+    let surviving = grpc_lease(&mut peer_rpc).await?;
+    assert_ne!(old.session.incarnation, surviving.session.incarnation);
+    retained(http, &old).await?;
+    retained(peer.address, &surviving).await?;
+
+    // Establish the idle connection first. A different connection gets
+    // 100 Continue for the real second page, holding A alive during drain.
+    let idle = tokio::net::TcpStream::connect(http).await?;
+    let (release, held) = tokio::sync::oneshot::channel();
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let ticket = old.fetch_json();
+    let pending = held_owner_fetch(http, &ticket, admitted.clone(), held);
+    let drain = async {
+        admitted.notified().await;
+        tokio::try_join!(owner.graceful_stop(), async {
+            wait_ingress_closed(http, grpc).await?;
+            late_open(idle).await?;
+            eprintln!("A pid={old_pid} admitted_fetch=100 listeners_closed=http,grpc idle_open=503 rejected_outcome_uncertain");
+            reject_foreign(&peer, &mut peer_rpc, &old).await?;
+            // Inserting before both original rows changes the second page at V5.
+            let (status, receipt) =
+                post(peer.address, "/preview1/writes:submit", edge(5, 9)).await?;
+            assert_eq!(status, 200, "{receipt}");
+            assert_eq!(
+                receipt["result"]["status"],
+                json!({"type":"committed","ordinal":"5","visible":true})
+            );
+            let fresh = current(&mut peer_rpc).await?;
+            assert_eq!(fresh.incarnation, surviving.session.incarnation);
+            retained(peer.address, &surviving).await?;
+            eprintln!(
+                "B pid={} V4=[10,11] V5=[9,10,11] A_cursor=410/SESSION_UNAVAILABLE",
+                peer.child.id()
+            );
+            release
+                .send(())
+                .map_err(|()| anyhow!("A lost its admitted fetch"))?;
+            Ok(())
+        })?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (completed, ()) =
+        tokio::time::timeout(BUDGET, async { tokio::try_join!(pending, drain) }).await??;
+    check_retained(&completed, &old);
+    assert!(owner
+        .child
+        .try_wait()?
+        .context("A still running")?
+        .success());
+
+    let mut replacement = ServiceProcess::start_on(
+        &dir.path().join("service.json"),
+        dir.path().join("replacement.stdout"),
+        5000,
+        http,
+        grpc,
+    )
+    .await?;
+    assert_eq!((replacement.address, replacement.grpc), (http, grpc));
+    let mut rpc = QueryServiceClient::new(grpc_channel(grpc).await?);
+    let reopened = http_lease(http).await?;
+    assert_ne!(reopened.session.incarnation, old.session.incarnation);
+    retained(http, &reopened).await?;
+    reject_foreign(&replacement, &mut rpc, &old).await?;
+    reject_foreign(&peer, &mut peer_rpc, &old).await?;
+    retained(peer.address, &surviving).await?;
+    assert_eq!(
+        current(&mut rpc).await?.incarnation,
+        reopened.session.incarnation
+    );
+    eprintln!("A exited cleanly after V4 page=[11] replacement pid={} same_http_grpc=true old_on_B_and_replacement=410/SESSION_UNAVAILABLE B_V4_page=[11]",replacement.child.id());
+    replacement.graceful_stop().await?;
+    peer.graceful_stop().await?;
     Ok(())
 }
