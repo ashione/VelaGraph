@@ -20,7 +20,7 @@ async fn member() -> anyhow::Result<()> {
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     let (handle, _raft) = Cluster::new()
         .in_group(7)
-        .start_durable_grpc_for_test(id as u64, &directory, listener, stopped)
+        .start_durable_grpc_for_test(id as u64, &directory, listener, stopped, BTreeMap::new())
         .await?;
     let node = Arc::new(handle);
     node.raft.runtime_config().elect(id == 1);

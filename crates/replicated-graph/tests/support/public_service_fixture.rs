@@ -493,13 +493,22 @@ async fn post(address: SocketAddr, path: &str, value: Value) -> anyhow::Result<(
 }
 
 async fn post_body(address: SocketAddr, path: &str, body: Body) -> anyhow::Result<(u16, Value)> {
+    http_request(address, "POST", path, body).await
+}
+
+async fn http_request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Body,
+) -> anyhow::Result<(u16, Value)> {
     tokio::time::timeout(BUDGET, async {
         let stream = tokio::net::TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
         let connection = tokio::spawn(connection);
         let request = axum::http::Request::builder()
-            .method("POST")
+            .method(method)
             .uri(path)
             .header("host", "localhost")
             .header("content-type", "application/json")

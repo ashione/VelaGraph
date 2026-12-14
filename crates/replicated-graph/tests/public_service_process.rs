@@ -18,6 +18,9 @@ mod vertex_batch;
 #[path = "public_service_process/publication_guard.rs"]
 mod publication_guard;
 
+#[path = "public_service_process/session_capacity.rs"]
+mod session_capacity;
+
 async fn verify_fixed_session_after_delete(
     client: &mut pb::fixed_session_service_client::FixedSessionServiceClient<
         tonic::transport::Channel,
