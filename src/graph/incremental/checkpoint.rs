@@ -1,12 +1,44 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 mod destination;
+mod release;
+pub use release::IncrementalCheckpointRelease;
 const MAGIC: &[u8; 8] = b"VGIM0001";
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const HEADER_BYTES: usize = 24;
 const RESTORE_DEADLINE: Duration = Duration::from_secs(10);
 const TEMP_PREFIX: &str = ".incremental-";
+
+/// Caller-trusted identity and exact bytes of a published local checkpoint.
+/// This is an out-of-band receipt, not authentication or a source-cut certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncrementalCheckpointReceipt {
+    /// Graph identity and local sequence captured in the checkpoint.
+    pub token: IncrementalToken,
+    /// Number of file bytes including the existing checkpoint header.
+    pub encoded_bytes: u64,
+    /// SHA-256 of the entire checkpoint file including its header.
+    pub sha256: [u8; 32],
+}
+
+fn checkpoint_sha256(parts: &[&[u8]], check: &dyn Fn() -> Result<()>) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    for part in parts {
+        for chunk in part.chunks(64 * 1024) {
+            check()?;
+            digest.update(chunk);
+        }
+    }
+    check()?;
+    Ok(digest.finalize().into())
+}
+
+fn receipt_mismatch() -> Error {
+    Error::IncrementalMemory(Box::new(IncrementalMemoryError::CheckpointReceiptMismatch))
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
@@ -169,6 +201,32 @@ impl IncrementalGraph {
         path: &std::path::Path,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        self.checkpoint_publish(path, check, |_, _, _| Ok(()))
+    }
+    /// Publish a checkpoint and return an out-of-band receipt for that exact
+    /// capture. Save or transport the receipt independently of the file.
+    /// The receipt is returned only after the same file/directory syncs as
+    /// [Self::checkpoint]; an error does not establish that rename did not happen.
+    pub fn checkpoint_with_receipt(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        control: &crate::ExecutionControl,
+    ) -> Result<IncrementalCheckpointReceipt> {
+        let check = || control.check();
+        self.checkpoint_publish(path.as_ref(), &check, |token, header, payload| {
+            Ok(IncrementalCheckpointReceipt {
+                token: token.clone(),
+                encoded_bytes: (header.len() + payload.len()) as u64,
+                sha256: checkpoint_sha256(&[header, payload], &check)?,
+            })
+        })
+    }
+    fn checkpoint_publish<T>(
+        &self,
+        path: &std::path::Path,
+        check: &dyn Fn() -> Result<()>,
+        summarize: impl FnOnce(&IncrementalToken, &[u8; HEADER_BYTES], &[u8]) -> Result<T>,
+    ) -> Result<T> {
         check()?;
         let path = destination::resolve(path)?;
         let view = self.read()?;
@@ -203,6 +261,12 @@ impl IncrementalGraph {
         drop(payload);
         drop(view);
         check()?;
+        let mut header = [0u8; HEADER_BYTES];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..16].copy_from_slice(&(bytes.0.len() as u64).to_le_bytes());
+        header[16..].copy_from_slice(&hash(&bytes.0).to_le_bytes());
+        let result_value = summarize(&token, &header, &bytes.0)?;
+        check()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -224,10 +288,7 @@ impl IncrementalGraph {
             }
             let mut f = opts.open(&tmp).map_err(io)?;
             created = true;
-            f.write_all(MAGIC).map_err(io)?;
-            f.write_all(&(bytes.0.len() as u64).to_le_bytes())
-                .map_err(io)?;
-            f.write_all(&hash(&bytes.0).to_le_bytes()).map_err(io)?;
+            f.write_all(&header).map_err(io)?;
             f.write_all(&bytes.0).map_err(io)?;
             f.sync_all().map_err(io)?;
             drop(f);
@@ -240,7 +301,7 @@ impl IncrementalGraph {
             fs::File::open(parent)
                 .and_then(|f| f.sync_all())
                 .map_err(io)?;
-            Ok(())
+            Ok(result_value)
         })();
         if result.is_err() && created {
             let _ = fs::remove_file(&tmp);
@@ -256,7 +317,7 @@ impl IncrementalGraph {
         mode: IncrementalMode,
         limits: IncrementalLimits,
     ) -> Result<Self> {
-        Self::restore_checked(path.as_ref(), identity, mode, limits, &|| Ok(()))
+        Self::restore_checked(path.as_ref(), identity, mode, limits, &|| Ok(()), None)
     }
     /// Restore with cooperative controls before and after file decoding and
     /// through private graph construction. File I/O itself is not preemptible.
@@ -267,7 +328,35 @@ impl IncrementalGraph {
         limits: IncrementalLimits,
         control: &crate::ExecutionControl,
     ) -> Result<Self> {
-        Self::restore_checked(path.as_ref(), identity, mode, limits, &|| control.check())
+        Self::restore_checked(
+            path.as_ref(),
+            identity,
+            mode,
+            limits,
+            &|| control.check(),
+            None,
+        )
+    }
+    /// Verify a selected local checkpoint against an independently retained
+    /// receipt before decoding graph records and rebuilding private indexes.
+    /// The file length, full SHA-256, graph identity and local sequence must
+    /// match. This does not authenticate the receipt, prove upstream source
+    /// completeness, or switch existing readers to the restored graph.
+    pub fn restore_verified(
+        path: impl AsRef<std::path::Path>,
+        expected: &IncrementalCheckpointReceipt,
+        mode: IncrementalMode,
+        limits: IncrementalLimits,
+        control: &crate::ExecutionControl,
+    ) -> Result<Self> {
+        Self::restore_checked(
+            path.as_ref(),
+            &expected.token.identity,
+            mode,
+            limits,
+            &|| control.check(),
+            Some(expected),
+        )
     }
     fn restore_checked(
         path: &std::path::Path,
@@ -275,11 +364,24 @@ impl IncrementalGraph {
         mode: IncrementalMode,
         limits: IncrementalLimits,
         check: &dyn Fn() -> Result<()>,
+        expected: Option<&IncrementalCheckpointReceipt>,
     ) -> Result<Self> {
         check()?;
         let bytes = read_checkpoint(path)?;
         check()?;
+        if let Some(expected) = expected {
+            if bytes.len() as u64 != expected.encoded_bytes
+                || checkpoint_sha256(&[&bytes], check)? != expected.sha256
+            {
+                return Err(receipt_mismatch());
+            }
+        }
         let p: Payload = serde_json::from_slice(&bytes[HEADER_BYTES..])?;
+        if expected.is_some_and(|receipt| {
+            p.identity != receipt.token.identity || p.sequence != receipt.token.sequence
+        }) {
+            return Err(receipt_mismatch());
+        }
         if p.identity != identity
             || p.metadata.len() > MAX_METADATA
             || p.vertices.len().saturating_add(p.edges.len()) > limits.max_records

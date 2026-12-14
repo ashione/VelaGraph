@@ -154,8 +154,11 @@ only touched index shards and adjacency chunks. Gremlin uses the existing execut
 
 This API does not replace `GraphEngine`, temporal assertions or managed storage.
 Memory commits are not individually durable. A separate versioned local checkpoint
-supports model recovery, but the caller still owns source identity, replayability,
-reader lifetimes and aggregate memory policy. See the [design and limits](docs/INCREMENTAL_MEMORY_GRAPH.md).
+supports model recovery. An independently retained checkpoint receipt can verify
+the exact file and local version before a private restore. An optional local
+`CURRENT` selector can publish complete immutable checkpoints without
+replacing pinned releases. It does not persist incremental writes or reconcile
+source cuts. See the [design and limits](docs/INCREMENTAL_MEMORY_GRAPH.md).
 
 ```sh
 cargo run --release --locked -p velagraph --example incremental_memory
@@ -163,8 +166,11 @@ cargo run --release --locked -p velagraph --example incremental_publication
 ```
 
 COW prepares changed index shards outside the reader publication lock and releases
-retired data after unlocking. Its version budget includes the candidate construction
-peak. Checkpoint publication prevents older or conflicting snapshots from replacing
+retired data after unlocking. A caller can activate a separately validated full
+snapshot with a token check so in-flight reads keep their prior version. This
+local swap does not certify the source cut or make it durable. The version budget
+includes the candidate construction peak. Checkpoint publication prevents older
+or conflicting snapshots from replacing
 an existing target and coordinates through a persistent directory lock sidecar.
 The `incremental_publication` example measures version acquisition during writes.
 
