@@ -149,7 +149,7 @@ def overlap(run, root, *, variant=None):
     if variant == "retained-page":
         prefix.append("v8_page_while_replies_held")
     prefix += ["released_after_exit", "original_responses", "replacement_leader"]
-    suffix = {None: ["minority_rejected"],
+    suffix = {None: ["minority_rejected"], "write-load": ["minority_rejected"],
               "read-traffic": ["quorum_loss_check_started", "minority_rejected"],
               "retained-page": ["minority_rejected", "v8_page_while_fresh_read_rejected"]}[variant]
     n = len(prefix)
@@ -182,10 +182,11 @@ def overlap(run, root, *, variant=None):
     require(read_marker["node"] == old["routes"]["coordinator"]["identity"]["node"] == 1
             and all(type(w["nonce"]) is int and w["nonce"] > 0 for w in (read_marker, write_marker))
             and len(write_marker["transaction"]) == 16, "invalid held reply identity")
+    version = 10 if variant == "write-load" else 9
     receipt = d["original_id_visible"]["receipt"]
     require(receipt["external_id"] == "15" * 16 and receipt["type"] == "write" and
             receipt["transaction_id"] == bytes(write_marker["transaction"]).hex() and
-            receipt["status"] == dict(type="committed", ordinal="9", visible=True), "retry did not recover original write")
+            receipt["status"] == dict(type="committed", ordinal=str(version), visible=True), "retry did not recover original write")
     original_read = d["original_responses"]["read"]
     if original_read["http"] == 200:
         read_result = original_read["result"]
@@ -206,10 +207,12 @@ def overlap(run, root, *, variant=None):
         elapsed = (d[stage]["monotonic_ns"] - d["kill_begin"]["monotonic_ns"]) / 1e6
         require(0 < elapsed < 30_000 and math.isclose(elapsed, d[stage]["elapsed_ms"], abs_tol=0.001),
                 f"{stage} timing inconsistent or exceeds 30 seconds")
-    v9 = [9, 10] if variant == "retained-page" else [10, 21]
-    for key, version, ids in (("recovered_v8", 8, [10]), ("reread_v8", 8, [10]), ("v9", 9, v9)):
-        fixed_cut(run[key], version, ids)
-    require(len({run[k]["incarnation"] for k in ("recovered_v8", "reread_v8", "v9")}) == 1, "recovery gateway changed")
+    ids = {"retained-page": [9, 10], "write-load": [10, 20, 21]}.get(variant, [10, 21])
+    key = f"v{version}"
+    fixed_cut(run[key], version, ids)
+    for name in ("recovered_v8", "reread_v8"):
+        fixed_cut(run[name], 8, [10])
+        require(run[name]["incarnation"] == run[key]["incarnation"], "recovery gateway changed")
     quorum(run["minority"], old_name, new_name)
     return (d["v8_complete"]["elapsed_ms"] / 1000, d["original_id_visible"]["elapsed_ms"] / 1000)
 
