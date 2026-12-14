@@ -449,10 +449,15 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
             read_addr, retry_start, ack_at = traffic_times
             remaining = max(0, 30 - (time.monotonic_ns() - fault) / 1e9)
             recovered = traffic.wait("recovered", {200}, timeout=remaining)
-            first_ms = {direction: (min(row["finish_ns"] for row in recovered
+
+            def first_ms_for(field):
+                return {direction: (min(row[field] for row in recovered
                                         if row["direction"] == direction) - fault) / 1e6
                         for direction in cases}
-            check(max(first_ms.values()) < 30_000 and (ack_at - fault) < 30_000_000_000,
+
+            first_ms = first_ms_for("open_finish_ns")
+            # Preserve the existing deadline including cleanup.
+            check(max(first_ms_for("finish_ns").values()) < 30_000 and (ack_at - fault) < 30_000_000_000,
                   "loaded read or original-ID recovery missed 30 seconds")
             evidence["traffic_recovery"] = dict(first_ms=first_ms, retry_start_ns=retry_start, retry_finish_ns=ack_at)
         if traffic:

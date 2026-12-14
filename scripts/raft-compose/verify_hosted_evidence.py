@@ -136,15 +136,25 @@ def placement(result, root):
             "wrong-owner control is not the observed pair with edge 10 exchanged")
 
 
-def overlap(run, root):
+def overlap(run, root, *, variant=None):
     require(run["passed"] is True, "overlap did not finish")
     events = run["events"]
     names = [e["stage"] for e in events]
     middle = {"v8_complete", "original_id_visible"}
-    require(names[:9] == ["original_leader", "read_proof_held", "target_prepared_reply_held",
-                          "leader_quorum_while_held", "kill_begin", "leader_exited", "released_after_exit",
-                          "original_responses", "replacement_leader"] and
-            set(names[9:11]) == middle and names[11:] == ["minority_rejected"], "incomplete overlap timeline")
+    prefix = ["original_leader"]
+    if variant == "retained-page":
+        prefix.append("v8_page_owner_open")
+    prefix += ["read_proof_held", "target_prepared_reply_held", "leader_quorum_while_held",
+               "kill_begin", "leader_exited"]
+    if variant == "retained-page":
+        prefix.append("v8_page_while_replies_held")
+    prefix += ["released_after_exit", "original_responses", "replacement_leader"]
+    suffix = {None: ["minority_rejected"],
+              "read-traffic": ["quorum_loss_check_started", "minority_rejected"],
+              "retained-page": ["minority_rejected", "v8_page_while_fresh_read_rejected"]}[variant]
+    n = len(prefix)
+    require(names[:n] == prefix and set(names[n:n+2]) == middle and names[n+2:] == suffix,
+            "incomplete overlap timeline")
     times = [e["monotonic_ns"] for e in events]
     require(all(type(t) is int for t in times) and all(a < b for a, b in zip(times, times[1:])),
             "overlap timeline was not monotonic")
@@ -196,7 +206,8 @@ def overlap(run, root):
         elapsed = (d[stage]["monotonic_ns"] - d["kill_begin"]["monotonic_ns"]) / 1e6
         require(0 < elapsed < 30_000 and math.isclose(elapsed, d[stage]["elapsed_ms"], abs_tol=0.001),
                 f"{stage} timing inconsistent or exceeds 30 seconds")
-    for key, version, ids in (("recovered_v8", 8, [10]), ("reread_v8", 8, [10]), ("v9", 9, [10, 21])):
+    v9 = [9, 10] if variant == "retained-page" else [10, 21]
+    for key, version, ids in (("recovered_v8", 8, [10]), ("reread_v8", 8, [10]), ("v9", 9, v9)):
         fixed_cut(run[key], version, ids)
     require(len({run[k]["incarnation"] for k in ("recovered_v8", "reread_v8", "v9")}) == 1, "recovery gateway changed")
     quorum(run["minority"], old_name, new_name)
