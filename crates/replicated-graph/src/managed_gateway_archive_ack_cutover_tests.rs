@@ -1,7 +1,13 @@
-//! A killed archive consumer, two per-shard HTTP batches and one gRPC publication.
+//! Archive replay across consumer and storage process failures before publication.
 use super::*;
 use serde_json::Value as Json;
-use std::{fs, os::unix::process::ExitStatusExt, path::Path, process::Command};
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    os::unix::process::ExitStatusExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+};
 
 const MARKER: u64 = 90;
 
@@ -227,10 +233,276 @@ impl Seed<'_> {
     }
 }
 
+const STORAGE_WORKER: &str =
+    "managed_gateway::tests::cutover_tests::shared::archive_ack::archive_storage_worker";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StorageEndpoints {
+    http: SocketAddr,
+    grpc: SocketAddr,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private durable storage process for the archive recovery test"]
+async fn archive_storage_worker() -> anyhow::Result<()> {
+    let store = std::path::PathBuf::from(std::env::var("VELA366_STORAGE_DIRECTORY")?);
+    let signal = std::path::PathBuf::from(std::env::var("VELA366_STORAGE_READY")?);
+    let fixture = stores(&store, true).await?;
+    let gateway = fixture.gateway().await;
+    let bind = "127.0.0.1:0".parse()?;
+    let http = gateway.bind_http(bind, TIMEOUT).await?;
+    let grpc = gateway.bind_grpc(bind, TIMEOUT).await?;
+    let endpoints = StorageEndpoints {
+        http: http.local_addr(),
+        grpc: grpc.local_addr(),
+    };
+    let mut ready = tempfile::NamedTempFile::new_in(signal.parent().unwrap())?;
+    ready.write_all(&serde_json::to_vec(&endpoints)?)?;
+    ready.persist_noclobber(signal)?;
+    // The parent forces process death at a verified boundary. EOF also lets
+    // a worker exit if the supervisor disappears before the intended kill.
+    let _ = std::io::stdin().read(&mut [0u8; 1])?;
+    anyhow::bail!("storage supervisor disconnected before simulated failure");
+}
+
+struct ArchiveStorage(Child);
+impl ArchiveStorage {
+    async fn start(
+        store: &Path,
+        signals: &Path,
+        phase: usize,
+    ) -> anyhow::Result<(Self, StorageEndpoints)> {
+        let signal = signals.join(format!("ready-{phase}.json"));
+        let log_path = signals.join(format!("worker-{phase}.log"));
+        let log = fs::File::create(&log_path)?;
+        let mut host = Self(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", STORAGE_WORKER, "--ignored", "--nocapture"])
+                .env("VELA366_STORAGE_DIRECTORY", store)
+                .env("VELA366_STORAGE_READY", &signal)
+                .stdin(Stdio::piped())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()?,
+        );
+        let endpoints = tokio::time::timeout(TIMEOUT + TIMEOUT, async {
+            loop {
+                if let Some(status) = host.0.try_wait()? {
+                    anyhow::bail!(
+                        "storage process exited {status}: {}",
+                        fs::read_to_string(&log_path)?
+                    );
+                }
+                if signal.is_file() {
+                    break Ok::<_, anyhow::Error>(serde_json::from_slice(&fs::read(&signal)?)?);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        Ok((host, endpoints))
+    }
+
+    fn crash(mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.0.try_wait()?.is_none(),
+            "storage process stopped before SIGKILL"
+        );
+        self.0.kill()?;
+        anyhow::ensure!(
+            self.0.wait()?.signal() == Some(9),
+            "storage process did not exit by SIGKILL"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ArchiveStorage {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn recover_after_storage_crashes(
+    seed: &Seed<'_>,
+    branch: &Path,
+    cursor: &Path,
+    new: [i64; 2],
+    after: i64,
+) -> anyhow::Result<Outcome> {
+    let Seed {
+        sql,
+        archive,
+        active,
+        image: seed_image,
+        old,
+        baseline,
+    } = *seed;
+    let before = active.source_cut;
+    let signals = tempfile::tempdir()?;
+    let mut receipts = Vec::<Json>::new();
+    let mut image = seed_image;
+    let mut expected_previous = (baseline, old, [before; 2]);
+    let mut old_contents = None;
+    for (phase, stop) in [Some(1u8), Some(2), None].into_iter().enumerate() {
+        let (host, endpoints) = ArchiveStorage::start(branch, signals.path(), phase).await?;
+        let read = Reader(GatewayClient::new(endpoints.grpc, bound()));
+        let (previous, amounts, cuts) = expected_previous;
+        let visible = read.open(None).await;
+        assert_eq!(visible.version, previous);
+        evidence(&read, &visible, image, amounts, cuts).await;
+        read.close(visible).await;
+        let (current, old_session) = read.enter().await;
+        assert_eq!(current, active);
+        read.check_view(active, &old_session, old).await;
+        let state = contents(&read, &old_session).await;
+        if let Some(expected) = &old_contents {
+            assert_eq!(&state, expected);
+        } else {
+            old_contents = Some(state);
+        }
+        let cursor_before: Json = serde_json::from_slice(&fs::read(cursor)?)?;
+        assert_eq!(cursor_before, sql["writer_commit"]);
+        if phase == 0 {
+            seed.rejections(&read, endpoints.http, cursor, &[false, true])
+                .await?;
+        }
+        let mut cmd = consumer(archive, cursor, endpoints.http, image);
+        if let Some(n) = stop {
+            cmd.arg("--kill-after").arg(n.to_string());
+        }
+        let out = run(cmd).await?;
+        anyhow::ensure!(
+            if stop.is_some() {
+                out.status.signal() == Some(9)
+            } else {
+                out.status.success()
+            },
+            "consumer {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got = String::from_utf8(out.stdout)?
+            .lines()
+            .map(serde_json::from_str::<Json>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let n = usize::from(stop.unwrap_or(2));
+        assert_eq!(got.len(), n);
+        for (i, receipt) in got.iter().enumerate() {
+            assert_eq!(
+                receipt["status"]["ordinal"],
+                (baseline + i as u64 + 1).to_string()
+            );
+            if let Some(original) = receipts.get(i) {
+                assert_eq!(
+                    receipt, original,
+                    "storage restart changed an original write receipt"
+                );
+            } else {
+                receipts.push(receipt.clone());
+            }
+        }
+        let file_cut: Json = serde_json::from_slice(&fs::read(cursor)?)?;
+        assert_eq!(
+            file_cut,
+            sql[if stop.is_some() {
+                "writer_commit"
+            } else {
+                "rotated_commit"
+            }]
+        );
+        let latest = read.open(None).await;
+        assert_eq!(latest.version, baseline + n as u64);
+        let (amounts, cuts) = if n == 1 {
+            ([new[0], old[1]], [after, before])
+        } else {
+            (new, [after; 2])
+        };
+        image.graph_version = latest.version;
+        image.source_cut = after;
+        evidence(&read, &latest, image, amounts, cuts).await;
+        read.close(latest).await;
+        read.check_view(active, &old_session, old).await;
+        assert_eq!(read.selected().await, active);
+        read.close(old_session).await;
+        expected_previous = (image.graph_version, amounts, cuts);
+        eprintln!(
+            "storage phase={phase}, original receipts={got:?}; active V{}",
+            active.graph_version
+        );
+        if stop.is_none() {
+            // A process death before the cursor advance cannot invoke this mutation.
+            assert_eq!(pos(&file_cut), after);
+            assert_eq!(
+                read.write(10, replace_route(active, image)).await,
+                image.graph_version + 1
+            );
+            released(&read, image, new).await;
+            eprintln!(
+                "storage replay published data V{} with route V{}",
+                image.graph_version,
+                image.graph_version + 1
+            );
+        }
+        read.0.close();
+        host.crash()?;
+        eprintln!(
+            "storage SIGKILL phase={phase}, graph V{}, cuts={cuts:?}, rows={amounts:?}, cursor={file_cut}; next process must reopen original files",
+            image.graph_version
+        );
+    }
+    let (host, endpoints) = ArchiveStorage::start(branch, signals.path(), 3).await?;
+    let read = Reader(GatewayClient::new(endpoints.grpc, bound()));
+    released(&read, image, new).await;
+    let data = read.open(Some(image.graph_version)).await;
+    evidence(&read, &data, image, new, [after; 2]).await;
+    let data_contents = contents(&read, &data).await;
+    read.close(data).await;
+    let route = read.open(None).await;
+    assert_eq!(route.version, image.graph_version + 1);
+    let old_session = read.open(Some(active.graph_version)).await;
+    let old_contents = old_contents.unwrap();
+    read.check_view(active, &old_session, old).await;
+    assert_eq!(contents(&read, &old_session).await, old_contents);
+    read.close(old_session).await;
+    let outcome = Outcome {
+        original_ids_and_status: receipts
+            .into_iter()
+            .map(|r| (r["external_id"].clone(), r["status"].clone()))
+            .collect(),
+        published: image,
+        latest: route.version,
+        latest_contents: contents(&read, &route).await,
+        data_contents,
+        old_contents,
+        consumer_cut: serde_json::from_slice(&fs::read(cursor)?)?,
+    };
+    read.close(route).await;
+    eprintln!(
+        "cold storage process verified data V{}, route V{}, old V{}, cursor {}",
+        image.graph_version, outcome.latest, active.graph_version, outcome.consumer_cut
+    );
+    read.0.close();
+    host.crash()?;
+    Ok(outcome)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the disposable MariaDB binlog archive and mariadb-binlog"]
 async fn archived_recovery_matches_uninterrupted_ingestion() -> anyhow::Result<()> {
     let _gate = TEST_GATE.lock().await;
+    compare_archived_recovery(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the disposable MariaDB binlog archive and mariadb-binlog"]
+async fn storage_process_death_matches_uninterrupted_ingestion() -> anyhow::Result<()> {
+    let _gate = TEST_GATE.lock().await;
+    compare_archived_recovery(true).await
+}
+
+async fn compare_archived_recovery(crash_storage: bool) -> anyhow::Result<()> {
     let archive = std::path::PathBuf::from(std::env::var("VELA_BINLOG_ARCHIVE")?);
     let sql: Json = serde_json::from_slice(&fs::read(archive.join("sql-and-receipts.json"))?)?;
     let balances = |rows: &Json| {
@@ -318,6 +590,13 @@ async fn archived_recovery_matches_uninterrupted_ingestion() -> anyhow::Result<(
         let branch = tempfile::tempdir()?;
         copy_checkpoint(root.path(), branch.path())?;
         let cursor = branch.path().join("cursor.json");
+        if interrupted && crash_storage {
+            let outcome =
+                recover_after_storage_crashes(&seed, branch.path(), &cursor, new, after).await?;
+            assert_eq!(reference.as_ref(), Some(&outcome));
+            eprintln!("storage-process recovery and uninterrupted ingestion match exact rows, positions, IDs, ordinals and publication");
+            continue;
+        }
         let fixture = stores(branch.path(), true).await?;
         let g = fixture.gateway().await;
         let http = g.bind_http(bind, TIMEOUT).await?;
