@@ -27,12 +27,16 @@ async fn write(address: SocketAddr, ordinal: u64, mutation: Value) -> anyhow::Re
     );
     Ok(())
 }
-async fn read_complete(address: SocketAddr, fixed: &mut Fixed) -> anyhow::Result<()> {
+async fn read_complete(
+    address: SocketAddr,
+    fixed: &mut Fixed,
+    local_target: u64,
+) -> anyhow::Result<pb::FixedSession> {
     let (code, body) = post(address, "/preview1/queries:open", http_query()).await?;
     assert_eq!(code, 200, "{body}");
     let result = &body["result"];
     assert_eq!(result["session"]["version"], VERSION.to_string());
-    let paths = [(10u64, 7u32, 2u64), (11, 8, 3)];
+    let paths = [(10u64, 7u32, local_target), (11, 8, 3)];
     let http_paths = paths.map(|(edge, partition, id)| {
         json!({"type":"path","elements":[
             {"type":"vertex","partition":7,"id":"1"},
@@ -54,27 +58,30 @@ async fn read_complete(address: SocketAddr, fixed: &mut Fixed) -> anyhow::Result
         .await?
         .into_inner();
     assert_eq!(response.session.as_ref(), Some(&session));
-    use pb::qualified_element::Kind::{Edge, Vertex};
-    let element = |kind| pb::QualifiedElement { kind: Some(kind) };
     assert_eq!(
         response.data.context("fixed result")?.rows,
-        paths.map(|(edge, partition, id)| pb::Row {
-            kind: Some(pb::row::Kind::Path(pb::Path {
-                elements: vec![
-                    element(Vertex(pb::Entity {
-                        partition: 7,
-                        id: 1
-                    })),
-                    element(Edge(pb::Entity {
-                        partition: 7,
-                        id: edge
-                    })),
-                    element(Vertex(pb::Entity { partition, id })),
-                ]
-            }))
-        })
+        paths.map(|(edge, partition, id)| path_row(edge, partition, id))
     );
-    Ok(())
+    Ok(session)
+}
+fn path_row(edge: u64, partition: u32, id: u64) -> pb::Row {
+    use pb::qualified_element::Kind::{Edge, Vertex};
+    let element = |kind| pb::QualifiedElement { kind: Some(kind) };
+    pb::Row {
+        kind: Some(pb::row::Kind::Path(pb::Path {
+            elements: vec![
+                element(Vertex(pb::Entity {
+                    partition: 7,
+                    id: 1,
+                })),
+                element(Edge(pb::Entity {
+                    partition: 7,
+                    id: edge,
+                })),
+                element(Vertex(pb::Entity { partition, id })),
+            ],
+        })),
+    }
 }
 async fn prefix(state: &StateMachine) -> anyhow::Result<u64> {
     Ok(state
@@ -137,7 +144,7 @@ async fn scenario() -> anyhow::Result<()> {
         });
         write(gateway.address, ordinal, mutation).await?;
     }
-    read_complete(gateway.address, &mut fixed).await?;
+    read_complete(gateway.address, &mut fixed, 2).await?;
     assert_eq!(prefix(&node.state_machine).await?, VERSION);
     let target_log = node
         .state_machine
@@ -199,7 +206,7 @@ async fn scenario() -> anyhow::Result<()> {
     assert_eq!(prefix(&restored.state_machine).await?, VERSION);
     let control = Server::bind(restored.clone(), identity(8), control_addr, BUDGET).await?;
     let graph = GraphService::start_managed(&restored, graph_addr, 8, 8, BUDGET).await?;
-    read_complete(gateway.address, &mut fixed).await?;
+    read_complete(gateway.address, &mut fixed, 2).await?;
     eprintln!("gateway={} restored_prefix=3 replayed_prefix={VERSION} target_log={target_log} HTTP/gRPC paths=[7:1/7:10/7:2,7:1/7:11/8:3]", gateway.child.id());
     gateway.graceful_stop().await?;
     graph.shutdown().await;
@@ -207,3 +214,6 @@ async fn scenario() -> anyhow::Result<()> {
     cluster.shutdown(&restored).await;
     Ok(())
 }
+
+#[path = "reachable_restore.rs"]
+mod reachable;

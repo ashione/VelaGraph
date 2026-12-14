@@ -50,8 +50,13 @@ The guard cannot retract a frame already returned to Hyper, including a race
 where cancellation follows its final deadline check.
 
 The address and binding cannot change after construction. Each operation gets
-its own correlation nonce and sends context version 2; replies and typed errors
-must echo both nonce and exact authority/cohort/mapping. Reconnection can create
+its own correlation nonce and sends context version 2. Successful replies and
+typed errors carrying an identity must match the nonce and exact binding.
+When the gateway exhausts its work permits before decoding the request, its
+`RESOURCE_EXHAUSTED` detail can omit identity. The client checks the status
+envelope, code and reason before returning `Capacity`. A supplied but mismatched
+identity still fails validation. Capacity leaves a write's outcome unknown and
+does not trigger a retry. Reconnection can create
 a fresh socket only to the same address. It is not discovery of a new owner or
 an authenticated peer identity check. A process reusing that address cannot make
 an old cursor/session/job valid: the existing incarnation-bound token checks
@@ -108,3 +113,18 @@ Record exact test results for the candidate before claiming this acceptance has
 passed. No multi-machine throughput, dynamic routing, automatic retry, HA or
 session migration is implied. Internal graph/member channels have their own
 identity and resource contracts; this does not replace them.
+
+To exercise saturation and same-address replacement with real Linux processes:
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  owner_replacement::saturated_owner_replacement_fences_cursor_on_same_client -- --exact --nocapture
+```
+
+The fixture holds seven shared gateway work permits and verifies a V4 continuation.
+Holding the eighth produces `Capacity` on that read. After the old gateway exits,
+the same client reconnects and the replacement rejects the old cursor. New
+sessions read the exact expected paths at V4 (edges 10, 11) and V5 (9, 10, 11).
+These are single-host checks against fixture rows. Public query completeness
+remains `Unverified`. For a write interrupted after prepare, see the
+[prepared gateway exit test](../scripts/raft-compose/README.md#prepared-write-at-gateway-exit).

@@ -133,6 +133,12 @@ def read_label_paths(address, version):
 
 @contextmanager
 def gateway(binary, config, root, phase, address):
+    with gateway_process(binary, config, root, phase, address) as (bound, _):
+        yield bound
+
+
+@contextmanager
+def gateway_process(binary, config, root, phase, address):
     path = root / f"{phase}-config.json"
     path.write_text(json.dumps(config))
     ready = root / f"{phase}-gateway.json"
@@ -149,7 +155,7 @@ def gateway(binary, config, root, phase, address):
             bound = until(started, phase, time.monotonic() + 15)
             if phase == "before":
                 verify_fresh_fixture(bound)
-            yield bound
+            yield bound, proc
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
