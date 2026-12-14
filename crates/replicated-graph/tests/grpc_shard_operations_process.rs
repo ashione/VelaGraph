@@ -173,7 +173,7 @@ impl Cluster {
     }
 
     async fn launch(
-        addresses: Vec<SocketAddr>,
+        mut addresses: Vec<SocketAddr>,
         dirs: Vec<tempfile::TempDir>,
         initialize: bool,
     ) -> anyhow::Result<Self> {
@@ -183,6 +183,11 @@ impl Cluster {
             .join(",");
         let mut processes = Vec::new();
         for i in 0..3 {
+            // Graph listeners bind only after activation. Let the child own the
+            // ephemeral port from bind onward. Restarts keep the original address.
+            if initialize {
+                addresses[4 * i + 3].set_port(0);
+            }
             processes.push(ObservedProcess::spawn(
                 i + 1,
                 &addresses[4 * i..4 * i + 4],
@@ -190,7 +195,42 @@ impl Cluster {
                 (initialize && i == 0).then_some(bootstrap.as_str()),
             )?);
         }
-        let leader = Self::ready_leader(&addresses, &[0, 1, 2]).await?;
+        let leader = timeout(Duration::from_secs(35), async {
+            // A quorum can elect a leader even if the third process failed
+            // after bootstrap. Read each child's own flushed startup report.
+            loop {
+                let mut ready = true;
+                for (i, child) in processes.iter_mut().enumerate() {
+                    if let Some(status) = child.process.0.try_wait()? {
+                        anyhow::bail!("graph-node {} exited during startup: {status}", child.node);
+                    }
+                    let output = log_tail(child.log.path())?;
+                    let text = String::from_utf8_lossy(&output);
+                    let Some(bound) = text
+                        .split_inclusive('\n')
+                        .find_map(|line| line.strip_suffix('\n')?.strip_prefix("graph="))
+                    else {
+                        ready = false;
+                        continue;
+                    };
+                    let bound: SocketAddr = bound.parse()?;
+                    let graph = &mut addresses[4 * i + 3];
+                    ensure!(bound.ip() == graph.ip() && bound.port() != 0);
+                    ensure!(
+                        initialize || bound == *graph,
+                        "restart changed graph address"
+                    );
+                    *graph = bound;
+                }
+                if ready {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            Self::ready_leader(&addresses, &[0, 1, 2]).await
+        })
+        .await
+        .context("three graph listeners and leader readiness")??;
         Ok(Self {
             addresses,
             leader,
@@ -1766,12 +1806,26 @@ async fn failover_with_pending_retry() -> anyhow::Result<()> {
     assert_eq!(last.entries, vec![(tail.to_be_bytes().to_vec(), vec![1])]);
     assert!(last.next.is_none());
 
+    // Do not turn one unplanned startup failure plus one deliberate
+    // shutdown into a misleading election timeout. Metadata is local only.
+    let term = check_before_leader_loss(&mut cluster).await?;
     let mut killed = cluster._processes.remove(old);
     killed.process.0.kill()?;
     killed.process.0.wait()?;
     killed.success = true;
     let survivors: Vec<_> = (0..3).filter(|i| *i != old).collect();
-    let elected = Cluster::ready_leader(&cluster.addresses, &survivors).await?;
+    let elected = Cluster::ready_leader(&cluster.addresses, &survivors)
+        .await
+        .context("two survivors after deliberate leader loss")?;
+    let status = control_status(cluster.addresses[4 * elected + 1]).await?;
+    ensure!(
+        status.id == cluster.identity(elected).node
+            && status.leader == Some(status.id)
+            && status
+                .raft
+                .is_some_and(|r| r.term > term && r.role == openraft::ServerState::Leader),
+        "successor after term {term}: {status:?}"
+    );
     let mut writer =
         Client::connect(cluster.grpc(elected), cluster.identity(elected), BUDGET).await?;
     assert!(
@@ -1799,7 +1853,60 @@ async fn failover_with_pending_retry() -> anyhow::Result<()> {
     assert_eq!(last.entries, vec![(tail.to_be_bytes().to_vec(), vec![2])]);
     assert!(last.next.is_none());
     snapshots.close(fresh, BUDGET).await?;
-    cluster.stop()
+    cluster.stop()?;
+    check_bootstrap(cluster._dirs[old].path()).await
+}
+
+async fn check_before_leader_loss(cluster: &mut Cluster) -> anyhow::Result<u64> {
+    use openraft::ServerState::{Follower, Leader};
+    let leader = cluster.identity(cluster.leader).node;
+    let mut term = None;
+    for i in 0..3 {
+        let id = cluster.identity(i);
+        let exit = cluster._processes[i].process.0.try_wait()?;
+        ensure!(
+            exit.is_none(),
+            "node {} exited before fault: {exit:?}",
+            id.node
+        );
+        let mut client = Client::connect(cluster.grpc(i), id, BUDGET).await?;
+        let metadata = client.metadata(SHARD).await?;
+        ensure!((metadata.0, metadata.1) == (SHARD, 3));
+        let status = control_status(cluster.addresses[4 * i + 1]).await?;
+        let raft = status.raft.context("missing pre-fault Raft observation")?;
+        eprintln!("before leader loss: {status:?} metadata={metadata:?}");
+        let role = if id.node == leader { Leader } else { Follower };
+        ensure!(
+            status.id == id.node
+                && status.leader == Some(leader)
+                && status.applied > 0
+                && raft.role == role
+                && *term.get_or_insert(raft.term) == raft.term,
+            "pre-fault node {}: {status:?}",
+            id.node
+        );
+    }
+    term.context("missing pre-fault term")
+}
+
+// Inspect the stopped leader's durable history, not a status-derived voter list.
+async fn check_bootstrap(dir: &std::path::Path) -> anyhow::Result<()> {
+    use openraft::{storage::RaftLogStorage, EntryPayload, RaftLogReader};
+    let mut logs = d2_raft::DurableLogStore::open(dir.join("raft.db"))?;
+    let committed = logs
+        .read_committed()
+        .await?
+        .context("missing commit index")?;
+    let entries = logs.try_get_log_entries(0..=committed.index).await?;
+    let mut configs = entries.iter().filter_map(|entry| match &entry.payload {
+        EntryPayload::Membership(m) => Some(m.get_joint_config()),
+        _ => None,
+    });
+    let voters = std::collections::BTreeSet::from([1, 2, 3]);
+    assert_eq!(configs.next().context("missing bootstrap")?, &[voters]);
+    ensure!(configs.next().is_none(), "unexpected membership change");
+    eprintln!("single bootstrap voters=[1,2,3] committed={committed:?}");
+    Ok(())
 }
 
 #[path = "support/typed_membership.rs"]

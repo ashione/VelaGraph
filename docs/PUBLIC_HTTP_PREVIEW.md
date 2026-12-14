@@ -225,6 +225,21 @@ is not general service/restore readiness or an inexpensive load-balancer check;
 see the linked contract for profile limits, cost and cleanup behavior.
 
 
+### Retained-result capacity is local to the gateway
+
+HTTP and gRPC query opens share the same gateway-owned retained-result budget.
+For the current static preview, the process test `session_capacity` fills all
+four slots with a mix of HTTP and gRPC opens. Fresh opens and fixed-read capture
+return HTTP 429 `resource_exhausted` or gRPC `RESOURCE_EXHAUSTED` with the
+`ResourceExhausted` detail, even though liveness and owner pages still work.
+This retained-result limit is distinct from `query_resource_exhausted` on
+the query execution gate. Closing a result through either protocol frees one
+slot for a fresh query; it does not move other cursors. Another explicitly selected
+gateway can serve the newer version and retains its own result through the
+owner's drain, but it rejects the original owner's cursor. A capacity rejection
+does not by itself mean service or shard failure. The test is a single-host
+process drill, not load balancing, session migration, or a capacity benchmark.
+
 ## Managed asynchronous jobs
 
 The five `/preview1/jobs:*` actions reuse the same managed jobs as public gRPC;

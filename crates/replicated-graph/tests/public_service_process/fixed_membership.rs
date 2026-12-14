@@ -7,7 +7,7 @@ use d2_raft::managed_rpc::grpc::wire::{
 };
 use std::collections::BTreeSet;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 use tokio::sync::oneshot;
@@ -21,6 +21,8 @@ struct Forward {
     calls: Arc<AtomicUsize>,
     request_lookups: Arc<Mutex<Vec<Vec<u8>>>>,
     next_reply: Arc<Mutex<Option<Gate>>>,
+    pause_advances: Arc<AtomicBool>,
+    withheld: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -29,6 +31,21 @@ impl ManagedService for Forward {
         &self,
         request: tonic::Request<wire::Request>,
     ) -> Result<tonic::Response<wire::Reply>, tonic::Status> {
+        if self.pause_advances.load(Ordering::SeqCst)
+            && matches!(
+                request
+                    .get_ref()
+                    .operation
+                    .as_ref()
+                    .and_then(|op| op.kind.as_ref()),
+                Some(wire::operation::Kind::AdvanceRetained(_))
+            )
+        {
+            self.withheld.fetch_add(1, Ordering::SeqCst);
+            return Err(tonic::Status::unavailable(
+                "test fixture paused retained consumption",
+            ));
+        }
         if let Some(wire::operation::Kind::LookupRequest(lookup)) = request
             .get_ref()
             .operation
@@ -53,13 +70,13 @@ impl ManagedService for Forward {
     }
 }
 
-struct Proxy {
-    address: SocketAddr,
+pub(super) struct Proxy {
+    pub(super) address: SocketAddr,
     forward: Forward,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 }
 impl Proxy {
-    async fn start(upstream: SocketAddr) -> anyhow::Result<Self> {
+    pub(super) async fn start(upstream: SocketAddr) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let forward = Forward {
@@ -67,6 +84,8 @@ impl Proxy {
             calls: Arc::default(),
             request_lookups: Arc::default(),
             next_reply: Arc::default(),
+            pause_advances: Arc::default(),
+            withheld: Arc::default(),
         };
         let service = ManagedServiceServer::new(forward.clone());
         let server = tokio::spawn(
@@ -79,6 +98,12 @@ impl Proxy {
             forward,
             server,
         })
+    }
+    pub(super) fn pause_advances(&self, pause: bool) {
+        self.forward.pause_advances.store(pause, Ordering::SeqCst);
+    }
+    pub(super) fn withheld(&self) -> usize {
+        self.forward.withheld.load(Ordering::SeqCst)
     }
     fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (ready, entered) = oneshot::channel();

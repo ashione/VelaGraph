@@ -266,10 +266,15 @@ fn remote_error(status: tonic::Status, expected: &pb::CallIdentity) -> Error {
     let Ok(detail) = codec::decode_error_detail(&status) else {
         return Error::Protocol;
     };
+    use pb::error_detail::Reason as R;
+    // The shared ingress permit is acquired before the request body is decoded.
+    // Its capacity error, like transport exhaustion, carries no write outcome.
+    if detail.identity.is_none() && detail.reason == R::ResourceExhausted as i32 {
+        return Error::Capacity;
+    }
     if let Err(error) = verify_identity(detail.identity.as_ref(), expected) {
         return error;
     }
-    use pb::error_detail::Reason as R;
     let error = match R::try_from(detail.reason) {
         Ok(R::InvalidArgument) => Error::Protocol,
         Ok(R::IdentityMismatch) => Error::Identity,
@@ -300,9 +305,11 @@ fn remote_error(status: tonic::Status, expected: &pb::CallIdentity) -> Error {
 /// Clones share one lazily connected channel. Connection setup, queueing and the
 /// RPC all consume the caller's original deadline and global client admission.
 /// No RPC is retried and no alternate endpoint is selected. Transport reconnect
-/// may establish a new socket to the same address; every response still verifies
-/// the binding/correlation identity, and old session/job tokens remain tied to
-/// their server incarnation. This is not authenticated discovery or failover.
+/// may establish a new socket to the same address. Successful replies and errors
+/// with an identity must match the request nonce and binding. A validated
+/// pre-decode RESOURCE_EXHAUSTED error may omit identity and returns Capacity;
+/// it establishes neither commit nor rollback. Session and job tokens remain
+/// tied to their server incarnation.
 #[derive(Clone)]
 pub struct GatewayClient {
     inner: Arc<ClientState>,
@@ -1316,6 +1323,23 @@ mod tests {
             Error::Identity
         );
     }
+    #[test]
+    fn predecode_capacity_retains_transport_classification_and_checks_present_identity() {
+        let expected = identity();
+        let capacity = codec::error(Error::Capacity);
+        assert_eq!(remote_error(capacity.clone(), &expected), Error::Capacity);
+        let invalid_code = tonic::Status::with_details(
+            tonic::Code::Unavailable,
+            capacity.message(),
+            capacity.details().to_vec().into(),
+        );
+        assert_eq!(remote_error(invalid_code, &expected), Error::Protocol);
+        let mut wrong = expected.clone();
+        wrong.request_id[0] ^= 1;
+        let miscorrelated = codec::identified_error(Error::Capacity, Some(wrong));
+        assert_eq!(remote_error(miscorrelated, &expected), Error::Identity);
+    }
+
     #[test]
     fn domain_submit_keeps_zero_id_rejection_in_shared_handler() {
         let write = Write {

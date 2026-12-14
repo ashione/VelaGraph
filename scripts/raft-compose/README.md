@@ -418,3 +418,26 @@ witness hold and a 12-second gateway deadline; the recovery route keeps its
 normal deadline. An expired witness fails the trial. The exercise reorders
 application RPC replies, not Raft replication messages. It adds no hosted,
 automatic routing, or physical multi-host evidence.
+
+### Prepared write at gateway exit
+
+Run the following with the Linux managed_process test executable and graph-service
+from the same checkout (the build above provides both):
+
+```sh
+python3 scripts/raft-compose/prepared_gateway_exit.py --member "$MEMBER" --gateway "$GATEWAY"
+```
+
+This case uses five Raft processes and two HTTP gateways on one host. A test
+proxy holds shard 7's correlated Prepared reply while gateway B reads Pending
+from the authority for the same transaction. The test kills gateway A, checks
+that its client disconnected, then checks Pending again through B. The cut
+establishes preparation on shard 7 only. The other participant's stage at that
+instant is unknown.
+
+Changing the command under the same external ID must return HTTP 409. Retrying
+the original command, checking Status and repeating that command must return
+the same visible V9 receipt. The old session at B still reads V8. The test
+compares latest and exact V9 incoming and outgoing paths to expected fixture
+rows. Public completeness remains `Unverified`. This exercises explicit recovery
+on a single host. Throughput and physical-host failover require separate tests.
