@@ -27,12 +27,16 @@ async fn write(address: SocketAddr, ordinal: u64, mutation: Value) -> anyhow::Re
     );
     Ok(())
 }
-async fn read_complete(address: SocketAddr, fixed: &mut Fixed) -> anyhow::Result<()> {
+async fn read_complete(
+    address: SocketAddr,
+    fixed: &mut Fixed,
+    local_target: u64,
+) -> anyhow::Result<pb::FixedSession> {
     let (code, body) = post(address, "/preview1/queries:open", http_query()).await?;
     assert_eq!(code, 200, "{body}");
     let result = &body["result"];
     assert_eq!(result["session"]["version"], VERSION.to_string());
-    let paths = [(10u64, 7u32, 2u64), (11, 8, 3)];
+    let paths = [(10u64, 7u32, local_target), (11, 8, 3)];
     let http_paths = paths.map(|(edge, partition, id)| {
         json!({"type":"path","elements":[
             {"type":"vertex","partition":7,"id":"1"},
@@ -54,28 +58,58 @@ async fn read_complete(address: SocketAddr, fixed: &mut Fixed) -> anyhow::Result
         .await?
         .into_inner();
     assert_eq!(response.session.as_ref(), Some(&session));
-    use pb::qualified_element::Kind::{Edge, Vertex};
-    let element = |kind| pb::QualifiedElement { kind: Some(kind) };
     assert_eq!(
         response.data.context("fixed result")?.rows,
-        paths.map(|(edge, partition, id)| pb::Row {
-            kind: Some(pb::row::Kind::Path(pb::Path {
-                elements: vec![
-                    element(Vertex(pb::Entity {
-                        partition: 7,
-                        id: 1
-                    })),
-                    element(Edge(pb::Entity {
-                        partition: 7,
-                        id: edge
-                    })),
-                    element(Vertex(pb::Entity { partition, id })),
-                ]
-            }))
-        })
+        paths.map(|(edge, partition, id)| path_row(edge, partition, id))
     );
-    Ok(())
+    Ok(session)
 }
+fn path_row(edge: u64, partition: u32, id: u64) -> pb::Row {
+    use pb::qualified_element::Kind::{Edge, Vertex};
+    let element = |kind| pb::QualifiedElement { kind: Some(kind) };
+    pb::Row {
+        kind: Some(pb::row::Kind::Path(pb::Path {
+            elements: vec![
+                element(Vertex(pb::Entity {
+                    partition: 7,
+                    id: 1,
+                })),
+                element(Edge(pb::Entity {
+                    partition: 7,
+                    id: edge,
+                })),
+                element(Vertex(pb::Entity { partition, id })),
+            ],
+        })),
+    }
+}
+// OpenRaft joins the core and tick task, but its state-machine worker can
+// still own the DB. Take the last strong reference and close it here before
+// moving the directory. A leaked owner must fail the test, not trigger a retry.
+async fn stop_participant(cluster: &Cluster, node: Arc<NodeHandle>) -> anyhow::Result<()> {
+    let mut state = node.state_machine.clone();
+    cluster.shutdown(&node).await;
+    drop(node);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match Arc::try_unwrap(state) {
+            Ok(owned) => {
+                drop(owned);
+                return Ok(());
+            }
+            Err(shared) => {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "shard 8 state machine still has {} owners before restore",
+                    Arc::strong_count(&shared)
+                );
+                state = shared;
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 async fn prefix(state: &StateMachine) -> anyhow::Result<u64> {
     Ok(state
         .participant_visibility_info(8, 1, target(8).mode)
@@ -137,7 +171,7 @@ async fn scenario() -> anyhow::Result<()> {
         });
         write(gateway.address, ordinal, mutation).await?;
     }
-    read_complete(gateway.address, &mut fixed).await?;
+    read_complete(gateway.address, &mut fixed, 2).await?;
     assert_eq!(prefix(&node.state_machine).await?, VERSION);
     let target_log = node
         .state_machine
@@ -153,8 +187,7 @@ async fn scenario() -> anyhow::Result<()> {
     );
     graph.shutdown().await;
     control.shutdown().await;
-    cluster.shutdown(&node).await;
-    drop(node);
+    stop_participant(&cluster, node).await?;
     // Keep the Raft log and move aside the newer state so installation must supply V3.
     fs::rename(db.join("state.db"), db.join("state.before-snapshot.db"))?;
     {
@@ -199,7 +232,7 @@ async fn scenario() -> anyhow::Result<()> {
     assert_eq!(prefix(&restored.state_machine).await?, VERSION);
     let control = Server::bind(restored.clone(), identity(8), control_addr, BUDGET).await?;
     let graph = GraphService::start_managed(&restored, graph_addr, 8, 8, BUDGET).await?;
-    read_complete(gateway.address, &mut fixed).await?;
+    read_complete(gateway.address, &mut fixed, 2).await?;
     eprintln!("gateway={} restored_prefix=3 replayed_prefix={VERSION} target_log={target_log} HTTP/gRPC paths=[7:1/7:10/7:2,7:1/7:11/8:3]", gateway.child.id());
     gateway.graceful_stop().await?;
     graph.shutdown().await;
@@ -207,3 +240,6 @@ async fn scenario() -> anyhow::Result<()> {
     cluster.shutdown(&restored).await;
     Ok(())
 }
+
+#[path = "reachable_restore.rs"]
+mod reachable;

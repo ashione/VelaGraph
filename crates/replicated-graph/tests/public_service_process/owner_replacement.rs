@@ -1,7 +1,7 @@
 use super::*;
 use replicated_graph::managed_gateway::{
-    EdgeData, Entity, Error, GatewayClient, Mutation, Operation, Query, Reply, Session, Write,
-    WriteStatus,
+    EdgeData, Entity, Error, GatewayClient, Mutation, Operation, PageCursor, Query, QueryPage,
+    Reply, Session, Write, WriteStatus,
 };
 use replicated_graph::remote::query::{QualifiedElement, QueryCompleteness, QueryRow};
 
@@ -46,24 +46,51 @@ pub(super) async fn paths(
     assert_eq!(query.partition, 7);
     assert_eq!(query.text, "g.V(1).out().path()");
     assert_eq!(data.completeness, QueryCompleteness::Unverified);
-    let expected = edges
-        .iter()
-        .map(|&id| {
-            QueryRow::Path(vec![
-                QualifiedElement::Vertex {
-                    partition: 7,
-                    id: 1,
-                },
-                QualifiedElement::Edge { partition: 7, id },
-                QualifiedElement::Vertex {
-                    partition: 8,
-                    id: 2,
-                },
-            ])
-        })
-        .collect::<Vec<_>>();
+    let expected = edges.iter().copied().map(expected_path).collect::<Vec<_>>();
     assert_eq!(data.rows, expected);
     Ok(())
+}
+
+fn expected_path(id: u64) -> QueryRow {
+    QueryRow::Path(vec![
+        QualifiedElement::Vertex {
+            partition: 7,
+            id: 1,
+        },
+        QualifiedElement::Edge { partition: 7, id },
+        QualifiedElement::Vertex {
+            partition: 8,
+            id: 2,
+        },
+    ])
+}
+
+fn write_config(
+    config: &Path,
+    coordinator: &NodeProcess,
+    a: &NodeProcess,
+    b: &NodeProcess,
+) -> anyhow::Result<()> {
+    fs::write(
+        config,
+        serde_json::to_vec(&json!({
+            "binding": binding(), "coordinator": {"endpoint": coordinator.ready.control, "identity": identity(9)},
+            "members": [
+                {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
+                {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": b.ready.graph}
+            ]
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn edge(request: u8, id: &str) -> Value {
+    json!({
+        "external_id": format!("{request:02x}").repeat(16),
+        "mutation": {"type": "create_edge", "edge": {"id": id,
+            "from": {"partition": 7, "id": "1"}, "to": {"partition": 8, "id": "2"},
+            "label": "link", "properties": {}}}
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -76,29 +103,12 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     )?;
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("service.json");
-    fs::write(
-        &config,
-        serde_json::to_vec(&json!({
-            "binding": binding(), "coordinator": {"endpoint": coordinator.ready.control, "identity": identity(9)},
-            "members": [
-                {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
-                {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": b.ready.graph}
-            ]
-        }))?,
-    )?;
+    write_config(&config, &coordinator, &a, &b)?;
     let mut owner = ServiceProcess::start(&config, dir.path().join("owner.stdout")).await?;
     let mut peer = ServiceProcess::start(&config, dir.path().join("peer.stdout")).await?;
     let (http, grpc) = (owner.address, owner.grpc);
     let cached = GatewayClient::new(grpc, binding());
     let surviving = GatewayClient::new(peer.grpc, binding());
-    let edge = |request: u8, id: &str| {
-        json!({
-            "external_id": format!("{request:02x}").repeat(16),
-            "mutation": {"type": "create_edge", "edge": {"id": id,
-                "from": {"partition": 7, "id": "1"}, "to": {"partition": 8, "id": "2"},
-                "label": "link", "properties": {}}}
-        })
-    };
     for write in [vertex(1, 7, "1"), vertex(2, 8, "2"), edge(3, "10")] {
         let (status, body) = post(http, "/preview1/writes:submit", write).await?;
         assert_eq!(status, 200, "{body}");
@@ -250,5 +260,106 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     );
     replacement.graceful_stop().await?;
     peer.graceful_stop().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saturated_owner_replacement_fences_cursor_on_same_client() -> anyhow::Result<()> {
+    use replicated_graph::managed_gateway::MAX_CONNECTIONS;
+    use std::os::unix::process::ExitStatusExt;
+
+    let (coordinator, a, b) = tokio::try_join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true)
+    )?;
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("service.json");
+    write_config(&config, &coordinator, &a, &b)?;
+    let mut owner = ServiceProcess::start(&config, dir.path().join("owner.stdout")).await?;
+    let (http, grpc) = (owner.address, owner.grpc);
+    let client = GatewayClient::new(grpc, binding());
+    for (i, write) in [
+        vertex(1, 7, "1"),
+        vertex(2, 8, "2"),
+        edge(3, "10"),
+        edge(4, "11"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, receipt) = post(http, "/preview1/writes:submit", write).await?;
+        assert_eq!(code, 200, "{receipt}");
+        assert_eq!(
+            receipt["result"]["status"],
+            json!({"type":"committed","ordinal":(i+1).to_string(),"visible":true})
+        );
+    }
+    let old = open(&client, Some(4)).await?;
+    let page_op = |cursor: Option<PageCursor>| Operation::TraversePage {
+        session: old.clone(),
+        query: Query {
+            partition: 7,
+            text: "g.V(1).out().path()".into(),
+        },
+        cursor,
+        page_size: 1,
+    };
+    let page = |reply: Reply| -> anyhow::Result<QueryPage> {
+        let Reply::TraversePage { session, page, .. } = reply else {
+            anyhow::bail!("expected fixed page: {reply:?}")
+        };
+        assert_eq!(session, old);
+        assert_eq!(page.total, 2);
+        Ok(page)
+    };
+    let first = page(client.request(page_op(None), BUDGET).await?)?;
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.data.rows, [expected_path(10)]);
+    let next = page_op(Some(first.next.context("missing owner cursor")?));
+    let (code, receipt) = post(http, "/preview1/writes:submit", edge(5, "9")).await?;
+    assert_eq!(code, 200, "{receipt}");
+    assert_eq!(
+        receipt["result"]["status"],
+        json!({"type":"committed","ordinal":"5","visible":true})
+    );
+
+    // HTTP and gRPC share the gateway's work permits. Each 100 Continue
+    // acknowledges an admitted handler waiting for its remaining body.
+    let mut held = Vec::new();
+    for _ in 1..MAX_CONNECTIONS {
+        held.push(admitted_partial_probe(http).await?);
+    }
+    let last = page(client.request(next.clone(), BUDGET).await?)?;
+    assert_eq!(last.offset, 1);
+    assert_eq!(last.data.rows, [expected_path(11)]);
+    assert!(last.next.is_none());
+    held.push(admitted_partial_probe(http).await?);
+    assert_eq!(
+        client.request(next.clone(), BUDGET).await,
+        Err(Error::Capacity)
+    );
+    owner.child.kill()?;
+    assert_eq!(owner.child.wait()?.signal(), Some(9));
+    drop(held);
+    let mut replacement = ServiceProcess::start_on(
+        &config,
+        dir.path().join("replacement.stdout"),
+        5000,
+        http,
+        grpc,
+    )
+    .await?;
+    let historical = open(&client, Some(4)).await?;
+    assert_ne!(historical.incarnation, old.incarnation);
+    assert_eq!(
+        client.request(next, BUDGET).await,
+        Err(Error::SessionUnavailable)
+    );
+    paths(&client, &historical, 4, &[10, 11]).await?;
+    let latest = open(&client, None).await?;
+    paths(&client, &latest, 5, &[9, 10, 11]).await?;
+    eprintln!("server permits: {}/{MAX_CONNECTIONS} old V4 continuation=[11]; {MAX_CONNECTIONS}/{MAX_CONNECTIONS} Capacity; SIGKILL, same endpoint and client, old cursor SessionUnavailable; recovered V4=[10,11] V5=[9,10,11]", MAX_CONNECTIONS-1);
+    replacement.graceful_stop().await?;
     Ok(())
 }
