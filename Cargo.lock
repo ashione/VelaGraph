@@ -358,6 +358,7 @@ dependencies = [
  "futures",
  "object_store",
  "reqwest",
+ "rocksdb",
  "rustix",
  "serde",
  "serde_json",

@@ -489,6 +489,31 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+#### Process exit during suffix replay on Unix
+
+Run the two-database regression from the repository root.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets replay_exit::killed_replay_preserves_partial_rows_before_redelivery -- --exact --nocapture
+```
+
+Two restores share one receipt. The candidate replays one event per partition
+per round. Once alpha is admitted at offsets 16 and 29 and beta has synced
+40 but lacks 41 and 42, the parent kills the worker holding both databases.
+Before delivering any events, it inspects beta's cursor, head and changed
+rows offline and checks that the untouched restore has no such progress.
+This inspection uses the existing RocksDB format only in the test. The
+advertised target stays at 42 throughout. A fresh admission succeeds for
+alpha alone. Beta remains unavailable at 40 and 41.
+
+The test checks both copies against exact row IDs, ordered duplicate entries,
+a stored empty row and a missing row. The uninterrupted copy uses three
+events per partition per round. Final offsets and local versions must be
+16/V4, 29/V3 and 42/V4, including after duplicate delivery. The fixture uses
+a local in-memory object store and real RocksDB directories on one host.
+It covers process death. Power loss, remote storage and atomic admission
+across databases remain outside this test.
+
 #### Verify a completed offline restore after a lost result
 
 If a completed download left `destination/ready` but its caller lost the success
