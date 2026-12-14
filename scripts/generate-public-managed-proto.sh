@@ -32,7 +32,7 @@ mv "$root/crates/replicated-graph/src/velagraph.projection.v1.rs" "$root/crates/
 
 python3 - "$root/crates/replicated-graph/src" <<'PYCODE'
 import pathlib,sys
-for name, count in [("managed_gateway_public_proto", 38), ("managed_gateway_projection_proto", 2)]:
+for name, count in [("managed_gateway_public_proto", 38), ("managed_gateway_projection_proto", 4)]:
     p = pathlib.Path(sys.argv[1]) / (name + ".rs")
     s = p.read_text()
     needle = "tonic_prost::ProstCodec::default()"

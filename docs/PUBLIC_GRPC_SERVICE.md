@@ -66,6 +66,30 @@ See the [wire schema](../crates/replicated-graph/proto/projection.proto) and
 [checkpoint recovery and acceptance](PROJECTION_CHECKPOINT_REPLAY.md#single-partition-network-acceptance-362).
 The generated Rust client is in `replicated_graph::managed_gateway::projection_proto`.
 
+### Batch observations on one projection partition
+
+Use `ProjectionService.ObserveBatch` with the same target, minimum offset,
+lookup time and timeout as `ObservePoint`. Supply 1–32 row IDs in caller order.
+The selected binding reads the applied source offset, local partition version and
+all rows from one RocksDB snapshot. An uncovered floor yields one `pending`
+with the observed offset and version. A covered floor yields one entry per
+requested ID, including duplicates. A missing row and a present row with zero
+visible IDs have distinct outcomes. The limit of 16,384 returned IDs counts
+duplicates. An oversized batch fails with `RESOURCE_EXHAUSTED`.
+
+A host may install a fixed binding or enable publication-based selection.
+For a published batch the server resolves the coordinator's decided prefix
+once, selects the recorded graph/generation and lineage, and keeps the
+selected binding (including any local publisher lease) through the read.
+A batch already pinned to the outgoing build can finish after publication
+switches. A new call must match the selected target. A mismatched local
+receipt, unavailable coordinator cut or uncertified release offset/version
+fails the whole request. A later replica head is usable only when this
+binding previously witnessed the exact release cut; the response reports the
+actual observed offset and version. Once the release is certified, an unmet
+caller floor yields a single pending response with no rows.
+Separate calls may observe different cuts. Each response covers one physical partition.
+
 ## Shared behavior, distinct wire formats
 
 Both public adapters and the typed library Gateway use the same
