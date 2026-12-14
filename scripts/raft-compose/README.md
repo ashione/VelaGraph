@@ -375,10 +375,10 @@ membership or readiness behavior.
 
 ### Run both optional overlap checks in Actions
 
-The upstream PR from `v003/442-open-window-compose` to `main` runs
-both variants in the Linux Test job. Other PRs, forks and main pushes skip
-these steps. On main, select **CI → Run workflow → overlap_variants** to
-opt in manually. The manual run uses a separate concurrency group.
+PR #507 ran both variants in the Linux Test job. Its trigger is scoped to
+the upstream branch `v003/442-open-window-compose` targeting `main`.
+Other PRs, forks and main pushes skip these steps. On main, select
+**CI → Run workflow → overlap_variants** to opt in manually. The manual run uses a separate concurrency group.
 The job reuses its Cargo-selected member, gateway and pinned image.
 It runs `--read-traffic` and then `--retained-page` on separate five-container
 fixtures, with separate temporary roots. No additional Rust build is required.
@@ -403,11 +403,42 @@ insufficient. This tests a single prepared write with explicit gateway
 rebinding per run. Continuous writes, automatic routing and physical host
 isolation remain outside this check.
 
+### Verify both extracted Actions artifacts together
+
+Check both ZIP digests against Actions before extraction. Use separate clean
+directories for `fixed-compose-RUN-ATTEMPT-SHA` and `fixed-variants-RUN-ATTEMPT-SHA`.
+Use the checkout SHA from the job (the synthetic merge on a PR), its tree and
+the run and attempt from Actions. Take the binary hashes and runtime image ID
+from the Test log. A later squash commit can have the same tree and a different SHA.
+
+```bash
+python3 scripts/raft-compose/verify_optional_overlap.py "$VARIANTS" --with-default "$DEFAULT" \
+  --revision "$SHA" --tree "$TREE" --actions-run "$RUN" "$ATTEMPT" \
+  --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA" \
+  --image-id "$IMAGE_ID"
+```
+
+This offline check requires the default placement and overlap runs, the native
+network cut and both optional runs. All five reports must match one build and
+Actions attempt. The four Compose runs must use the same image and 20 distinct
+container IDs. The native network cut contributes no containers. The check reads
+raw reports and witnesses independently of `verified.json`. To exercise rejection
+cases on temporary copies, substitute `paired_evidence_test.py` for the script
+name above. Neither command starts Docker.
+
+The placement drill compares labeled paths at V8 before and after failover.
+The mixed `links` control uses its own later fixed version after adding its
+fixture edges. It must fail as a whole when shard 7 loses quorum. The read-traffic
+run also checks fresh two-hop V8 requests during its own quorum loss. Each
+overlap drill retries one prepared write. These runs use explicit gateway
+rebinding on one host. Sustained write throughput and the physical-host
+acceptance in #397 remain unverified.
+
 ### Keep pinned pages during the overlapping election
 
 Add `--retained-page` to the overlap command to keep two V8 cursors on a
-separate gateway through the same election. This is an opt-in variant, not
-part of the existing hosted CI job. It resumes outgoing and incoming page two
+separate gateway through the same election. This variant runs in Actions
+when the optional checks above are enabled. It resumes outgoing and incoming page two
 after the leader has exited, while the original public read and write RPC
 replies are still held. The replacement uses the same write ID; the resulting
 V9 edge sorts before an existing edge so its page two differs in both
@@ -431,7 +462,7 @@ processes from the foreground probes, but all hit the same consensus and
 storage groups. This respects the per-gateway two-query execution limit.
 HTTP 429 is not a qualifying failover or quorum-loss response. Both V8 directions and the original
 write receipt must recover within 30 seconds from kill dispatch. After the
-required group loses quorum, fresh V8 opens again must fail without rows.
+required group loses quorum, fresh V8 opens must fail without rows.
 `overlap.json` stores the route, phase, exact page or error and monotonic
 timestamps. Each worker's `start_ns` to `finish_ns` spans the full attempt.
 Only `open_start_ns` to `open_finish_ns` (client call through decoded response)
