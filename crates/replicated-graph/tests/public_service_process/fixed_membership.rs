@@ -331,9 +331,10 @@ async fn scenario(with_fallback: bool) -> anyhow::Result<()> {
     // Keep a separately configured writer on the current leader. The same
     // read-membership outage must not affect ordinary write admission.
     let graph2 = GraphService::start_managed(&two, bind, 7, 7, BUDGET).await?;
+    let writer_data = Proxy::start(alt.local_addr()).await?;
     let mut write_config = config.clone();
     write_config["members"][0] = json!({
-        "endpoint":alt.local_addr(),"identity":id2,"graph_endpoint":graph2.local_addr()
+        "endpoint":writer_data.address,"identity":id2,"graph_endpoint":graph2.local_addr()
     });
     write_config["fixed_read_membership"]["alternate"] =
         json!({"endpoint":old_data.address,"identity":identity(7)});
@@ -386,6 +387,46 @@ async fn scenario(with_fallback: bool) -> anyhow::Result<()> {
                 first.count()
             );
         }
+    }
+    if with_fallback {
+        // Open A has already proved {2,3} when it reaches voter 2 for data.
+        // Hold that response while open B observes the promotion of voter 1.
+        let mut second = Fixed::new(grpc_channel(writer.grpc).await?);
+        let mut first = second.clone();
+        let (entered, reply) = writer_data.hold_next();
+        let pending = tokio::spawn(async move { first.open(open(Some(1))).await });
+        tokio::time::timeout(BUDGET, entered).await??;
+        two.raft
+            .add_learner(1, openraft::BasicNode::default(), true)
+            .await?;
+        let promoted = two
+            .raft
+            .change_membership(BTreeSet::from([1, 2, 3]), false)
+            .await?;
+        let proofs = source.count();
+        let current = second
+            .open(open(Some(1)))
+            .await?
+            .into_inner()
+            .session
+            .context("open after promotion")?;
+        assert!(source.count() > proofs);
+        exact_read(&mut second, &current).await?;
+        assert_eq!(old_data.count(), attempts);
+        // Cancel only A's held data RPC. B's proof cannot expand A's choices.
+        drop(reply);
+        unavailable(tokio::time::timeout(BUDGET, pending).await??.unwrap_err());
+        eprintln!(
+            "promotion_index={} voter1_calls_before={} voter1_calls_after={}",
+            promoted.log_id.index,
+            attempts,
+            old_data.count()
+        );
+        assert_eq!(old_data.count(), attempts, "open used another open's proof");
+        exact_read(&mut second, &current).await?;
+        two.raft
+            .change_membership(BTreeSet::from([2, 3]), false)
+            .await?;
     }
     authority.shutdown().await;
     for version in [Some(1), None] {

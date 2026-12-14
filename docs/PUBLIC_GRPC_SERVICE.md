@@ -358,7 +358,10 @@ The source must serve the same participant group, target, authority and cohort.
 
 When enabled, gateway startup and each `FixedSessionService.Open` obtain the
 applied stable voter configuration from the pinned source with a Raft quorum
-read. Only configured data endpoints whose node IDs are voters may be tried.
+read. Before and after each capture attempt, the gateway requires the data
+node to be a voter in both this open's proof and the most recent voter set
+accepted by the gateway. A concurrent open can disqualify a removed node,
+but cannot make a newly promoted node eligible for an earlier open.
 Snapshot acquisition still checks the complete cohort and requested version.
 Without a fallback source, the configured source must reach the current leader.
 For an explicitly versioned open, a configured fallback may supply the same

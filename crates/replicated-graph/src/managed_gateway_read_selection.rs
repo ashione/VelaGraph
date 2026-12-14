@@ -204,7 +204,7 @@ impl OwnedConfig {
             .min(expires)
             .min(Instant::now() + cohort_reads::MAX_ACQUIRE_TIME);
         let membership = alt.membership.as_ref();
-        if let Some(m) = membership {
+        let proof = if let Some(m) = membership {
             // A cached configuration only rejects stale responses. Each open needs
             // a fresh quorum-backed response from the configured source.
             let reply = tokio::time::timeout_at(end.into(), async {
@@ -232,8 +232,15 @@ impl OwnedConfig {
             let (index, voters) = reply
                 .map_err(|_| cohort_reads::Error::Unavailable)?
                 .map_err(|_| cohort_reads::Error::Unavailable)?;
+            // Keep only the configured data nodes certified by this open.
+            // A later proof can revoke eligibility, but cannot grant it here.
+            let approved =
+                [m.primary, alt.client.identity().node].map(|node| voters.get(&node).copied());
             m.accepted.lock().unwrap().accept(index, voters)?;
-        }
+            Some((m, approved))
+        } else {
+            None
+        };
         let candidates = &[None, Some(alt)][..];
         #[cfg(test)]
         let candidates = if let (None, Some(v)) = (membership, version) {
@@ -252,11 +259,9 @@ impl OwnedConfig {
                 break;
             }
             let permitted = || {
-                membership.is_none_or(|m| {
-                    m.accepted
-                        .lock()
-                        .unwrap()
-                        .contains(candidate.map_or(m.primary, |a| a.client.identity().node))
+                proof.is_none_or(|(m, approved)| {
+                    let node = candidate.map_or(m.primary, |a| a.client.identity().node);
+                    approved.contains(&Some(node)) && m.accepted.lock().unwrap().contains(node)
                 })
             };
             if !permitted() {
