@@ -50,5 +50,52 @@ quorum-loss response. On failure it records the error and exits nonzero.
 operator can identify outstanding cleanup even when a controller fails after
 dispatch. Gateway configuration and logs are retained for phases that started.
 
+### Optional fixed-version placement evidence
+
+Add `--placement-probe /path/to/managed_process` to the command above.
+Use the host test executable built from the same VelaGraph revision as the
+gateway and the fixture. The driver invokes the existing read-only
+`compose_fixed::placement` test twice, before the first voter stops and after
+the replacement gateway rereads the original version. It obtains a terminal
+proof from the coordinator and checks both participants' exact graph keys
+against the seed fixture, including source-owned edge records and both
+endpoints' labeled adjacency keys. These probes are outside the recovery timer.
+
+Each invocation starts with an empty, phase-specific directory. The retained
+`request.json` binds the fixture run, phase, certified version, coordinator
+and participant routes, and probe digest. The driver verifies the newly
+created `participants.json` and records its SHA-256 and both verified
+inventories under `placement.before` and `placement.after`. An unchanged
+participant may legitimately return the same identity, version, applied
+prefix and keys. A missing report, stale route, incorrect key or failed probe
+fails the run; with no flag, the result records `placement_mode: not-requested`
+and makes no placement claim.
+
+Use a trusted fixture controller and probe from the known build. Local
+receipts and digests bind the captured files; they do not verify the remote
+operator, map a route to a physical host, or prove host independence.
+
+### Check cursor ownership in the same election
+
+Add `--session-ownership` together with `--placement-probe` to combine
+placement and gateway isolation in one fixture. The old gateway stays up
+on its stale route while a second gateway is explicitly bound to the newly
+observed leader. Both original shards' placement inventories and labeled
+path results are checked at V8, including the opposite-direction traversal
+and a distractor label. The old gateway must refuse a fresh exact query,
+and each gateway must reject the other's cursor without returning any rows.
+
+After stopping the old gateway, the second gateway writes V9 and confirms
+the new row without changing the V8 cursor results. After a second voter
+stops, a fresh query that needs both shards must fail without returning
+the plausible partial path. The still-live gateway must serve the same
+V8 continuation from its already-open session. Reports describe page rows
+and offsets, not raw cursor or session tokens.
+
+This option replaces the default continuous-writer/retry scenario for this
+invocation; run the default separately to check same-ID write recovery.
+It does not assert that a gateway automatically discovers the new route,
+or that a session could be moved to a different gateway or host.
+
 This entry point records `physical_hosts_verified: false`. Physical placement,
 host identities and independent host faults require separate evidence for #397.

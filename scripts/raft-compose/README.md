@@ -87,6 +87,17 @@ Certified fixed-V reads and recovery under sustained write load
 remain in [#442](https://github.com/ashione/VelaGraph/issues/442).
 The physical-host drill is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
 
+### Two gateways while a shard elects a new leader
+
+Run this separate single-host check with the matching host binaries:
+`python3 scripts/raft-compose/fixed_two_gateways.py --member MANAGED_PROCESS --gateway GRAPH_SERVICE`.
+Both gateways are live while the first retains the stopped leader's configured
+route and the second uses an independently observed replacement. A new request
+through the stale route fails explicitly, and both services reject the other
+owner's continuation. After another write, the second gateway still returns
+its own original fixed page. This does not demonstrate automatic discovery,
+session transfer, load balancing, or physical-host failover.
+
 ### Reopen a fixed managed version after container failover
 
 The separate fixed-read driver uses the same five-service Compose topology.
@@ -209,5 +220,46 @@ the two edge-10 records while preserving the key count on each shard.
 The eight seed receipts must advance from V1 through V8. The result records
 the fault-to-visible-ack time for the writer's interrupted request ID separately
 from the fault-to-fixed-read and fault-to-final-verification times.
-The external fixture runner continues to record its configured endpoint and
-lifecycle evidence separately.
+The [external fixture runner](external-fixed.md) can opt in to independent
+placement probes before and after failover at the same certified version.
+With `--session-ownership`, the same fixture checks both gateway owners and
+reads a retained cursor after a new query loses quorum. This mode does not
+replace the default same-ID write-retry regression. The runner records fixture
+routes and lifecycle evidence, not physical host placement.
+
+### Exercise the structured Go client during fixed-version failover
+
+Build the native `managed_process` test and `graph-service` using the commands
+above. From the repository root, with their absolute paths in `MEMBER` and
+`GATEWAY`, run:
+
+```sh
+probe_dir=$(mktemp -d)
+(cd sdk/go && go build -mod=readonly -o "$probe_dir/go-fixed" ./internal/fixedfailover)
+python3 scripts/raft-compose/go_fixed.py --member "$MEMBER" --gateway "$GATEWAY" --go-client "$probe_dir/go-fixed"
+```
+
+This starts five loopback Raft processes and runs the existing fixed-read
+election and same-ID write recovery scenario. During the original route, after
+explicit gateway rebinding, and after losing the required quorum, the probe
+calls the public Go SDK's structured GraphService.Execute at exact V8. It
+compares the qualified vertices, source-owned edges, row order and multiplicity
+of outgoing and incoming paths for the fixture's matching and distractor labels.
+The minority phase requires an identified RPC error and no query response.
+The evidence directory contains one Go JSONL file per phase and the original
+scenario receipts. Physical host placement and automatic routing are outside
+this fixture.
+
+Add `--mixed-links` to the native Go command to check the later, mixed-scope
+commit. The first leader exits as usual. Before and after a second voter is
+suspended, the Go SDK executes `At(V).V(8,1).Out("links").Path()` twice at
+the exact commit that created edge 12. Healthy results contain local edge 11
+then cross-shard edge 12. During loss of quorum a separate certified shard-8
+inventory must still yield the local path from its vertex, owned edge, and
+matching forward/reverse index keys. Both full Go calls must return no response
+and a typed error matching the precise outbound nonce and binding. Resuming the
+same voter and explicitly binding a new gateway to the elected leader must
+restore both paths at the same version. See `go-mixed-*.jsonl` for Go RPC times,
+`mixed-local-shard8.json` for the live storage proof, and `result.json` for the
+separately timed HTTP check, original write retry and quorum samples. This is
+one host with synthetic data.
