@@ -175,6 +175,14 @@ but do not re-encode the entire result. Pages cannot exceed the full result or
 execution budgets. `Unverified`
 completeness is preserved rather than relabelled as complete.
 
+Paged queries select the cohort configured on their gateway. Adding `graph_id`
+to a query open returns HTTP 400. If the host replaces a gateway at the same
+address to serve a different dataset, an old session returns HTTP 410
+(`session_unavailable`). Using a cursor issued to that session with a valid
+new session returns HTTP 409 (`identity_mismatch`), even when both sessions
+have the same query, graph version and page size. An independently running
+gateway continues to serve its own issued cursors.
+
 ## Failure and retry contract
 
 The HTTP status is accompanied by `error.code`; clients must not parse messages.

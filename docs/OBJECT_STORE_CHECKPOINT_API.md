@@ -290,6 +290,19 @@ intended scope and retain the new receipt. The offline D2 snapshot remains
 identified by its producer digest and cut. Live graph activation and verification
 of an operator's original graph-to-cohort assignment remain separate steps.
 
+With two independently captured graphs, passing the other graph's receipt can
+return an object-store not-found error: the reader looks for that local capture
+digest under its configured graph and generation. A missing envelope leaves a
+fresh destination absent. An occupied destination returns `AlreadyExists`
+before envelope lookup. The regression below also reads both restored V1 images
+and checks that both live source graphs still serve their later V2 content.
+
+```sh
+cargo test --locked -p replicated-graph --lib \
+  managed_graph::tests::remote_prefix_generation_tests::independent_graph_restore_tests::independent_graph_receipts_restore_only_at_their_configured_scope \
+  -- --exact --nocapture --test-threads=1
+```
+
 Each stage, publication, verification or restore call gets one configured timeout. Each
 uses at most 65 groups (the coordinator and up to 64 members), one transfer at a
 time. File count and logical payload bytes are charged across the whole cohort.
