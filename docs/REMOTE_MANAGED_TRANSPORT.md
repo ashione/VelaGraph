@@ -206,8 +206,20 @@ This is an explicit poll; normal traffic does not invoke it. Listener startup
 still requires the original readiness check. A running listener can remain
 reachable after demotion; a missing listener alone cannot classify a node.
 
-The Linux process regression uses three independent RocksDB homes and internal
-gRPC listeners. From the workspace root run
+The Linux regression runs three RocksDB voters for shard 7, a coordinator and
+shard 8 in five local processes. The test explicitly polls the voters. It
+configures both read routes on the gRPC gateway before issuing any writes.
+
+The fixture commits a cross-shard edge at V3 and advances only shard 8. After
+a controlled election, the successor on shard 7 can establish a majority at
+V2. A fresh V3 session is rejected until shard 7 applies the decision. The test
+then checks the outgoing and incoming edge at V3 and its absence in the held
+V2 session. With only one voter left, a new V3 open returns `Unknown` even
+though shard 8 can still serve its full V3 data. The previously captured V3
+session retains its result. This exercises fixed routes on one host. It
+does not test automatic discovery or use the poll to authorize requests.
+
+From the workspace root run
 
 ```sh
 cargo test -p replicated-graph --test managed_process \

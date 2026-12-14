@@ -1,4 +1,4 @@
-//! Internal managed gRPC, three independent Raft processes and three RocksDB homes.
+//! Three Raft voters for shard 7, a second shard and a coordinator in separate processes.
 use super::*;
 use d2_raft::managed_rpc::{Error, ParticipantObservation, ReadEligibility};
 use openraft::ServerState;
@@ -107,13 +107,17 @@ impl Drop for Voter {
     }
 }
 
-async fn observe(client: &Client, role: ServerState) -> anyhow::Result<ParticipantObservation> {
+async fn observe(
+    client: &Client,
+    role: ServerState,
+    prefix: u64,
+) -> anyhow::Result<ParticipantObservation> {
     tokio::time::timeout(BUDGET, async {
         loop {
             match client.observe_participant().await {
                 Ok(s)
                     if s.role() == role
-                        && s.applied_prefix() == Some(0)
+                        && s.applied_prefix() == Some(prefix)
                         && (role != ServerState::Leader || s.quorum_generation().is_some()) =>
                 {
                     return Ok(s)
@@ -128,15 +132,16 @@ async fn observe(client: &Client, role: ServerState) -> anyhow::Result<Participa
 }
 
 fn record(label: &str, client: &Client, s: &ParticipantObservation) {
+    let v = s.applied_prefix().unwrap();
     println!(
-        "{label} role={:?} term={} incarnation={:02x?} applied={:?} barrier={:?} V0={:?} V1={:?}",
+        "{label} role={:?} term={} incarnation={:02x?} applied={:?} barrier={:?} at_prefix={:?} next={:?}",
         s.role(),
         s.term(),
         s.incarnation(),
         s.applied_prefix(),
         s.quorum_generation(),
-        client.participant_eligibility(s, 0, None),
-        client.participant_eligibility(s, 1, None)
+        client.participant_eligibility(s, v, None),
+        client.participant_eligibility(s, v + 1, None)
     );
 }
 
@@ -168,7 +173,7 @@ async fn three_voter_liveness_is_separate_from_read_eligibility() -> anyhow::Res
     };
     let leader = client(1)?;
     let follower = client(2)?;
-    let l = observe(&leader, ServerState::Leader).await?;
+    let l = observe(&leader, ServerState::Leader, 0).await?;
     record("confirmed-leader", &leader, &l);
     let generation = l.quorum_generation().unwrap();
     assert_eq!(generation.term, l.term());
@@ -197,7 +202,7 @@ async fn three_voter_liveness_is_separate_from_read_eligibility() -> anyhow::Res
     let before = fs::read(&disk)?;
     nodes[0].stop()?;
     nodes[0] = Voter::start(root.path(), 1)?;
-    let reopened = observe(&leader, ServerState::Leader).await?;
+    let reopened = observe(&leader, ServerState::Leader, 0).await?;
     record("original-disk-restart", &leader, &reopened);
     assert_eq!(fs::read(disk)?, before);
     assert_ne!(reopened.incarnation(), l.incarnation());
@@ -205,40 +210,158 @@ async fn three_voter_liveness_is_separate_from_read_eligibility() -> anyhow::Res
         leader.participant_eligibility(&reopened, 0, Some(generation)),
         ReadEligibility::Ineligible
     );
-    fs::write(root.path().join("handoff"), b"2")?;
-    let new_leader = observe(&follower, ServerState::Leader).await?;
-    record("successor", &follower, &new_leader);
-    let f = observe(&leader, ServerState::Follower).await?;
-    record("live-follower", &leader, &f);
-    assert_eq!(f.incarnation(), reopened.incarnation());
-    assert_eq!(f.term(), new_leader.term());
-    assert!(f.quorum_generation().is_none());
+    // Use the existing public gRPC gateway with both routes pinned up front.
+    let coordinator = Process::start(9).await?;
+    let other = Process::start(8).await?;
+    let c = coordinator.client()?;
+    let b = other.client()?;
+    let g = Gateway::bind_remote_with_read_alternate(
+        RemoteConfig {
+            coordinator: c.clone(),
+            binding: binding(),
+            members: vec![leader.clone(), b.clone()],
+        },
+        follower.clone(),
+        "127.0.0.1:0".parse()?,
+        BUDGET,
+    )
+    .await?;
+    for (id, shard) in [(1, 7), (2, 8)] {
+        assert_eq!(
+            committed(call(&g, Operation::Submit(create(id, shard))).await?).1,
+            u64::from(id)
+        );
+    }
+    let old = open(&g, Some(2)).await?;
+    assert_eq!(old.version, 2);
+    let voters = leader.certified_read_voters().await?;
+    assert_eq!(voters.1, BTreeSet::from([1, 2, 3]));
+
+    // V3 really exists. Apply it on shard 8 only. The next leader of 7
+    // must prove quorum while still short of this committed graph version.
+    let DecidedEdge {
+        write,
+        plan,
+        decided,
+        ordinal,
+        ..
+    } = decide_edge_at_three(&c, &leader, &b).await?;
+    NodeRef::Remote(&b)
+        .advance(&authority(), &target(8), ordinal, &decided)
+        .await?;
     assert_eq!(
-        leader.participant_eligibility(&f, 0, None),
+        call(&g, Operation::Status(write)).await?,
+        Reply::Write {
+            external_id: [3; 16],
+            transaction_id: Some(plan.id()),
+            status: WriteStatus::Committed {
+                ordinal,
+                visible: false
+            },
+        }
+    );
+    let applied = NodeRef::Remote(&b)
+        .read(&target(8), ordinal, limit(), &decided)
+        .await?;
+    assert_eq!(applied.version, ordinal);
+    assert!(!applied.entries.is_empty());
+    let before = observe(&leader, ServerState::Leader, 2).await?;
+    record("original-leader-before-handoff", &leader, &before);
+    let prior = before.quorum_generation().unwrap();
+    assert_eq!(prior.incarnation, reopened.incarnation());
+    assert_eq!(
+        leader.participant_eligibility(&before, 2, Some(prior)),
+        ReadEligibility::Candidate
+    );
+    assert_eq!(
+        leader.participant_eligibility(&before, 2, Some(generation)),
         ReadEligibility::Ineligible
     );
+    fs::write(root.path().join("handoff"), b"2")?;
+    let lag = observe(&follower, ServerState::Leader, 2).await?;
+    record("successor-before-advance", &follower, &lag);
+    let current = lag.quorum_generation().unwrap();
+    assert!(current.term > prior.term);
+    assert_eq!(
+        follower.participant_eligibility(&lag, 2, Some(current)),
+        ReadEligibility::Candidate
+    );
+    assert_eq!(
+        follower.participant_eligibility(&lag, ordinal, Some(current)),
+        ReadEligibility::Ineligible
+    );
+    assert_eq!(follower.certified_read_voters().await?, voters);
+    let open_three = || Operation::OpenSession {
+        version: Some(ordinal),
+        ttl_millis: 60_000,
+    };
+    assert_eq!(call(&g, open_three()).await, Err(gateway::Error::Rejected));
+
+    NodeRef::Remote(&follower)
+        .advance(&authority(), &target(7), ordinal, &decided)
+        .await?;
+    let ready = observe(&follower, ServerState::Leader, ordinal).await?;
+    record("successor-after-advance", &follower, &ready);
+    assert_eq!(ready.quorum_generation(), Some(current));
+    assert_eq!(
+        follower.participant_eligibility(&ready, ordinal, Some(prior)),
+        ReadEligibility::Ineligible
+    );
+    assert_eq!(
+        follower.participant_eligibility(&ready, ordinal, Some(current)),
+        ReadEligibility::Candidate
+    );
+    let f = observe(&leader, ServerState::Follower, ordinal).await?;
+    record("live-follower", &leader, &f);
+    assert_eq!(f.incarnation(), reopened.incarnation());
+    assert_eq!(f.term(), current.term);
+    assert!(f.quorum_generation().is_none());
+    assert_eq!(
+        leader.participant_eligibility(&f, ordinal, None),
+        ReadEligibility::Ineligible
+    );
+    let fresh = open(&g, Some(ordinal)).await?;
+    assert_eq!(fresh.version, ordinal);
+    for (part, query) in [(7, "g.V(1).outE('knows')"), (8, "g.V(1).inE('knows')")] {
+        assert_eq!(read(&g, &fresh, part, query).await?, vec![edge_row()]);
+        assert!(read(&g, &old, part, query).await?.is_empty());
+    }
+    println!("fixed V2 no edge; V3 before advance Rejected, after advance out/in edge (7,10); voters={voters:?}");
     nodes[0].stop()?;
     nodes[2].stop()?;
     let minority = follower.observe_participant().await?;
     record("isolated-live-member", &follower, &minority);
-    assert_eq!(minority.incarnation(), new_leader.incarnation());
-    assert_eq!(minority.applied_prefix(), Some(0));
+    assert_eq!(minority.incarnation(), current.incarnation);
+    assert_eq!(minority.applied_prefix(), Some(ordinal));
     assert!(minority.is_fresh() && minority.quorum_generation().is_none());
     assert_ne!(
-        follower.participant_eligibility(&minority, 0, None),
+        follower.participant_eligibility(&minority, ordinal, None),
         ReadEligibility::Candidate
     );
     anyhow::ensure!(nodes[1].0.try_wait()?.is_none());
+    assert_eq!(call(&g, open_three()).await, Err(gateway::Error::Unknown));
+    let healthy = NodeRef::Remote(&b)
+        .read(&target(8), ordinal, limit(), &decided)
+        .await?;
+    assert_eq!(healthy.version, ordinal);
+    assert_eq!(healthy.entries, applied.entries);
+    assert_eq!(
+        read(&g, &fresh, 8, "g.V(1).inE('knows')").await?,
+        vec![edge_row()]
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
-        while new_leader.is_fresh() {
+        while ready.is_fresh() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await?;
     assert_eq!(
-        follower.participant_eligibility(&new_leader, 0, None),
+        follower.participant_eligibility(&ready, ordinal, None),
         ReadEligibility::Unknown
     );
-    println!("expired prior majority sample: Unknown");
+    println!(
+        "expired V3 proof: Unknown; fresh V3 open: Unknown; shard 8 nonempty; held V3 unchanged"
+    );
+    g.shutdown().await;
     Ok(())
 }
