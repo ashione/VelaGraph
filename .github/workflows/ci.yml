@@ -162,9 +162,9 @@ jobs:
           # Independent references from the Cargo-selected binaries before either fixture runs.
           echo "FIXED_MEMBER_SHA=$(sha256sum "$member" | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
           echo "FIXED_GATEWAY_SHA=$(sha256sum target/debug/graph-service | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
+          docker pull "$RUNTIME_IMAGE"
           echo "member=$member" >> "$GITHUB_OUTPUT"
           echo "image=$RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
-          docker pull "$RUNTIME_IMAGE"
           python3 scripts/raft-compose/fixed_read.py --placement-probe "$member" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
@@ -204,7 +204,10 @@ jobs:
 
       - name: Check optional fixed-read traffic and retained pages
         id: variants
+        # These fixtures own separate containers. Collect their evidence even
+        # if the default drill failed after setup. Its failure still fails Test.
         if: >-
+          !cancelled() && steps.fixed.outputs.member != '' && steps.fixed.outputs.image != '' &&
           github.repository == 'ashione/VelaGraph' &&
           ((github.event_name == 'workflow_dispatch' && inputs.overlap_variants && github.ref == 'refs/heads/main') ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
