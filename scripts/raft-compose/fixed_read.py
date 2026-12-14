@@ -42,10 +42,10 @@ def compose_provenance():
                 attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
 
 
-def post(address, action, body):
+def post(address, action, body, *, socket_timeout=6):
     request = Request(f"http://{address}/preview1/{action}", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
-    with urlopen(request, timeout=6) as response:
+    with urlopen(request, timeout=socket_timeout) as response:
         return json.load(response)["result"]
 
 
@@ -77,13 +77,13 @@ def paths(ids, origin, end, owner=7):
                                         dict(type="vertex", **end)]) for i in ids]
 
 
-def open_query(address, version, query):
+def open_query(address, version, query, *, socket_timeout=6):
     return post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
-                ttl_millis=60000, query=query, page_size=64))
+                ttl_millis=60000, query=query, page_size=64), socket_timeout=socket_timeout)
 
 
-def read_query(address, version, query, expected):
-    reply = open_query(address, version, query)
+def read_query(address, version, query, expected, *, socket_timeout=6):
+    reply = open_query(address, version, query, socket_timeout=socket_timeout)
     session, page = reply["session"], reply["page"]
     if (session["version"] != str(version) or reply["query"] != query
             or page != dict(rows=expected, total=len(expected), offset=0,
@@ -140,14 +140,14 @@ def read_label_paths(address, version):
 
 
 @contextmanager
-def gateway(binary, config, root, phase, address, *, grpc=False):
+def gateway(binary, config, root, phase, address, *, grpc=False, timeout_ms=5000):
     path = root / f"{phase}-config.json"
     path.write_text(json.dumps(config))
     ready = root / f"{phase}-gateway.json"
     with ready.open("w") as out, (root / f"{phase}-gateway.log").open("w") as err:
         proc = subprocess.Popen([binary, "--allow-insecure-development", "--config", path,
                                 "--http", address, *(["--grpc", "127.0.0.1:0"] if grpc else []),
-                                "--timeout-ms", "5000", "--drain-timeout-ms", "1000"],
+                                "--timeout-ms", str(timeout_ms), "--drain-timeout-ms", "1000"],
                                 stdout=out, stderr=err)
         try:
             def started():

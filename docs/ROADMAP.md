@@ -24,6 +24,8 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 [同机 Raft 链路断开演练](../scripts/raft-compose/README.md#keep-nodes-alive-while-cutting-raft-links)验证进程仍在线时失去多数派与恢复。
 
+[#442 分页变体](../scripts/raft-compose/README.md#keep-pinned-pages-during-the-overlapping-election)可用于验证同一次换主中保留原网关的 V8 游标和原写请求身份；它不代表会话可迁移、路由自动切换或 #397 已验收。
+
 ## 发布与规划更新（2026-11-19）
 
 [v0.0.1](https://github.com/ashione/VelaGraph/releases/tag/v0.0.1) 已发布为

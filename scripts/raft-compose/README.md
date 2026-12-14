@@ -361,3 +361,49 @@ returning partial rows. This is not rollback, deletion or a proof of data loss.
 The unaffected coordinator and shard 8 must each advance a quorum observation
 sampled after the rejected requests. The options do not change service routing,
 membership or readiness behavior.
+
+### Keep pinned pages during the overlapping election
+
+Add `--retained-page` to the overlap command to keep two V8 cursors on a
+separate gateway through the same election. This is an opt-in variant, not
+part of the existing hosted CI job. It resumes outgoing and incoming page two
+after the leader has exited, while the original public read and write RPC
+replies are still held. The replacement uses the same write ID; the resulting
+V9 edge sorts before an existing edge so its page two differs in both
+directions. Compare all V9 pages, reject both directions of cross-gateway
+cursor use with HTTP 410, and re-read the original V8 pages after commit and
+after a fresh read fails without a required quorum. The additional fetches
+exercise already captured rows on their original owner, not reads from a
+minority shard or automatic transfer of sessions. Both gateways remain live
+and the replacement is explicitly routed. Results and the exact page tuples
+are in `overlap.json`.
+
+Add `--read-traffic` to the overlap command for a bounded two-client load
+check. One worker per direction continuously opens and closes fresh V8
+`knows` then `mentors` two-hop paths; every success must match exact qualified
+vertices, edge owners, order, and multiplicity. The two fault witnesses still
+hold their own ordinary HTTP requests separately from these readers. The load
+uses a still-running gateway bound to the killed voter until both directions
+show explicit error-only responses. The test then rebinds to the elected voter
+while the original-ID write is retried. The readers use separate gateway
+processes from the foreground probes, but all hit the same consensus and
+storage groups. This respects the per-gateway two-query execution limit.
+HTTP 429 is not a qualifying failover or quorum-loss response. Both V8 directions and the original
+write receipt must recover within 30 seconds from kill dispatch. After the
+required group loses quorum, fresh V8 opens again must fail without rows.
+`overlap.json` stores each read's route, phase, start/end, and exact page or
+error, plus the write retry interval. This is a correctness drill, not a
+throughput benchmark, automatic route discovery, or physical-host qualification.
+
+Use `--native --late-replies` for a separate loopback-only check of delayed
+reply ordering. The test waits for a higher-term data-shard leader and uses an
+explicitly rebound gateway to verify exact V8 and V9 in both directions and
+the original transaction's visible receipt while both old-route replies remain
+held. It releases the old data leader's Prepared before the live coordinator's
+Terminal proof, the reverse of the capture order. The original
+gateway must finish Submit before Terminal is released. It then rechecks both
+versions and the identical receipt. Only the fault fixture uses a 10-second
+witness hold and a 12-second gateway deadline; the recovery route keeps its
+normal deadline. An expired witness fails the trial. The exercise reorders
+application RPC replies, not Raft replication messages. It adds no hosted,
+automatic routing, or physical multi-host evidence.

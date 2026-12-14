@@ -15,6 +15,7 @@ struct Witness {
     upstream: ManagedServiceClient<tonic::transport::Channel>,
     directory: PathBuf,
     claimed: Arc<AtomicBool>,
+    hold_budget: Duration,
     coordinator_decision: bool,
     hold_before_prepare: bool,
 }
@@ -50,7 +51,7 @@ impl Witness {
                         .map_err(|e| Status::internal(e.to_string()))
                 };
                 record("held.json")?;
-                tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::time::timeout(self.hold_budget, async {
                     while !self.directory.join("release").exists() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -163,6 +164,12 @@ async fn serve() -> anyhow::Result<()> {
     let endpoint: SocketAddr = std::env::var("OVERLAP_UPSTREAM")?.parse()?;
     anyhow::ensure!(endpoint.ip().is_loopback());
     let directory = PathBuf::from(std::env::var("OVERLAP_DIRECTORY")?);
+    let hold_ms = match std::env::var("OVERLAP_HOLD_MS") {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => 4_000,
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!((4_000..=10_000).contains(&hold_ms));
     let upstream = ManagedServiceClient::connect(format!("http://{endpoint}")).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     atomic_json(&directory.join("ready.json"), &listener.local_addr()?)?;
@@ -171,6 +178,7 @@ async fn serve() -> anyhow::Result<()> {
         upstream,
         directory,
         claimed: Arc::default(),
+        hold_budget: Duration::from_millis(hold_ms),
         coordinator_decision: std::env::var_os("OVERLAP_COORDINATOR_DECISION").is_some(),
         hold_before_prepare: directory_for_prepare_gate,
     };
