@@ -56,8 +56,7 @@ async fn scenario_lag() -> anyhow::Result<()> {
     let cut = snapshot.meta.last_log_id.context("snapshot cut")?;
     graph.shutdown().await;
     ctrl.shutdown().await;
-    cluster.shutdown(&node).await;
-    drop(node);
+    stop_participant(&cluster, node).await?;
     // Install at the actual stopped log head. The vote and Raft log stay in place.
     fs::rename(db.join("state.db"), db.join("state.before-install"))?;
     {

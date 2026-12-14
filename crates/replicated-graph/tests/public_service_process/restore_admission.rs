@@ -83,6 +83,33 @@ fn path_row(edge: u64, partition: u32, id: u64) -> pb::Row {
         })),
     }
 }
+// OpenRaft joins the core and tick task, but its state-machine worker can
+// still own the DB. Take the last strong reference and close it here before
+// moving the directory. A leaked owner must fail the test, not trigger a retry.
+async fn stop_participant(cluster: &Cluster, node: Arc<NodeHandle>) -> anyhow::Result<()> {
+    let mut state = node.state_machine.clone();
+    cluster.shutdown(&node).await;
+    drop(node);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match Arc::try_unwrap(state) {
+            Ok(owned) => {
+                drop(owned);
+                return Ok(());
+            }
+            Err(shared) => {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "shard 8 state machine still has {} owners before restore",
+                    Arc::strong_count(&shared)
+                );
+                state = shared;
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 async fn prefix(state: &StateMachine) -> anyhow::Result<u64> {
     Ok(state
         .participant_visibility_info(8, 1, target(8).mode)
@@ -160,8 +187,7 @@ async fn scenario() -> anyhow::Result<()> {
     );
     graph.shutdown().await;
     control.shutdown().await;
-    cluster.shutdown(&node).await;
-    drop(node);
+    stop_participant(&cluster, node).await?;
     // Keep the Raft log and move aside the newer state so installation must supply V3.
     fs::rename(db.join("state.db"), db.join("state.before-snapshot.db"))?;
     {
