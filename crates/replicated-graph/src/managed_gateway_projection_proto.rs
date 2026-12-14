@@ -65,6 +65,66 @@ pub mod observe_response {
     }
 }
 #[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ObserveBatchRequest {
+    #[prost(message, optional, tag = "1")]
+    pub target: ::core::option::Option<Target>,
+    #[prost(uint64, optional, tag = "2")]
+    pub minimum_offset: ::core::option::Option<u64>,
+    #[prost(sint64, optional, tag = "3")]
+    pub time: ::core::option::Option<i64>,
+    #[prost(uint64, repeated, packed = "false", tag = "4")]
+    pub row_ids: ::prost::alloc::vec::Vec<u64>,
+    #[prost(uint64, tag = "5")]
+    pub timeout_millis: u64,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ObservedRow {
+    #[prost(oneof = "observed_row::Value", tags = "1, 2")]
+    pub value: ::core::option::Option<observed_row::Value>,
+}
+/// Nested message and enum types in `ObservedRow`.
+pub mod observed_row {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Value {
+        #[prost(message, tag = "1")]
+        Missing(super::Empty),
+        #[prost(message, tag = "2")]
+        Present(super::ProjectionRow),
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObservedRows {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<ObservedRow>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ObserveBatchResponse {
+    #[prost(message, optional, tag = "1")]
+    pub target: ::core::option::Option<Target>,
+    #[prost(uint64, tag = "2")]
+    pub applied_offset: u64,
+    #[prost(uint64, tag = "3")]
+    pub partition_version: u64,
+    #[prost(oneof = "observe_batch_response::Outcome", tags = "4, 5")]
+    pub outcome: ::core::option::Option<observe_batch_response::Outcome>,
+}
+/// Nested message and enum types in `ObserveBatchResponse`.
+pub mod observe_batch_response {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Outcome {
+        #[prost(message, tag = "4")]
+        Pending(super::Empty),
+        #[prost(message, tag = "5")]
+        Ready(super::ObservedRows),
+    }
+}
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum View {
@@ -185,6 +245,25 @@ pub mod projection_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
+        pub async fn observe_batch(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ObserveBatchRequest>,
+        ) -> std::result::Result<tonic::Response<super::ObserveBatchResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = crate::managed_gateway::grpc_codec::bounded::BoundedCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/velagraph.projection.v1.ProjectionService/ObserveBatch",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new(
+                "velagraph.projection.v1.ProjectionService",
+                "ObserveBatch",
+            ));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn observe_point(
             &mut self,
             request: impl tonic::IntoRequest<super::ObserveRequest>,
@@ -218,6 +297,10 @@ pub mod projection_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with ProjectionServiceServer.
     #[async_trait]
     pub trait ProjectionService: std::marker::Send + std::marker::Sync + 'static {
+        async fn observe_batch(
+            &self,
+            request: tonic::Request<super::ObserveBatchRequest>,
+        ) -> std::result::Result<tonic::Response<super::ObserveBatchResponse>, tonic::Status>;
         async fn observe_point(
             &self,
             request: tonic::Request<super::ObserveRequest>,
@@ -297,6 +380,49 @@ pub mod projection_service_server {
         }
         fn call(&mut self, req: http::Request<B>) -> Self::Future {
             match req.uri().path() {
+                "/velagraph.projection.v1.ProjectionService/ObserveBatch" => {
+                    #[allow(non_camel_case_types)]
+                    struct ObserveBatchSvc<T: ProjectionService>(pub Arc<T>);
+                    impl<T: ProjectionService>
+                        tonic::server::UnaryService<super::ObserveBatchRequest>
+                        for ObserveBatchSvc<T>
+                    {
+                        type Response = super::ObserveBatchResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ObserveBatchRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ProjectionService>::observe_batch(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ObserveBatchSvc(inner);
+                        let codec =
+                            crate::managed_gateway::grpc_codec::bounded::BoundedCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
                 "/velagraph.projection.v1.ProjectionService/ObservePoint" => {
                     #[allow(non_camel_case_types)]
                     struct ObservePointSvc<T: ProjectionService>(pub Arc<T>);

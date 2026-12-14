@@ -517,6 +517,26 @@ impl OwnedServingProjection {
 pub struct ServingProjection<'a> {
     replica: &'a ReplayReplica,
 }
+/// Bounds for a single partition observation, including repeated rows and their output.
+pub const MAX_OBSERVED_ROWS: usize = 32;
+pub const MAX_OBSERVED_IDS: usize = 16_384;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BatchObservationError {
+    #[error("projection batch exceeds the row or visible ID budget")]
+    Capacity,
+    #[error(transparent)]
+    Read(#[from] Error),
+}
+
+/// Position and ordered results sampled from one physical partition.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BatchPointObservation {
+    pub position: QueryablePosition,
+    /// None means the floor is pending. Each ready row retains its own absence marker.
+    pub rows: Option<Vec<PointRead>>,
+}
+
 impl ServingProjection<'_> {
     /// Pin this identity when selecting a dataset, before submitting or retrying reads.
     pub fn lineage(&self) -> &ProjectionLineage {
@@ -627,6 +647,50 @@ impl ServingProjection<'_> {
             lineage: self.lineage().clone(),
             position,
             row,
+        })
+    }
+
+    /// Read every requested row and its cursor from one admitted physical partition snapshot.
+    pub fn observe_batch_at_least_in_lineage(
+        &self,
+        expected: &ProjectionLineage,
+        minimum: Position,
+        time: i64,
+        ids: &[u64],
+        control: &ExecutionControl,
+    ) -> std::result::Result<BatchPointObservation, BatchObservationError> {
+        self.replica.require_lineage(expected)?;
+        if ids.is_empty() || ids.len() > MAX_OBSERVED_ROWS {
+            return Err(BatchObservationError::Capacity);
+        }
+        let part = minimum.partition;
+        let (snapshot, position) = self.position_snapshot(part, control)?;
+        if position.applied.offset < minimum.offset {
+            return Ok(BatchPointObservation {
+                position,
+                rows: None,
+            });
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut remaining = MAX_OBSERVED_IDS;
+        for &id in ids {
+            let row = point_at_version(
+                &snapshot,
+                part.pair,
+                part.view,
+                position.version,
+                time,
+                id,
+                control,
+            )?;
+            remaining = remaining
+                .checked_sub(row.ids.as_ref().map_or(0, Vec::len))
+                .ok_or(BatchObservationError::Capacity)?;
+            rows.push(row);
+        }
+        Ok(BatchPointObservation {
+            position,
+            rows: Some(rows),
         })
     }
 
