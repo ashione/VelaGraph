@@ -108,7 +108,7 @@ Example vertex write body:
 ```
 
 Mutation tags cover the existing managed `create_vertex`, `create_edge`,
-`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`, batched `patch_vertices_if`,
+`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`, batched `patch_vertices_if`/`patch_edges_if`,
 `delete_edge`, and `replace_edge`. This is not arbitrary graph transactions,
 vertex deletion, temporal editing or Gremlin update scripts. Missing property
 and `{"type":"null"}` are distinct. Integer values are strings, Real values
@@ -156,6 +156,24 @@ mixed partitions and edge or entity-deletion operations are rejected. Each
 patch can still remove individual properties. The adapter owns the dataset and
 source-position mapping, including the choice of an external ID unique to the
 source transaction within this managed binding.
+
+For edge properties, submit the following mutation with one external ID.
+All one to four edges must be distinct and live, with **both endpoints
+of every edge in the same partition**. The first condition requires an
+absent property, the second a stored null.
+
+```json
+{"type":"patch_edges_if","rows":[
+  {"edge":{"partition":7,"id":"10"},"conditions":{"marker":{"type":"missing"}},"patch":{"set":{"amount":{"type":"integer","value":"110"}},"remove":[]}},
+  {"edge":{"partition":7,"id":"13"},"conditions":{"marker":{"type":"value","value":{"type":"null"}}},"patch":{"set":{"amount":{"type":"integer","value":"113"}},"remove":[]}}
+]}
+```
+
+One failed condition rejects the entire command with HTTP 409
+`precondition_failed`. A different target partition fails the reverse
+guard check with HTTP 409 `identity_mismatch`. Only properties can change.
+Use the same ordered rows and external ID for status and retry. One success
+covers all rows at one graph version.
 
 Example query body for a gateway configured with data-local graph routes:
 

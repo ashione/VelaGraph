@@ -15,6 +15,9 @@ mod graph_page_isolation;
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
 
+#[path = "public_service_process/edge_batch.rs"]
+mod edge_batch;
+
 #[path = "public_service_process/publication_guard.rs"]
 mod publication_guard;
 

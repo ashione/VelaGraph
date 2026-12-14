@@ -134,6 +134,19 @@ fn mutation(m: pb::Mutation, validate: bool) -> Result<Mutation> {
                 })
                 .collect::<Result<_>>()?,
         },
+        Kind::PatchEdgesIf(batch) => Mutation::PatchEdgesIf {
+            rows: batch
+                .rows
+                .into_iter()
+                .map(|row| {
+                    Ok(ConditionalEdgePatch {
+                        edge: entity(required(row.entity)?),
+                        conditions: conditions(row.conditions)?,
+                        patch: patch(required(row.patch)?)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        },
         Kind::DeleteEdge(e) => Mutation::DeleteEdge { edge: entity(e) },
         Kind::ReplaceEdge(e) => Mutation::ReplaceEdge {
             edge: entity(required(e.edge)?),
@@ -996,6 +1009,18 @@ mod tests {
                 }],
             }),
             K::PatchVerticesIf(pb::ConditionalVertexBatch {
+                rows: vec![pb::ConditionalPatch {
+                    entity: ent(),
+                    patch: patch(),
+                    conditions: vec![pb::PropertyCondition {
+                        key: "x".into(),
+                        condition: Some(pb::Condition {
+                            kind: Some(pb::condition::Kind::Missing(pb::Empty {})),
+                        }),
+                    }],
+                }],
+            }),
+            K::PatchEdgesIf(pb::ConditionalEdgeBatch {
                 rows: vec![pb::ConditionalPatch {
                     entity: ent(),
                     patch: patch(),
