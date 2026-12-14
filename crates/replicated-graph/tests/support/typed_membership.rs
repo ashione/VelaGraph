@@ -62,6 +62,23 @@ async fn rejects_other_version(control: SocketAddr, desired: &BTreeSet<u64>) -> 
     Ok(())
 }
 
+async fn successor_term(witness: SocketAddr, elected: u64, previous: u64) -> anyhow::Result<u64> {
+    timeout(BUDGET, async {
+        loop {
+            let sample = control_status(witness).await?;
+            if let Some(raft) = sample
+                .raft
+                .filter(|r| r.term > previous && sample.leader == Some(elected))
+            {
+                eprintln!("successor term witness: {sample:?}");
+                return anyhow::Ok(raft.term);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
 async fn raw_status(address: SocketAddr) -> anyhow::Result<wire::NodeStatus> {
     let mut client =
         wire::control_service_client::ControlServiceClient::connect(format!("http://{address}"))
@@ -206,19 +223,13 @@ async fn replacement(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
     } else {
         elected
     };
-    let successor = timeout(BUDGET, async {
-        loop {
-            let sample = control_status(cluster.addresses[4 * witness + 1]).await?;
-            if let Some(raft) = sample.raft.filter(|r| {
-                r.term > initial.term && sample.leader == Some(cluster.identity(elected).node)
-            }) {
-                return anyhow::Ok(raft);
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
-    assert!(successor.term > initial.term);
+    let successor = successor_term(
+        cluster.addresses[4 * witness + 1],
+        cluster.identity(elected).node,
+        initial.term,
+    )
+    .await?;
+    assert!(successor > initial.term);
     let next = engine(cluster.grpc(elected), cluster.identity(elected).node)?;
     let retry_id = request.request_id();
     run_blocking(move || -> velagraph::Result<()> {
@@ -360,7 +371,7 @@ async fn replacement(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
         old + 1,
         elected + 1,
         initial.term,
-        successor.term
+        successor
     );
     Ok(())
 }
@@ -386,7 +397,7 @@ async fn check_legacy_disk(
             Some(Vertex::new(id))
         );
     }
-    eprintln!("old graph-node 4 disk applied={pos:?} voters={voters:?} V2=[11,12]");
+    eprintln!("legacy voter disk applied={pos:?} voters={voters:?} V2=[11,12]");
     Ok(())
 }
 

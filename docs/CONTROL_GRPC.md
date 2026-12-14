@@ -129,3 +129,35 @@ The test also opens V1 on the outgoing leader before the cut, then uses the
 same client to attempt a fresh open after both surviving nodes apply the
 final membership. The old address is down and this open is unavailable.
 The verified V1 view on the successor is newly captured there.
+
+### Mixed-build joint interruption on Unix
+
+Use a separate clean worktree for the pre-#423 voter. Save its binary before
+building the test, even when both worktrees share a Cargo target directory.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d)
+  git worktree add --detach "$scratch/old" 9c2db27c7edfb7eaf1065bf6851884d3c4ef481d
+  cargo build --locked --manifest-path "$scratch/old/Cargo.toml" \
+    --target-dir "$scratch/target" -p replicated-graph --bin graph-node
+  export VELA_PRE423_GRAPH_NODE="$scratch/pre423"
+  cp "$scratch/target/debug/graph-node" "$VELA_PRE423_GRAPH_NODE"
+  cargo test --locked --target-dir "$scratch/target" -p replicated-graph \
+    --test grpc_shard_operations_process \
+    typed_membership::joint_interruption::pre423_voter_survives_joint_leader_exit \
+    -- --ignored --exact --nocapture
+  sha256sum "$VELA_PRE423_GRAPH_NODE" "$scratch/target/debug/graph-node"
+)
+```
+
+Voter 3 runs the older typed v1 server. Its control response must lack the
+Raft observation and show the joint log index before the outgoing leader
+exits. The joint entry can still be unapplied on that follower. Both surviving
+nodes are needed for the original three-voter majority and the new two-voter
+majority. If voter 3 wins, its current-build peer must report that leader ID
+in a higher term. The same explicit continuation and graph checks above run
+before inspecting both disks, including the older voter's V2 rows. This is a
+loopback test of two source revisions. It does not qualify other protocol
+versions, unattended upgrades or recovery across hosts.
