@@ -161,6 +161,7 @@ pub struct RemoteReplica {
 pub struct RouteResolver {
     metadata: Placement,
     catalogs: Arc<BTreeMap<u64, Catalog>>,
+    minimum_catalog_sequence: u64,
     accepted_catalog: Arc<Mutex<Option<Arc<CatalogSnapshot>>>>,
     replicas: Arc<BTreeMap<(u64, u64), Adapter>>,
     operations: Arc<Semaphore>,
@@ -171,6 +172,20 @@ impl RouteResolver {
         metadata: Placement,
         metadata_nodes: &[NodeHandle],
         data_nodes: &[NodeHandle],
+    ) -> Result<Self> {
+        Self::new_with_minimum_catalog_sequence(metadata, metadata_nodes, data_nodes, 0)
+    }
+
+    /// Require a trusted lower bound on this metadata authority's D1 sequence.
+    /// Zero preserves the default. All clones inherit the bound. New routes
+    /// still require a fresh, valid quorum read. Below the bound, initial
+    /// admission fails with storage unavailability before data dispatch.
+    /// The host must supply the bound again on restart.
+    pub fn new_with_minimum_catalog_sequence(
+        metadata: Placement,
+        metadata_nodes: &[NodeHandle],
+        data_nodes: &[NodeHandle],
+        minimum_catalog_sequence: u64,
     ) -> Result<Self> {
         metadata.validate()?;
         if metadata_nodes.len() != metadata.replicas.len()
@@ -201,6 +216,7 @@ impl RouteResolver {
         Ok(Self {
             metadata,
             catalogs: Arc::new(catalogs),
+            minimum_catalog_sequence,
             accepted_catalog: Arc::default(),
             replicas: Arc::new(replicas),
             operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
@@ -215,6 +231,17 @@ impl RouteResolver {
         metadata: Placement,
         metadata_nodes: &[RemoteReplica],
         data_nodes: &[RemoteReplica],
+    ) -> Result<Self> {
+        Self::new_remote_with_minimum_catalog_sequence(metadata, metadata_nodes, data_nodes, 0)
+    }
+
+    /// Like [`Self::new_remote`], with the same host-supplied lower bound as
+    /// [`Self::new_with_minimum_catalog_sequence`].
+    pub fn new_remote_with_minimum_catalog_sequence(
+        metadata: Placement,
+        metadata_nodes: &[RemoteReplica],
+        data_nodes: &[RemoteReplica],
+        minimum_catalog_sequence: u64,
     ) -> Result<Self> {
         metadata.validate()?;
         if metadata_nodes.len() != metadata.replicas.len()
@@ -264,6 +291,7 @@ impl RouteResolver {
         Ok(Self {
             metadata,
             catalogs: Arc::new(catalogs),
+            minimum_catalog_sequence,
             accepted_catalog: Arc::default(),
             replicas: Arc::new(replicas),
             operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
@@ -311,12 +339,20 @@ impl RouteResolver {
             StorageNodeError::Unavailable("catalog publication lock poisoned".into())
         })?;
         op.check(None)?;
+        // After first admission the shared snapshot subsumes the startup floor.
         if let Some(previous) = accepted.as_ref() {
             previous.validate_successor(&candidate)?;
             op.check(None)?;
             if previous.sequence() == candidate.sequence() {
                 return Ok(previous.clone());
             }
+        } else if candidate.sequence() < self.minimum_catalog_sequence {
+            return Err(StorageNodeError::Unavailable(format!(
+                "catalog sequence {} below configured minimum {}",
+                candidate.sequence(),
+                self.minimum_catalog_sequence
+            ))
+            .into());
         }
         let published = Arc::new(candidate);
         *accepted = Some(published.clone());

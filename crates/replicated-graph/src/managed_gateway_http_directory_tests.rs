@@ -546,6 +546,9 @@ async fn go_client_against_directory_service() -> anyhow::Result<()> {
 #[path = "managed_gateway_directory_refresh_tests.rs"]
 mod refresh;
 
+#[path = "managed_gateway_directory_floor_tests.rs"]
+mod floor;
+
 #[cfg(feature = "projection-restore")]
 #[path = "managed_gateway_projection_process_tests.rs"]
 mod projection_process;

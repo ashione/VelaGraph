@@ -591,6 +591,17 @@ async fn route_identity_validation_and_fresh_metadata_sequence() -> anyhow::Resu
         assert_eq!(historical.metadata_sequence(), 2);
         let v = historical.clone();
         let prepared = run_blocking(move || v.prepare_create_vertex(&Vertex::new(1))).await??;
+        let guarded = RouteResolver::new_with_minimum_catalog_sequence(
+            f.metadata.placement.clone(),
+            &f.metadata.nodes,
+            &f.a.nodes,
+            3,
+        )?;
+        assert!(matches!(
+            commit(&guarded, &prepared, BUDGET).await,
+            Err(RouteError::Storage(StorageNodeError::Unavailable(_)))
+        ));
+        assert_eq!(read(&f.resolver, 1).await?.sequence(), 0);
         commit(&f.resolver, &prepared, BUDGET).await?;
         let i = leader(&f.metadata.nodes, None).await?;
         let catalog = Catalog::new(&f.metadata.nodes[i], f.metadata.placement.clone(), BUDGET)?;
@@ -601,6 +612,8 @@ async fn route_identity_validation_and_fresh_metadata_sequence() -> anyhow::Resu
         })
         .await??;
         let fresh = read(&f.resolver, 1).await?;
+        assert_eq!(read(&guarded, 1).await?.metadata_sequence(), 3);
+        commit(&guarded, &prepared, BUDGET).await?;
         assert_eq!(fresh.metadata_sequence(), 3);
         assert_eq!(
             historical.metadata_sequence(),

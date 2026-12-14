@@ -198,6 +198,8 @@ routes point reads by graph ID and vertex ID. Its Rust API also binds prepared
 vertex creates and retries to the configured graph and generation. The opt-in
 HTTP and gRPC point-read listeners can report or require a graph generation.
 This does not select a historical dataset or publish a new graph generation.
+Rust hosts can also [set a minimum catalog sequence on restart](docs/D3_STATIC_CATALOG.md#minimum-catalog-sequence-on-restart)
+to block new routes until the configured metadata authority reaches that sequence.
 
 For exact supported steps and entrypoints, start with:
 
