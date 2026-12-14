@@ -15,6 +15,7 @@ struct Witness {
     upstream: ManagedServiceClient<tonic::transport::Channel>,
     directory: PathBuf,
     claimed: Arc<AtomicBool>,
+    trace_voters: bool,
 }
 
 fn observation(req: &wire::Request, reply: &wire::Reply) -> Option<serde_json::Value> {
@@ -61,7 +62,39 @@ fn observation(req: &wire::Request, reply: &wire::Reply) -> Option<serde_json::V
 impl ManagedService for Witness {
     async fn call(&self, request: Request<wire::Request>) -> Result<Response<wire::Reply>, Status> {
         let req = request.get_ref().clone();
+        let trace = self.trace_voters
+            && matches!(
+                req.operation.as_ref().and_then(|op| op.kind.as_ref()),
+                Some(Op::ReadVoters(_))
+            );
+        if trace {
+            atomic_json(
+                &self.directory.join(format!("attempt-{}.json", req.nonce)),
+                &req.nonce,
+            )
+            .map_err(|e| Status::internal(e.to_string()))?;
+        }
         let response = self.upstream.clone().call(request).await?;
+        if trace {
+            let r = response.get_ref();
+            if let Some(wire::reply::Result::Value(wire::Value {
+                kind: Some(Val::ReadVoters(voters)),
+            })) = &r.result
+            {
+                if r.nonce == req.nonce
+                    && r.operation == 19
+                    && r.identity == req.identity
+                    && r.version == req.version
+                {
+                    let event = serde_json::json!({"node":req.identity.as_ref().map(|id| id.node), "nonce":r.nonce, "index":voters.membership_index, "voters":voters.voters});
+                    atomic_json(
+                        &self.directory.join(format!("proof-{}.json", r.nonce)),
+                        &event,
+                    )
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                }
+            }
+        }
         if self.directory.join("armed").exists() {
             if let Some(event) = observation(&req, response.get_ref()) {
                 if !self.claimed.swap(true, Ordering::SeqCst) {
@@ -91,13 +124,21 @@ async fn serve() -> anyhow::Result<()> {
     let endpoint: SocketAddr = std::env::var("OVERLAP_UPSTREAM")?.parse()?;
     anyhow::ensure!(endpoint.ip().is_loopback());
     let directory = PathBuf::from(std::env::var("OVERLAP_DIRECTORY")?);
-    let upstream = ManagedServiceClient::connect(format!("http://{endpoint}")).await?;
+    let trace_voters = directory.join("trace-voters").is_file();
+    let upstream = if trace_voters {
+        let channel =
+            tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))?.connect_lazy();
+        ManagedServiceClient::new(channel)
+    } else {
+        ManagedServiceClient::connect(format!("http://{endpoint}")).await?
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     atomic_json(&directory.join("ready.json"), &listener.local_addr()?)?;
     let proxy = Witness {
         upstream,
         directory,
         claimed: Arc::default(),
+        trace_voters,
     };
     tonic::transport::Server::builder()
         .add_service(ManagedServiceServer::new(proxy))

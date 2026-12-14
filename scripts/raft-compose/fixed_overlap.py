@@ -99,9 +99,11 @@ def marker(path, proc, active=None):
     return f.until(probe, str(path), time.monotonic() + 3)
 
 
-def witness(stack, root, binary, name, endpoint):
+def witness(stack, root, binary, name, endpoint, *, trace_voters=False):
     directory = root / name
     directory.mkdir()
+    if trace_voters:
+        (directory / "trace-voters").touch()
     log = stack.enter_context((directory / "witness.log").open("w"))
     proc = subprocess.Popen([binary, "fixed_overlap_proxy::serve", "--exact", "--ignored", "--nocapture"],
                             env=dict(os.environ, OVERLAP_DIRECTORY=str(directory), OVERLAP_UPSTREAM=endpoint),

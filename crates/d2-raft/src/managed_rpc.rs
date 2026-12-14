@@ -668,13 +668,58 @@ impl Client {
     /// Read the applied stable voter configuration from this pinned participant leader.
     /// A valid configuration can start at log index zero. Learners are excluded.
     pub async fn certified_read_voters(&self) -> Result<(u64, BTreeSet<u64>), Error> {
+        self.certified_read_voters_at(tokio::time::Instant::now() + self.timeout)
+            .await
+    }
+
+    /// Limit both the local call and the outgoing quorum read to the remaining request budget.
+    pub async fn certified_read_voters_at(
+        &self,
+        end: tokio::time::Instant,
+    ) -> Result<(u64, BTreeSet<u64>), Error> {
         let op = Operation::ReadVoters {
             target: self.identity.target.clone(),
         };
-        match self
-            .call_at(op, tokio::time::Instant::now() + self.timeout)
-            .await?
-        {
+        self.voter_result(
+            self.call_at(op, end.min(tokio::time::Instant::now() + self.timeout))
+                .await?,
+        )
+    }
+
+    /// A missing result means the pinned listener explicitly refused the connection
+    /// before dispatch. All admission, RPC, proof and correlation failures are errors.
+    pub async fn read_voters_unless_connection_refused(
+        &self,
+        end: tokio::time::Instant,
+    ) -> Result<Option<(u64, BTreeSet<u64>)>, Error> {
+        let now = tokio::time::Instant::now();
+        let deadline = end.min(now + self.timeout);
+        let op = Operation::ReadVoters {
+            target: self.identity.target.clone(),
+        };
+        self.validate_operation(&op)?;
+        let _permit = self
+            .outbound_permit(deadline, || op.queue_eligible())
+            .await?;
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or(Error::Unavailable)?;
+        let connect_budget = remaining / 2;
+        let transport = tokio::time::timeout(
+            connect_budget,
+            grpc::Transport::connect_proof_source(self.address, connect_budget),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)??;
+        let Some(transport) = transport else {
+            return Ok(None);
+        };
+        self.voter_result(self.call_admitted(&transport, op, deadline).await?)
+            .map(Some)
+    }
+
+    fn voter_result(&self, value: Value) -> Result<(u64, BTreeSet<u64>), Error> {
+        match value {
             Value::ReadVoters(index, voters) if voters.contains(&self.identity.node) => {
                 Ok((index, voters))
             }
@@ -825,6 +870,16 @@ impl Client {
         let _permit = self
             .outbound_permit(deadline, || operation.queue_eligible())
             .await?;
+        self.call_admitted(&self.transport, operation, deadline)
+            .await
+    }
+
+    async fn call_admitted(
+        &self,
+        transport: &grpc::Transport,
+        operation: Operation,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Error> {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unavailable);
         }
@@ -836,8 +891,7 @@ impl Client {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| Error::Capacity)?;
             let operation_tag = operation.tag();
-            let reply = self
-                .transport
+            let reply = transport
                 .call(
                     Request {
                         version: PROTOCOL_VERSION,
