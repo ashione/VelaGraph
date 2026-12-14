@@ -47,12 +47,20 @@ This listener accepts `POST /preview1/d3/vertices:get`. Send
 strings and graph IDs start at one. The listener selects exactly the named
 graph and computes its logical partition. After a fresh D3 placement and
 data read, the response includes the selected graph and shard sequence.
+To discover its current configuration, add `"include_graph_generation":true`.
+To require an exact generation, send for example
+`"expected_graph_generation":"2"`; the value must be a nonzero canonical decimal
+string (not a number or null). Either option returns `graph_generation` on a
+successful hit or miss. A valid but different generation returns HTTP 409
+(`identity_mismatch`) before contacting metadata or data replicas; it does not
+look up old data or fall back. Requests with neither option keep the original
+response shape. Older strict servers reject the new request fields.
 
 ```json
-{"api":"velagraph.http.preview1","result":{"type":"d3_vertex","graph_id":"1","vertex_id":"7","shard_sequence":"5","vertex":{"id":"7","labels":["person"],"properties":{"age":{"type":"integer","value":"34"}}}}}
+{"api":"velagraph.http.preview1","result":{"type":"d3_vertex","graph_id":"1","vertex_id":"7","graph_generation":"2","shard_sequence":"5","vertex":{"id":"7","labels":["person"],"properties":{"age":{"type":"integer","value":"34"}}}}}
 ```
 
-The shard sequence belongs to that one D3 snapshot. A successful read of a
+The shard sequence belongs to that one D3 snapshot and generation. A successful read of a
 missing vertex returns `vertex: null`. An unknown graph returns HTTP 404
 (`unknown_graph`), and a missing placement or unavailable replica returns HTTP
 503 (`d3_read_unavailable`). A directory read shares the listener's admission,

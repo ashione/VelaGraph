@@ -882,6 +882,12 @@ pub struct DirectoryVertexRequest {
     pub vertex_id: ::core::option::Option<u64>,
     #[prost(uint64, tag = "3")]
     pub timeout_millis: u64,
+    /// If present, must be nonzero.
+    #[prost(uint64, optional, tag = "4")]
+    pub expected_graph_generation: ::core::option::Option<u64>,
+    /// Opt in to discovery without an expected value.
+    #[prost(bool, tag = "5")]
+    pub include_graph_generation: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -895,6 +901,9 @@ pub struct DirectoryVertexResponse {
     /// Absent only on a successfully verified miss.
     #[prost(message, optional, tag = "4")]
     pub vertex: ::core::option::Option<Vertex>,
+    /// Nonzero if requested or guarded; omitted for legacy requests.
+    #[prost(uint64, tag = "5")]
+    pub graph_generation: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

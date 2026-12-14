@@ -232,9 +232,10 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::ProjectionResponse, 4 | 5) => (K::Message(S::Empty), false, true),
         (S::ProjectionResponse, 6) => (K::Message(S::ProjectionRow), false, true),
         (S::ProjectionRow, 1) => (K::Ids, true, false),
-        (S::DirectoryVertexRequest | S::DirectoryVertexResponse, 1..=3) => {
+        (S::DirectoryVertexRequest, 1..=4) | (S::DirectoryVertexResponse, 1..=3 | 5) => {
             (K::Var(u64::MAX), false, false)
         }
+        (S::DirectoryVertexRequest, 5) => (K::Var(1), false, false),
         (S::DirectoryVertexResponse, 4) => (K::Message(S::Vertex), false, false),
         (S::ReadinessRequest, 1) => (K::Message(S::Context), false, false),
         (S::ReadinessResponse, 1) => (K::Var(u64::MAX), false, false),
@@ -814,7 +815,15 @@ mod tests {
 
     #[test]
     fn directory_request_rejects_ambiguous_ids_before_decode() {
-        for mut bytes in [&[0x08, 1, 0x08, 2][..], &[0x10, 0, 0x10, 1], &[0x20, 1]] {
+        for mut bytes in [
+            &[0x08, 1, 0x08, 2][..],
+            &[0x10, 0, 0x10, 1],
+            &[0x20, 1, 0x20, 2],
+            &[0x22, 1, 1],
+            &[0x28, 2],
+            &[0x28, 0, 0x28, 1],
+            &[0x30, 1],
+        ] {
             let before = DECODES.with(|n| n.get());
             let error = decode_checked::<pb::DirectoryVertexRequest, _>(&mut bytes).unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
