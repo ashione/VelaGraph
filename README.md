@@ -285,10 +285,14 @@ at the requested version. See the
 
 For local ordered projections, one builder can export a frozen input and its
 source positions as a physical checkpoint. Replicas restore their own writable
-copies and resume reads after catching up with the retained log. An admitted
+copies and resume reads after catching up with the retained log. Multiple physical
+databases can be restored as one projection set into a fresh directory; retrying
+an already occupied destination does not contact the object store. An admitted
 replica can report the applied source position and read a row once that
 position is queryable for its partition. See the
-[projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md).
+[projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md). With `projection-sets`, a completed
+offline restore can be checked against its original receipt without downloading
+the database chunks again. This does not admit the replica for reads.
 
 ## What is next?
 

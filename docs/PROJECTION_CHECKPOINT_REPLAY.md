@@ -458,10 +458,33 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+#### Verify a completed offline restore after a lost result
+
+If a completed download left `destination/ready` but its caller lost the success
+result, call
+`ProjectionCheckpointReader::verify_restored_set(&receipt, &roster, destination)`
+with the same trusted receipt and independently supplied roster. It verifies the
+published set and member manifests, then streams the local database files and
+checks their exact sizes and SHA-256 digests. It returns only after the whole
+set matches. A two-member set needs three manifest GETs and no data-chunk GETs;
+it performs no object-store PUT, checkpoint rewrite, RocksDB open or disk-space
+reserve check. The returned `RestoredSetVerification` counts members, native
+database files and their logical bytes.
+
+Keep exclusive, immutable ownership of the offline restore while verifying it.
+The verifier refuses a partial destination, missing members, wrong generations
+or positions, changed content, non-regular files and unlisted database files
+except up to 32 extra RocksDB diagnostic info logs per member (`LOG`,
+`LOG.old.<timestamp>`).
+It is not a repair command, so an incomplete or invalid destination still needs
+a fresh restore elsewhere. Run it before opening a writable replica. It does
+not resync the directory, attest remote chunk retention, or authorize serving;
+normal catch-up and read admission still apply.
+
 ### Cost of resuming a sealed set after publisher exit
 
-The current upload API requires atomic create. For each distinct chunk it attempts
-a create, reads back the stored body and checks the length and SHA-256. Its
+The ordinary `upload_set` path requires atomic create. For each distinct chunk
+it attempts a create, reads back the stored body and checks length and SHA-256. Its
 verified-chunk cache lasts one upload attempt. The public object metadata in the
 locked `object_store` 0.14.2 interface has no required content digest. The local
 file backend derives its ETag from inode, modification time and length, and
@@ -486,7 +509,27 @@ chunk and restored both generations. Each complete restore issued 11 GETs in
 this fixture. The counts measure payloads at the ObjectStore boundary. Physical
 disk writes, HTTP framing and remote bandwidth require independent measurement.
 
-**Possible opt-in reuse contract.** A backend could return a provider-verified
+**Verified reuse for a sealed retry.** `resume_upload_set` accepts the same
+immutable input, roster and generation. It reads each existing object body
+and stream-compares it with the already hashed local chunk before skipping the
+PUT. Only an initial `NotFound` enters the ordinary conditional create and
+read-back path; a missing chunk costs one extra lookup. Wrong bytes, a short
+body or another read error fail closed. A competing object created after
+`NotFound` is still never overwritten. Metadata writes and their verification,
+file and catalog checks, deadlines and the final receipt are unchanged.
+
+In the same independent-process fixture, a healthy sealed retry sent zero
+chunk PUTs (down from six and 13,085 bytes). The total upload payload fell from
+17,127 to 4,042 bytes; the nine successful full GETs and their 17,127 payload
+bytes were unchanged. A same-length corrupt object blocks the receipt, as does
+different content appearing between missing-object detection and conditional
+create. After the fixture removes the bad object, only that missing chunk is
+uploaded. Fresh uploads keep the ordinary path. The periodic
+`projection-rebuild` CLI selects verified reuse only when resuming an existing
+sealed member, before the same durable catalog acknowledgement. These are local
+file ObjectStore measurements, not remote throughput or a retention guarantee.
+
+**Possible provider digest contract.** A backend could return a provider-verified
 whole-object SHA-256, length and immutable version for the exact store, namespace
 and chunk key. The version must remain readable under the published reference
 through its retention window, including concurrent replacement or deletion.
@@ -535,13 +578,26 @@ deployment benchmark.
 
 ### Local disk admission and publisher retention
 
+A projection-set restore requires a fresh destination. After checking the
+receipt ID, digest syntax and expected roster, `download_set` rejects a path
+that already exists with `AlreadyExists` before reading any remote manifest
+or running the capacity probe. This includes an in-progress restore and an
+already readable copy; do not delete a destination still owned by another
+restore or an active reader. If another caller creates the directory during
+preflight, the atomic directory creation still rejects the loser before any
+payload download or staging write.
+
 On Unix, opt in with `reader.with_disk_reserve(bytes)` before calling
 `download` or `download_set`. The reader samples the target parent's available
 bytes after validating the pinned inventories. The payload includes each local
 file occurrence and each generated checkpoint manifest. A set needs space for
-all members together. Preflight reads one member manifest at a time, then
-reads it again by digest during download. Insufficient space returns an I/O
-error of kind `StorageFull` before creating the destination or fetching any blob.
+all members together. Preflight verifies one member manifest at a time and
+keeps verified manifest bytes for this restore only, up to the smaller of the
+configured per-manifest byte limit and 1 MiB in total. The reader reuses those
+bytes during download; members outside that buffer are fetched and verified
+again by digest. All checkpoint file payloads are still fetched and verified.
+Insufficient space returns an I/O error of kind `StorageFull` before creating
+the destination or fetching any blob.
 Use `with_space_probe` to supply a volume quota or an alternative filesystem
 probe. Allow headroom for allocation rounding, metadata and other writers.
 A late write failure can leave partial files in the fresh staging destination;
