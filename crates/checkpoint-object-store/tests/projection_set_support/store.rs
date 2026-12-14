@@ -9,6 +9,7 @@ pub type Meter = ObservedStore<memory::InMemory>;
 
 #[derive(Debug, Default)]
 pub struct ObservedStore<S> {
+    pub acknowledgment: Option<super::ambiguous::Observer>,
     inner: S,
     before_put: Option<fn(&Path, &PutPayload)>,
     pub trace_io: AtomicBool,
@@ -25,16 +26,32 @@ pub struct ObservedStore<S> {
     // Withhold one blob body while a specific member is being restored.
     pub stall_blob_after: Mutex<Option<(std::path::PathBuf, tokio::sync::mpsc::Sender<()>)>>,
 }
-impl<S: Default> ObservedStore<S> {
+impl<S> ObservedStore<S> {
     pub fn observing(inner: S, before_put: fn(&Path, &PutPayload)) -> Self {
         Self {
-            inner,
             before_put: Some(before_put),
-            ..Self::default()
+            ..Self::new(inner)
         }
     }
-}
-impl<S> ObservedStore<S> {
+
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            acknowledgment: None,
+            before_put: None,
+            trace_io: false.into(),
+            puts: 0.into(),
+            gets: 0.into(),
+            blob_gets: 0.into(),
+            created_blobs: 0.into(),
+            obstruct_during_blob: Mutex::default(),
+            sent: 0.into(),
+            read: 0.into(),
+            advance_on_get: Mutex::default(),
+            fail_before: Mutex::default(),
+            stall_blob_after: Mutex::default(),
+        }
+    }
     pub fn counts(&self) -> [u64; 4] {
         [&self.puts, &self.gets, &self.sent, &self.read].map(|n| n.load(Ordering::Relaxed))
     }
@@ -62,7 +79,15 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
                 source: std::io::Error::other("interrupted").into(),
             });
         }
-        let result = self.inner.put_opts(p, data, o).await?;
+        let result = if let Some(observer) = &self.acknowledgment {
+            // Preserve the submitted bytes only for the small synthetic fault test.
+            let payload = data.clone();
+            assert_eq!(o.mode, PutMode::Create);
+            let outcome = self.inner.put_opts(p, data, o).await;
+            observer.after_put(p, payload, outcome)?
+        } else {
+            self.inner.put_opts(p, data, o).await?
+        };
         if p.as_ref().contains("/blobs/") {
             self.created_blobs.fetch_add(1, Ordering::Relaxed);
         }
@@ -81,6 +106,9 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
             if let Some(path) = self.obstruct_during_blob.lock().unwrap().take() {
                 std::fs::create_dir(path).unwrap();
             }
+        }
+        if let Some(observer) = &self.acknowledgment {
+            observer.before_get(p)?;
         }
         let trace = self.trace_io.load(Ordering::Relaxed);
         if trace {
