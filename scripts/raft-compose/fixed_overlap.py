@@ -28,8 +28,11 @@ def stop(proc):
 
 
 class Native:
-    def __init__(self, stack, root, member):
+    def __init__(self, stack, root, member, *, progress=False):
+        self.progress = progress
+        self.reopened = {}
         self.children, self.ports = {}, {}
+        self.stack, self.root, self.member = stack, root, member
         self.state = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="member-state-", dir=root)))
         reserved = {}
         for name, _, _ in f.MEMBERS:
@@ -38,21 +41,55 @@ class Native:
                 sock.bind(("127.0.0.1", 0))
                 reserved[name, port] = sock
                 self.ports[name, port] = f"127.0.0.1:{sock.getsockname()[1]}"
-        for name, shard, node in f.MEMBERS:
-            directory = self.state / name
-            directory.mkdir()
-            peers = {i: self.port(n, 7000) for n, s, i in f.MEMBERS if s == shard}
+        for name, _, _ in f.MEMBERS:
+            (self.state / name).mkdir()
             for p in (7000, 7001, 7002):
                 reserved[name, p].close()
-            env = dict(os.environ, FIXED_SHARD=str(shard), FIXED_NODE=str(node),
-                       FIXED_DIRECTORY=str(directory), FIXED_PEERS=json.dumps(peers),
-                       FIXED_RAFT=self.port(name, 7000), FIXED_MANAGED=self.port(name, 7001),
-                       FIXED_GRAPH=self.port(name, 7002))
-            out = stack.enter_context((root / f"{name}.log").open("w"))
-            proc = subprocess.Popen([member, "compose_fixed::member", "--exact", "--ignored", "--nocapture"],
-                                    env=env, stdout=out, stderr=out)
-            self.children[name] = proc
-            stack.callback(stop, proc)
+            self.start(name, reopen=False)
+
+    def start(self, name, reopen):
+        _, shard, node = next(row for row in f.MEMBERS if row[0] == name)
+        directory = self.state / name
+        peers = {i: self.port(n, 7000) for n, s, i in f.MEMBERS if s == shard}
+        env = dict(os.environ, FIXED_SHARD=str(shard), FIXED_NODE=str(node),
+                   FIXED_DIRECTORY=str(directory), FIXED_PEERS=json.dumps(peers),
+                   FIXED_RAFT=self.port(name, 7000), FIXED_MANAGED=self.port(name, 7001),
+                   FIXED_GRAPH=self.port(name, 7002), FIXED_PROGRESS="1" if self.progress else "0",
+                   FIXED_REOPEN="1" if reopen else "0")
+        suffix = "-reopened" if reopen else ""
+        out = self.stack.enter_context((self.root / f"{name}{suffix}.log").open("w"))
+        proc = subprocess.Popen([self.member, "compose_fixed::member", "--exact", "--ignored", "--nocapture"],
+                                env=env, stdout=out, stderr=out)
+        self.children[name] = proc
+        self.stack.callback(stop, proc)
+
+    def restart_voter(self, name):
+        check(name in {n for n, shard, _ in f.MEMBERS if shard == 7}, "restart requires a shard-7 voter")
+        prior = self.children[name]
+        check(prior.poll() == -9, f"{name} was not stopped by this fixture")
+        directory = self.state / name
+        before = self.db_identity(name)
+        for marker in ("serving.json", "local-progress.json"):
+            (directory / marker).unlink(missing_ok=True)
+        check(not (directory / "rejoin.json").exists(), "refusing reused rejoin observation")
+        self.start(name, reopen=True)
+        current = self.children[name]
+        check(current.pid != prior.pid, "reopen needs a distinct process")
+        check(before == self.db_identity(name), "RocksDB directory replaced")
+        self.reopened[name] = before
+        return dict(rocksdb_directories_reused=True, old_pid=prior.pid, new_pid=current.pid, db_device_inode=before, endpoints=[self.port(name, p) for p in (7000, 7001, 7002)])
+
+    def db_identity(self, name):
+        data = self.state / name / "data"
+        paths = [data / "raft.db", data / "state.db"]
+        check(all(p.is_dir() for p in paths), "prior RocksDB directories missing")
+        return [(s.st_dev, s.st_ino) for s in (p.stat() for p in paths)]
+
+    def rejoin(self, name):
+        check(self.children[name].poll() is None, f"{name} exited while rejoining")
+        check(self.reopened[name] == self.db_identity(name), "reopened RocksDB directory replaced")
+        path = self.state / name / "rejoin.json"
+        return json.loads(path.read_text()) if path.exists() else None
 
     def ready(self, name):
         path = self.state / name / "serving.json"

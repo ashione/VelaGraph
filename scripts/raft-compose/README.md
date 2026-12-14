@@ -263,3 +263,24 @@ restore both paths at the same version. See `go-mixed-*.jsonl` for Go RPC times,
 `mixed-local-shard8.json` for the live storage proof, and `result.json` for the
 separately timed HTTP check, original write retry and quorum samples. This is
 one host with synthetic data.
+
+### Native recovery of a lost quorum
+
+Build the existing member test target and HTTP gateway from the same checkout:
+
+```sh
+cargo test --locked -j1 -p replicated-graph --test managed_process --no-run
+cargo build --locked -j1 -p replicated-graph --bin graph-service
+python3 scripts/raft-compose/quorum_return.py --member /path/to/managed_process-test-executable --gateway target/debug/graph-service --output /tmp/quorum-return-round1
+```
+
+Choose a fresh output directory per run. The drill stops both followers of
+the required three-voter shard, checks fresh full queries fail without rows
+and reads the other shard alone through its certified participant RPC. It
+then starts just one stopped voter with the same database directories, node
+ID and endpoints. It requires advancing applied logs on the two live voters,
+unchanged membership, exact HTTP reads in both directions, the same visible
+write receipt on retry and a subsequent new write. The JSON records whether
+the original gateway served the recovery or a gateway was explicitly rebound.
+Recovery time starts at the restart call and ends after checking the pinned
+V8 paths. This native loopback drill has no multi-host or timing SLA.

@@ -99,3 +99,36 @@ or that a session could be moved to a different gateway or host.
 
 This entry point records `physical_hosts_verified: false`. Physical placement,
 host identities and independent host faults require separate evidence for #397.
+
+## Local follow-up: rejoin before a second leader loss
+
+This separate [#442 drill](https://github.com/ashione/VelaGraph/issues/442)
+starts five disposable loopback processes. It does not require Docker and
+does not run against operator-managed endpoints:
+
+```sh
+cargo build --locked -p replicated-graph --bin graph-service
+cargo test --locked -p replicated-graph --test managed_process --no-run
+python3 scripts/raft-compose/fixed_rejoin.py \
+  --member /path/to/the/managed_process/test/executable \
+  --gateway target/debug/graph-service
+```
+
+The test kills the first shard-7 leader, checks the exact V8 multi-label
+paths, and commits an additional cross-shard edge at V9 before restarting the
+old voter. The old process's Raft and state RocksDB directories must be reused.
+Reopen skips initialization and activation. Before the second kill the
+harness requires two progressing observations of the original voter's PID,
+identity, higher term, unchanged voting roster and V9 locally applied prefix.
+These are fixture-only observations, not authority to route a production read.
+
+After killing the first replacement, the client independently finds a newer
+leader, checks both directions at distinct exact versions, and replays the
+original V9 request ID. The receipt and latest V9 must be unchanged. The dead
+ingress route rejects the fresh read rather than returning partial data.
+Finally, the same fixture loses quorum and fails the full query while the
+coordinator and other participant continue to report quorum. The per-run
+`rejoin-evidence.json` retains the actual identities, both timings, local
+observations, exact rows and receipts. The test budget is 30 seconds per
+recovery. It does not qualify deployed single-host Compose, physical network
+loss, automatic client rerouting or multiple membership configurations.
