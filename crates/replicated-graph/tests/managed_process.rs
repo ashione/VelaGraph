@@ -43,6 +43,9 @@ include!("support/managed_process_fixture.rs");
 #[path = "support/compose_fixed_member.rs"]
 mod compose_fixed;
 
+#[path = "support/participant_observation.rs"]
+mod participant_observation;
+
 fn limit() -> ReadLimit {
     ReadLimit {
         rows: 1000,
