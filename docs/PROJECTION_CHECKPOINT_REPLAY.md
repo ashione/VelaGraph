@@ -399,6 +399,37 @@ its startup watermark. A fresh host receives both complete transactions
 from the same checkpoint. Its client checks both SQL values, physical identity,
 partition version, filename and byte position. Both hosts use loopback.
 
+### Managed storage process restart during archive replay (#366)
+
+With the same disposable fixture archive and `mariadb-binlog`:
+
+```sh
+export VELA_BINLOG_ARCHIVE=/path/to/archive
+case_name=managed_gateway::tests::cutover_tests::shared::archive_ack::storage_process_death_matches_uninterrupted_ingestion
+cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --ignored --exact --nocapture
+```
+
+An uninterrupted and a faulted run start from the same stopped fixture
+state. In the faulted run the supervisor terminates the consumer after
+the first shard's visible commit, then explicitly kills the separate
+process hosting the managed listeners and durable coordinator/shard
+stores. It repeats after both shard commits but before the source cursor
+moves. Each new process reopens the same RocksDB directories, not a
+newly seeded copy. The source cursor still identifies the first binlog
+commit. Retries of an already-applied shard must return its original
+transaction and ordinal, not add another write.
+
+The caller keeps the old release until the restored graph and the
+persisted source cursor both identify the verified suffix. It then
+publishes by conditional write, kills that storage process as well, and
+verifies the resulting release on a fourth process. Rows, paths, applied
+cuts and the final release match the uninterrupted run, including an
+exact-version reread of old data. The test opens fresh exact-version
+sessions after restart instead of transferring old cursors. This is
+single-host process-loss coverage, not
+power loss, multi-host failover, atomic cross-shard ingestion, or a
+continuous CDC adapter.
+
 ## Storage and validation
 
 Replay-managed databases use projection format byte 2, retaining the original
