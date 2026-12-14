@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      overlap_variants:
+        description: Run both optional five-container fixed-read scenarios on main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}
   cancel-in-progress: true
 
 env:
@@ -145,6 +150,7 @@ jobs:
         run: cargo test --locked -p replicated-graph --test http_job_process http_jobs_explicit_trusted_network_independent_process -- --ignored --exact
 
       - name: Verify fixed-version graph reads across a five-container Raft election
+        id: fixed
         env:
           TMPDIR: ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}
           RUNTIME_IMAGE: ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
@@ -156,6 +162,8 @@ jobs:
           # Independent references from the Cargo-selected binaries before either fixture runs.
           echo "FIXED_MEMBER_SHA=$(sha256sum "$member" | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
           echo "FIXED_GATEWAY_SHA=$(sha256sum target/debug/graph-service | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
+          echo "member=$member" >> "$GITHUB_OUTPUT"
+          echo "image=$RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
           docker pull "$RUNTIME_IMAGE"
           python3 scripts/raft-compose/fixed_read.py --placement-probe "$member" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
@@ -192,6 +200,56 @@ jobs:
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.json
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.log
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Check optional fixed-read traffic and retained pages
+        id: variants
+        if: >-
+          github.repository == 'ashione/VelaGraph' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.overlap_variants && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'v003/442-open-window-compose'))
+        timeout-minutes: 10
+        env:
+          PAIR: ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}
+          MEMBER: ${{ steps.fixed.outputs.member }}
+          IMAGE: ${{ steps.fixed.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --quiet HEAD --
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$GITHUB_HEAD_REF" == 'v003/442-open-window-compose' && "$GITHUB_BASE_REF" == main ]]
+          fi
+          test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+          [[ "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" == unix://* ]]
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          echo "IMAGE_ID=$image_id"
+          mkdir "$PAIR"
+          python3 -m unittest discover -s scripts/raft-compose -p test_optional_overlap.py
+          for mode in read-traffic retained-page; do
+            mkdir "$PAIR/$mode"
+            TMPDIR="$PAIR/$mode" python3 scripts/raft-compose/fixed_overlap.py \
+              --member "$MEMBER" --gateway target/debug/graph-service --image "$IMAGE" "--$mode" \
+              2>&1 | tee "$PAIR/$mode/driver.log"
+          done
+          python3 scripts/raft-compose/verify_optional_overlap.py "$PAIR" --revision "$GITHUB_SHA" \
+            --tree "$(git rev-parse "${GITHUB_SHA}^{tree}")" --actions-run "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA" \
+            --image-id "$image_id" | tee "$PAIR/verified.json"
+
+      - name: Retain optional fixed-read evidence
+        if: always() && (steps.variants.outcome == 'success' || steps.variants.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/verified.json
+            ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/driver.log
+            ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/fixed-overlap-*/overlap.json
+            ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/fixed-overlap-*/*-witness/*.json
+          if-no-files-found: error
           retention-days: 7
 
       - name: Retain ordinary remote process evidence
