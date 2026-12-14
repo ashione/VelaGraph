@@ -195,6 +195,13 @@ jobs:
             test_name=managed_graph::tests::remote_prefix_generation_tests::two_shard_prefix_through_seaweedfs
             cargo test --locked -p replicated-graph --lib "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/cohort-s3.log"
             grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/cohort-s3.log"
+            for case_name in ambiguous::final_manifest_put_ack_lost sealed_set_retry_on_loopback_s3; do
+              log="$SEAWEEDFS_LOG_DIR/${case_name##*::}.log"
+              cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets -- \
+                --ignored --exact "$case_name" --show-output --color never 2>&1 | tee "$log"
+              grep -Fxq "test $case_name ... ok" "$log"
+              grep -Eq "^test result: ok[.] 1 passed; 0 failed; 0 ignored;" "$log"
+            done
           '
       - name: Service diagnostics
         if: always()
