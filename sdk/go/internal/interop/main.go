@@ -242,7 +242,23 @@ func checkDirectory(endpoint string) {
 	expectError(err, codes.NotFound, pb.ErrorDetail_UNKNOWN_GRAPH)
 	_, err = get(1, nil)
 	expectError(err, codes.InvalidArgument, pb.ErrorDetail_INVALID_ARGUMENT)
-	fmt.Println("PASS: DirectoryService.GetVertex zero-ID hit, missing vertex, unknown graph and omitted vertex ID")
+	discovered, err := client.GetVertex(ctx, &pb.DirectoryVertexRequest{GraphId: 1, VertexId: &zero, TimeoutMillis: 5000, IncludeGraphGeneration: true})
+	check(err == nil, "discover graph generation: %v", err)
+	check(discovered.GetGraphGeneration() == 1, "missing or wrong chosen generation: %v", discovered)
+	generation := discovered.GetGraphGeneration()
+	guard := &pb.DirectoryVertexRequest{GraphId: 1, VertexId: &missing, TimeoutMillis: 5000, ExpectedGraphGeneration: &generation}
+	scoped, err := client.GetVertex(ctx, guard)
+	check(err == nil, "generation-scoped miss: %v", err)
+	want.GraphGeneration = generation
+	check(proto.Equal(scoped, want), "wrong scoped miss: got %v want %v", scoped, want)
+	stale := generation + 1
+	guard.ExpectedGraphGeneration = &stale
+	_, err = client.GetVertex(ctx, guard)
+	expectError(err, codes.FailedPrecondition, pb.ErrorDetail_IDENTITY_MISMATCH)
+	guard.ExpectedGraphGeneration = &zero
+	_, err = client.GetVertex(ctx, guard)
+	expectError(err, codes.InvalidArgument, pb.ErrorDetail_INVALID_ARGUMENT)
+	fmt.Println("PASS: DirectoryService.GetVertex legacy hit/miss, generation discovery/guard, typed mismatch and invalid generation")
 }
 
 func run() {

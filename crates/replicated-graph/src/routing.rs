@@ -68,6 +68,7 @@ pub struct GlobalScanResult {
 #[derive(Debug)]
 pub enum RouteError {
     UnknownGraph(directory::GraphId),
+    GraphGenerationMismatch,
     Storage(StorageNodeError),
     Catalog(CatalogError),
     Graph(velagraph::Error),
@@ -85,6 +86,7 @@ impl fmt::Display for RouteError {
             Self::Graph(e) => write!(f, "{e}"),
             Self::InvalidArgument(s) => write!(f, "invalid route argument: {s}"),
             Self::UnknownGraph(id) => write!(f, "unknown graph {}", id.0),
+            Self::GraphGenerationMismatch => f.write_str("graph generation mismatch"),
             Self::MissingPartition(p) => write!(f, "partition {p} is not registered"),
             Self::MissingReplica { group, node } => {
                 write!(f, "unregistered replica ({group}, {node})")

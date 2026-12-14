@@ -139,8 +139,10 @@ unauthenticated plaintext development endpoints; do not expose them publicly.
 The candidate contains the following acceptance checks. Passing remains subject
 to the exact candidate's CI; this document does not claim an unrun test passed.
 
-The test checks:
+The tests check:
 
+- Opt-in `DirectoryService.GetVertex`: legacy hit and miss, generation discovery,
+  guarded miss, and typed errors for mismatching or invalid generations.
 - Unsupported envelope version and malformed Gremlin via standard
   `status.Code` and `status.Details` decoded as `ErrorDetail`.
   Raw custom trailer decoding is deliberately not accepted.

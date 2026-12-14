@@ -383,6 +383,8 @@ async fn receipt_gates_process_listener_and_cold_restart() -> anyhow::Result<()>
                     graph_id: 7,
                     vertex_id: Some(id),
                     timeout_millis: 3000,
+                    expected_graph_generation: None,
+                    include_graph_generation: false,
                 })
                 .await?
                 .into_inner()
