@@ -16,6 +16,7 @@ pub struct ObservedStore<S> {
     puts: AtomicU64,
     gets: AtomicU64,
     pub blob_gets: AtomicU64,
+    pub deny_blob_get: AtomicBool,
     pub created_blobs: AtomicU64,
     pub obstruct_during_blob: Mutex<Option<std::path::PathBuf>>,
     sent: AtomicU64,
@@ -103,6 +104,12 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
     async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
         if p.as_ref().contains("/blobs/") {
             self.blob_gets.fetch_add(1, Ordering::Relaxed);
+            if self.deny_blob_get.load(Ordering::Relaxed) {
+                return Err(Error::PermissionDenied {
+                    path: p.to_string(),
+                    source: std::io::Error::other("fixture refused blob read").into(),
+                });
+            }
             if let Some(path) = self.obstruct_during_blob.lock().unwrap().take() {
                 std::fs::create_dir(path).unwrap();
             }

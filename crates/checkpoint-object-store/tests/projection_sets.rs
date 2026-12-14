@@ -4,11 +4,15 @@ mod ambiguous;
 #[cfg(unix)]
 #[path = "projection_set_support/consumer_exit.rs"]
 mod consumer_exit;
+#[path = "projection_set_support/manifest_cache.rs"]
+mod manifest_cache;
 #[path = "projection_set_support/partial_reopen.rs"]
 mod partial_reopen;
 #[cfg(unix)]
 #[path = "projection_set_support/publisher_exit.rs"]
 mod publisher_exit;
+#[path = "projection_set_support/restored_audit.rs"]
+mod restored_audit;
 #[path = "projection_set_support/store.rs"]
 mod store;
 use checkpoint_object_store::{
@@ -293,6 +297,29 @@ async fn upload_rejects_over_budget_member_before_native_open() {
         ));
         assert_eq!(meter.counts(), [0; 4]);
     }
+}
+
+#[tokio::test]
+async fn resume_does_not_treat_a_blob_read_denial_as_absent() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("input");
+    build(&input, 23);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    backend.deny_blob_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        store.resume_upload_set(&input, "retry", &plan).await,
+        Err(Error::Store(object_store::Error::PermissionDenied { .. }))
+    ));
+    assert_eq!(backend.counts()[0], 0, "denial must not cause a write");
+    assert_eq!(backend.blob_gets.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        backend.head(&object("retry")).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
 }
 
 #[tokio::test]
@@ -881,3 +908,6 @@ async fn measure_projection_recovery() {
 
 #[path = "projection_set_support/capacity.rs"]
 mod capacity;
+
+#[path = "projection_set_support/destination.rs"]
+mod destination;
