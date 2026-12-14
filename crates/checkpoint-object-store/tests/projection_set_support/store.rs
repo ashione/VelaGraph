@@ -44,6 +44,7 @@ impl<S> ObservedStore<S> {
             puts: 0.into(),
             gets: 0.into(),
             blob_gets: 0.into(),
+            deny_blob_get: false.into(),
             created_blobs: 0.into(),
             obstruct_during_blob: Mutex::default(),
             sent: 0.into(),
