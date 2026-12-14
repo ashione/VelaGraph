@@ -20,7 +20,15 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 ## 当前开发优先级
 
-按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已实现的能力和入口见[当前状态](CURRENT_STATUS.md)。多图点读可选报出或严格匹配已配置代次；静态目录切换仍由宿主负责，权威发布与写入接续不由点读接口证明。同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据。
+按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。
+
+多图点读可选返回当前配置的图代次，也可要求代次完全匹配。宿主仍负责切换静态目录。点读无法证明权威发布或写入接续已完成。
+
+同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据；托管容器记录可用[离线校验器](../scripts/raft-compose/README.md)复核，不能替代物理多机结果。
+
+[同机 Raft 链路断开演练](../scripts/raft-compose/README.md#keep-nodes-alive-while-cutting-raft-links)验证进程仍在线时失去多数派与恢复。
+
+[#442 分页变体](../scripts/raft-compose/README.md#keep-pinned-pages-during-the-overlapping-election)可用于验证同一次换主中保留原网关的 V8 游标和原写请求身份；它不代表会话可迁移、路由自动切换或 #397 已验收。
 
 ## 发布与规划更新（2026-11-19）
 
@@ -39,7 +47,7 @@ source-only 实验预发布；不是预编译发行包或生产就绪承诺。�
 再原子切换版本；来源 offset 不等于 graph V。v0.0.5 的 [#353](https://github.com/ashione/VelaGraph/issues/353) 远程持久 ACK 与完整日志恢复闭包。
 保留 #124/#193 前置约束，不改变 offline-only、同版本及生产安全限制。
 
-本地有序投影支持[单物理库 checkpoint 恢复与逐分区增量追平](PROJECTION_CHECKPOINT_REPLAY.md)。启用 `projection-sets` 可按固定分区清单发布并恢复多个物理库。冷启动对比方法见同一文档，[跨环境基准](https://github.com/ashione/VelaGraph/issues/435) 继续跟踪。
+本地有序投影支持[单物理库 checkpoint 恢复与逐分区增量追平](PROJECTION_CHECKPOINT_REPLAY.md)。启用 `projection-sets` 可按固定分区清单发布并恢复多个物理库；恢复要求新目录，目标已占用时不读取远端清单。若已完成的恢复丢失结果，可用原回执核验离线副本，无需重下数据库块；增量追平和读准入另行判断。冷启动对比方法见同一文档，[跨环境基准](https://github.com/ashione/VelaGraph/issues/435) 继续跟踪。
 
 ## 历史状态核对（2026-11-15，main `ab94394`）
 

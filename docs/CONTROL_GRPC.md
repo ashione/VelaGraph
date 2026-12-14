@@ -109,3 +109,23 @@ snapshot. The successor accepts the original graph mutation again at V1 and
 exposes the next vertex at V2. Managed gateway voter filtering has a separate
 regression, `fixed_membership::independent_gateway_refreshes_fixed_read_voters`
 in `public_service_process`. The four-node run uses one source version.
+
+To interrupt the v1 change after the joint configuration is committed, run:
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::joint_interruption::typed_joint_survives_outgoing_leader_exit -- --exact --nocapture
+```
+
+This three-process loopback test removes the outgoing leader. Test relays
+withhold its stable configuration from both survivors. After SIGKILL, its
+RocksDB log contains the proposed stable entry, while the committed index and
+applied membership still identify the joint entry. The survivors have both
+majorities and elect a successor. The test sends a fresh v1 ChangeMembership
+to finish the transition and checks the resulting entry on both disks.
+Replaying the original graph request keeps V1; creating a second vertex
+advances to V2 while the retained V1 view still reads the first vertex only.
+The test also opens V1 on the outgoing leader before the cut, then uses the
+same client to attempt a fresh open after both surviving nodes apply the
+final membership. The old address is down and this open is unavailable.
+The verified V1 view on the successor is newly captured there.

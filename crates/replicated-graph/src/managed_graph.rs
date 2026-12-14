@@ -19,6 +19,10 @@ use velagraph::experimental_graph::{
 };
 use velagraph::{ReadView, StorageNodeError, Vertex, WriteOp};
 
+#[path = "managed_adjacency_audit.rs"]
+mod audit;
+pub use audit::{AdjacencyAudit, AuditError, AuditLimits, AuditedShard};
+
 #[path = "managed_property_conditions.rs"]
 mod conditions;
 pub(crate) use conditions::validate as validate_property_conditions;

@@ -1,6 +1,9 @@
 //! A bounded, exclusively owned local spool for publishing projection sets.
 //! Store serving replicas and the durable receipt catalog outside this root.
-use super::{projection_set::Roster, safe_id, Error, ProjectionCheckpointStore, Receipt, Result};
+use super::{
+    projection_set::Roster, safe_id, ChunkUploadMode, Error, ProjectionCheckpointStore, Receipt,
+    Result,
+};
 use std::{
     fs::{self, File, OpenOptions},
     num::NonZeroUsize,
@@ -155,9 +158,34 @@ impl ProjectionSpool {
         roster: &Roster,
         acknowledge: impl AsyncFnOnce(&Receipt) -> Result<()>,
     ) -> Result<Receipt> {
+        self.publish_inner(store, id, roster, ChunkUploadMode::CreateFirst, acknowledge)
+            .await
+    }
+
+    /// Resume a publication with its existing sealed input, under the same
+    /// spool lock and durable acknowledgement contract as `publish`.
+    pub async fn resume_publish(
+        &mut self,
+        store: &ProjectionCheckpointStore,
+        id: &str,
+        roster: &Roster,
+        acknowledge: impl AsyncFnOnce(&Receipt) -> Result<()>,
+    ) -> Result<Receipt> {
+        self.publish_inner(store, id, roster, ChunkUploadMode::VerifyFirst, acknowledge)
+            .await
+    }
+
+    async fn publish_inner(
+        &mut self,
+        store: &ProjectionCheckpointStore,
+        id: &str,
+        roster: &Roster,
+        mode: ChunkUploadMode,
+        acknowledge: impl AsyncFnOnce(&Receipt) -> Result<()>,
+    ) -> Result<Receipt> {
         let pending = self.pending_path(id)?;
         self.finish_retirement()?;
-        let receipt = store.upload_set(&pending, id, roster).await?;
+        let receipt = store.upload_set_inner(&pending, id, roster, mode).await?;
         acknowledge(&receipt).await?;
         fs::rename(&pending, self.root.join(RETIRED))?;
         self.finish_retirement()?;

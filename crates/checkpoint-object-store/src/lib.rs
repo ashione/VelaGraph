@@ -61,6 +61,13 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChunkUploadMode {
+    CreateFirst,
+    #[cfg(feature = "projection-sets")]
+    VerifyFirst,
+}
+
 // Charge logical files, including duplicate blobs, before transferring them.
 struct InventoryBudget {
     files: usize,
@@ -336,6 +343,33 @@ impl CheckpointStore {
         }
         Ok(())
     }
+    /// Return false only if the initial full GET reports the object does not exist.
+    /// Compare its bytes with the already hashed local chunk, without buffering a
+    /// second complete chunk. A failed or short body is not a cache miss.
+    #[cfg(feature = "projection-sets")]
+    async fn verify_existing_chunk(&self, key: &ObjectPath, local: &[u8]) -> Result<bool> {
+        let object = match self.store.get(key).await {
+            Ok(object) => object,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if object.meta.size != local.len() as u64 {
+            return Err(Error::Integrity(key.to_string()));
+        }
+        let mut body = object.into_stream();
+        let mut offset = 0usize;
+        while let Some(part) = body.try_next().await? {
+            let end = offset.checked_add(part.len()).ok_or(Error::Limit)?;
+            if local.get(offset..end) != Some(part.as_ref()) {
+                return Err(Error::Integrity(key.to_string()));
+            }
+            offset = end;
+        }
+        if offset != local.len() {
+            return Err(Error::Integrity(key.to_string()));
+        }
+        Ok(true)
+    }
     pub async fn upload(&self, root: &Path, checkpoint_id: &str) -> Result<Receipt> {
         safe_id(checkpoint_id)?;
         tokio::time::timeout(
@@ -371,8 +405,15 @@ impl CheckpointStore {
             return Err(Error::Integrity("local physical manifest".into()));
         }
         let physical = validate_physical(self.layout, &original, &self.limits, budget)?;
-        self.upload_inventory(root, id, physical, Some(original), &mut BTreeSet::new())
-            .await
+        self.upload_inventory(
+            root,
+            id,
+            physical,
+            Some(original),
+            &mut BTreeSet::new(),
+            ChunkUploadMode::CreateFirst,
+        )
+        .await
     }
 
     async fn upload_inventory(
@@ -382,6 +423,7 @@ impl CheckpointStore {
         mut physical: PhysicalManifest,
         original: Option<Vec<u8>>,
         verified: &mut BTreeSet<String>,
+        mode: ChunkUploadMode,
     ) -> Result<Receipt> {
         for directory in self.layout.directories() {
             require_directory(&root.join(directory)).await?;
@@ -419,7 +461,19 @@ impl CheckpointStore {
                 hasher.update(&data);
                 let digest = hash(&data);
                 if !verified.contains(&digest) {
-                    self.create_verified(&self.chunk_key(&digest), data).await?;
+                    let key = self.chunk_key(&digest);
+                    let present = match mode {
+                        ChunkUploadMode::CreateFirst => false,
+                        #[cfg(feature = "projection-sets")]
+                        ChunkUploadMode::VerifyFirst => {
+                            self.verify_existing_chunk(&key, &data).await?
+                        }
+                    };
+                    if !present {
+                        // A concurrent creation after NotFound still goes through
+                        // atomic create plus verification, never an overwrite.
+                        self.create_verified(&key, data).await?;
+                    }
                     // Bound the optimization even when many manifests share one attempt.
                     if verified.len() < self.limits.manifest_bytes / 64 {
                         verified.insert(digest.clone());
@@ -521,6 +575,10 @@ impl CheckpointStore {
         receipt: &Receipt,
         budget: &mut InventoryBudget,
     ) -> Result<RemoteManifest> {
+        let bytes = self.read_verified_manifest_bytes(receipt).await?;
+        self.parse_manifest(&bytes, budget)
+    }
+    async fn read_verified_manifest_bytes(&self, receipt: &Receipt) -> Result<Vec<u8>> {
         safe_id(&receipt.checkpoint_id)?;
         if !valid_hash(&receipt.manifest_sha256) {
             return Err(Error::Invalid("receipt digest".into()));
@@ -534,7 +592,10 @@ impl CheckpointStore {
         if hash(&bytes) != receipt.manifest_sha256 {
             return Err(Error::Integrity("remote manifest".into()));
         }
-        let remote: RemoteManifest = serde_json::from_slice(&bytes)?;
+        Ok(bytes)
+    }
+    fn parse_manifest(&self, bytes: &[u8], budget: &mut InventoryBudget) -> Result<RemoteManifest> {
+        let remote: RemoteManifest = serde_json::from_slice(bytes)?;
         if remote.format != 1 {
             return Err(Error::Invalid("remote manifest format".into()));
         }

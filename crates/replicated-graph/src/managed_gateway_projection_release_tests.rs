@@ -46,6 +46,39 @@ async fn release_in(client: &mut Fixed, session: &wire::FixedSession) -> anyhow:
     Ok(text.clone())
 }
 
+fn batch(t: &ProjectionTarget, floor: u64, ids: &[u64]) -> projection_proto::ObserveBatchRequest {
+    projection_proto::ObserveBatchRequest {
+        target: Some(t.into()),
+        minimum_offset: Some(floor),
+        time: Some(0),
+        row_ids: ids.to_vec(),
+        timeout_millis: 15000,
+    }
+}
+
+fn ready_rows(
+    reply: projection_proto::ObserveBatchResponse,
+    target: &ProjectionTarget,
+    offset: u64,
+    version: u64,
+) -> Vec<Option<Vec<u64>>> {
+    assert_eq!(reply.target, Some(target.into()));
+    assert_eq!(
+        (reply.applied_offset, reply.partition_version),
+        (offset, version)
+    );
+    let Some(projection_proto::observe_batch_response::Outcome::Ready(rows)) = reply.outcome else {
+        panic!("expected a complete batch");
+    };
+    rows.rows
+        .into_iter()
+        .map(|r| match r.value.unwrap() {
+            projection_proto::observed_row::Value::Missing(_) => None,
+            projection_proto::observed_row::Value::Present(row) => Some(row.ids),
+        })
+        .collect()
+}
+
 fn record(target: &ProjectionTarget, offset: u64, version: u64) -> serde_json::Value {
     json!({"graph": target.graph.0.get(), "generation": target.generation.0.get(),
            "lineage": target.lineage, "applied": Position { partition: target.partition, offset },
@@ -226,6 +259,14 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
     )?;
     let first = record(&g3.target, 41, 1);
     publish(http.local_addr(), 1, None, &first).await;
+    let initial = point
+        .observe_batch(batch(&g3.target, 41, &[0, 99, 0]))
+        .await?
+        .into_inner();
+    assert_eq!(
+        ready_rows(initial, &g3.target, 41, 1),
+        [Some(vec![100]), None, Some(vec![100])]
+    );
     let pinned = open_latest(&mut fixed).await?;
     let row = point.observe_point(req(&g3.target, 41)).await?.into_inner();
     assert_eq!(row.target, req(&g3.target, 41).target);
@@ -265,6 +306,22 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
         FailedPrecondition,
         IdentityMismatch,
     )?;
+    denied(
+        point
+            .observe_batch(batch(&g4.target, 41, &[0, 99]))
+            .await
+            .unwrap_err(),
+        Unavailable,
+        QueryUnavailable,
+    )?;
+    denied(
+        point
+            .observe_batch(batch(&g3.target, 41, &[0, 99]))
+            .await
+            .unwrap_err(),
+        FailedPrecondition,
+        IdentityMismatch,
+    )?;
     *log.event.lock().unwrap() = Some(Event {
         previous: 41,
         position: Position { offset: 44, ..cut },
@@ -279,6 +336,25 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
             44,
             2,
             Some(Outcome::Present(ProjectionRow { ids: vec![200] }))
+        )
+    );
+    let pending_batch = point
+        .observe_batch(batch(&g4.target, 45, &[0, 0]))
+        .await?
+        .into_inner();
+    assert_eq!(pending_batch.target, Some((&g4.target).into()));
+    assert_eq!(
+        (
+            pending_batch.applied_offset,
+            pending_batch.partition_version,
+            pending_batch.outcome
+        ),
+        (
+            44,
+            2,
+            Some(projection_proto::observe_batch_response::Outcome::Pending(
+                Empty {}
+            ))
         )
     );
     let pending = point.observe_point(req(&g4.target, 45)).await?.into_inner();
@@ -315,6 +391,14 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
             QueryUnavailable,
         )?;
     }
+    denied(
+        point
+            .observe_batch(batch(&g4.target, 41, &[0, 99, 0]))
+            .await
+            .unwrap_err(),
+        Unavailable,
+        QueryUnavailable,
+    )?;
     publish(http.local_addr(), 5, Some(&bad_version), &next).await;
     let ahead = point.observe_point(req(&g4.target, 41)).await?.into_inner();
     assert_eq!(
@@ -324,6 +408,14 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
             4,
             Some(Outcome::Present(ProjectionRow { ids: vec![210] }))
         )
+    );
+    let following = point
+        .observe_batch(batch(&g4.target, 41, &[99, 0, 0]))
+        .await?
+        .into_inner();
+    assert_eq!(
+        ready_rows(following, &g4.target, 46, 4),
+        [None, Some(vec![210]), Some(vec![210])]
     );
     let head = partial_publication(&fixture, &next, &first).await?;
     assert_eq!(head, 6);
@@ -337,6 +429,14 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
             QueryUnavailable,
         )?;
     }
+    denied(
+        point
+            .observe_batch(batch(&g4.target, 41, &[0, 99]))
+            .await
+            .unwrap_err(),
+        Unavailable,
+        QueryUnavailable,
+    )?;
     versioned_reads::advance(
         &fixture.nodes[0],
         &fixture.nodes[2],

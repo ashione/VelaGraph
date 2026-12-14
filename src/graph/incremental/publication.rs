@@ -103,20 +103,81 @@ pub(super) fn commit(
     let next = Arc::new(next);
     drop(base);
 
+    install(graph, &token, next, false, &|| {
+        check()?;
+        check_deadline(deadline)
+    })?;
+    Ok(stats)
+}
+
+pub(super) fn activate_snapshot(
+    graph: &IncrementalGraph,
+    expected: &IncrementalToken,
+    staged: IncrementalGraph,
+) -> Result<IncrementalToken> {
+    if graph.mode != IncrementalMode::Cow {
+        return Err(bad("snapshot activation requires COW"));
+    }
+    // A staged graph is owned. Its readers cannot outlive the move, and its
+    // private metadata, canonical records and already validated indexes travel together.
+    let mut next = staged
+        .inner
+        .into_inner()
+        .map_err(|_| bad("poisoned staged lock"))?
+        .current;
+    let next_state = Arc::get_mut(&mut next).ok_or_else(|| bad("staged state shared"))?;
+    if next_state.identity == expected.identity {
+        return Err(bad("snapshot activation requires a distinct identity"));
+    }
+    if next_state
+        .vertex_count
+        .saturating_add(next_state.edge_count)
+        > graph.limits.max_records
+        || next_state.bytes > graph.limits.max_accounted_bytes
+    {
+        return Err(limit("staged state exceeds active graph limits"));
+    }
+    next_state.sequence = expected
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| limit("version overflow"))?;
+    let token = IncrementalToken {
+        identity: next_state.identity.clone(),
+        sequence: next_state.sequence,
+    };
+    let _prepare = graph
+        .cow_prepare
+        .lock()
+        .map_err(|_| bad("poisoned preparation lock"))?;
+    install(graph, expected, next, true, &|| Ok(()))?;
+    Ok(token)
+}
+
+fn install(
+    graph: &IncrementalGraph,
+    expected: &IncrementalToken,
+    next: Arc<State>,
+    full_snapshot: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     // Declare owning references before the guard: on every error the guard
     // drops first, so neither a rejected candidate nor a retired payload is
     // destroyed under the publication lock.
     let mut alive = Vec::with_capacity(graph.limits.max_pinned_versions);
     let mut guard = graph.inner.write().map_err(|_| bad("poisoned lock"))?;
     check()?;
-    check_deadline(deadline)?;
-    check_token(&guard.current, &token)?;
+    check_token(&guard.current, expected)?;
     guard.retired.retain(|w| w.strong_count() > 0);
     alive.extend(guard.retired.iter().filter_map(Weak::upgrade));
     let pinned = Arc::strong_count(&guard.current) > 1;
-    let current_bytes = if pinned { guard.current.bytes } else { 0 };
+    let current_bytes = if pinned || full_snapshot {
+        guard.current.bytes
+    } else {
+        0
+    };
     if alive.len() + usize::from(pinned) > graph.limits.max_pinned_versions
-        || version_bytes(bytes, current_bytes, &alive)? > graph.limits.max_pinned_accounted_bytes
+        || version_bytes(next.bytes, current_bytes, &alive)?
+            > graph.limits.max_pinned_accounted_bytes
     {
         return Err(limit("pinned version backpressure"));
     }
@@ -125,7 +186,7 @@ pub(super) fn commit(
     drop(guard);
     drop(alive);
     drop(old);
-    Ok(stats)
+    Ok(())
 }
 
 #[cfg(test)]

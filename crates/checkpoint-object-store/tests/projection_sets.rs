@@ -1,12 +1,18 @@
 #![cfg(feature = "projection-sets")]
+#[path = "projection_set_support/ambiguous.rs"]
+mod ambiguous;
 #[cfg(unix)]
 #[path = "projection_set_support/consumer_exit.rs"]
 mod consumer_exit;
+#[path = "projection_set_support/manifest_cache.rs"]
+mod manifest_cache;
 #[path = "projection_set_support/partial_reopen.rs"]
 mod partial_reopen;
 #[cfg(unix)]
 #[path = "projection_set_support/publisher_exit.rs"]
 mod publisher_exit;
+#[path = "projection_set_support/restored_audit.rs"]
+mod restored_audit;
 #[path = "projection_set_support/store.rs"]
 mod store;
 use checkpoint_object_store::{
@@ -23,7 +29,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use store::Meter;
+#[path = "common/loopback_s3.rs"]
+mod loopback_s3;
+use object_store::ObjectStore;
+use store::{Meter, ObservedStore};
 use velagraph::{
     ordered_projection::{replay::*, Entry, RowChange, View},
     ExecutionControl,
@@ -192,7 +201,13 @@ fn check_rows(replicas: &Replicas, scale: u64, suffix: u64) {
         let handle = replica.admit(&mut log, &control).unwrap().unwrap();
         for pos in cuts {
             let part = pos.partition;
-            assert_eq!(replica.position(part).unwrap().offset, pos.offset + suffix);
+            assert_eq!(
+                replica.position(part).unwrap(),
+                Position {
+                    offset: pos.offset + suffix,
+                    ..*pos
+                }
+            );
             let n = rows(part.pair, scale).max(u64::from(suffix > 0));
             let mut cursor = None;
             let mut ids = vec![];
@@ -221,7 +236,7 @@ fn read_checked(dir: &Path, scale: u64, suffix: u64, batch: usize) {
     check_rows(&replicas, scale, suffix);
 }
 
-fn writer(s: Arc<Meter>) -> ProjectionCheckpointStore {
+fn writer(s: Arc<dyn ObjectStore>) -> ProjectionCheckpointStore {
     ProjectionCheckpointStore::new(
         s,
         "fixture".into(),
@@ -230,7 +245,7 @@ fn writer(s: Arc<Meter>) -> ProjectionCheckpointStore {
     )
     .unwrap()
 }
-fn reader(s: Arc<Meter>, limits: Limits) -> ProjectionCheckpointReader {
+fn reader(s: Arc<dyn ObjectStore>, limits: Limits) -> ProjectionCheckpointReader {
     ProjectionCheckpointReader::new(s, "fixture".into(), limits).unwrap()
 }
 fn sha(bytes: &[u8]) -> String {
@@ -285,20 +300,62 @@ async fn upload_rejects_over_budget_member_before_native_open() {
 }
 
 #[tokio::test]
+async fn resume_does_not_treat_a_blob_read_denial_as_absent() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("input");
+    build(&input, 23);
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let plan = roster();
+    backend.deny_blob_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        store.resume_upload_set(&input, "retry", &plan).await,
+        Err(Error::Store(object_store::Error::PermissionDenied { .. }))
+    ));
+    assert_eq!(backend.counts()[0], 0, "denial must not cause a write");
+    assert_eq!(backend.blob_gets.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        backend.head(&object("retry")).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
 async fn sealed_set_retry_restores_order_and_positions() {
+    check_sealed_retry(Arc::new(Meter::default())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable SeaweedFS endpoint and bucket"]
+async fn sealed_set_retry_on_loopback_s3() {
+    let (_, backend) = loopback_s3::disposable();
+    // Isolate immutable generation names across runs against the same test bucket.
+    let prefix = tempfile::Builder::new()
+        .prefix("s3-projection-")
+        .tempdir()
+        .unwrap();
+    let namespace = prefix.path().file_name().unwrap().to_str().unwrap();
+    let scoped = object_store::prefix::PrefixStore::new(backend, namespace);
+    check_sealed_retry(Arc::new(ObservedStore::new(scoped))).await;
+}
+
+async fn check_sealed_retry<S: ObjectStore>(backend: Arc<ObservedStore<S>>) {
+    use futures::TryStreamExt;
     use std::sync::atomic::Ordering;
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let sealed = dir.join("input");
     build(&sealed, 23);
-    let backend = Arc::new(Meter::default());
     let store = writer(backend.clone());
     let read = reader(backend.clone(), Limits::default());
     let plan = roster();
     let previous = dir.join("previous");
     build(&previous, 11);
     let old = store.upload_set(&previous, "old", &plan).await.unwrap();
+    fs::remove_dir_all(previous).unwrap();
     // All subsequent attempts have only the sealed checkpoints available.
     for name in plan.keys() {
         fs::remove_dir_all(sealed.join(name).join("work")).unwrap();
@@ -333,9 +390,23 @@ async fn sealed_set_retry_restores_order_and_positions() {
         read_checked(&dst.join("ready"), 11, 0, 1);
         *backend.fail_before.lock().unwrap() = None;
         let blobs = backend.created_blobs.load(Ordering::Relaxed);
+        let prefix = Key::from("fixture/blobs");
+        let listed = backend
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
         assert!(blobs > 0);
+        assert_eq!(listed.len() as u64, blobs);
         let resumed = store.upload_set(&sealed, generation, &plan).await.unwrap();
         assert_eq!(backend.created_blobs.load(Ordering::Relaxed), blobs);
+        let after = backend
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(after.len(), listed.len());
+        eprintln!("generation={generation} alpha_receipt=true beta_receipt={before_set} set_before_retry=false old_restored=true durable_blobs={blobs} retry_new_blobs=0");
         let dst = dir.join(format!("resumed-{generation}"));
         read.download_set(&resumed, &plan, &dst).await.unwrap();
         read_checked(&dst.join("ready"), 23, 0, 1);
@@ -368,6 +439,7 @@ async fn sealed_set_retry_restores_order_and_positions() {
             .await
             .is_err());
         read_checked(&ready, 23, 3, batch);
+        eprintln!("reopened batch={batch} offsets=[16,29,42] rows and order verified");
     }
 }
 #[tokio::test]
@@ -836,3 +908,6 @@ async fn measure_projection_recovery() {
 
 #[path = "projection_set_support/capacity.rs"]
 mod capacity;
+
+#[path = "projection_set_support/destination.rs"]
+mod destination;

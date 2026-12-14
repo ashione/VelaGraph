@@ -8,6 +8,7 @@ use tonic::{
     codec::{Codec, DecodeBuf, Decoder},
     Status,
 };
+use velagraph::ordered_projection::replay::{MAX_OBSERVED_IDS, MAX_OBSERVED_ROWS};
 
 pub struct BoundedCodec<T, U>(PhantomData<(T, U)>);
 impl<T, U> Default for BoundedCodec<T, U> {
@@ -66,6 +67,7 @@ pub(in crate::managed_gateway) fn validate_bytes<U: BoundedMessage>(
         return Err(limit());
     }
     let mut budget = Budget {
+        batch_ids: MAX_OBSERVED_IDS,
         fields: if request { 32768 } else { 262144 },
         messages: if request { 16384 } else { 131072 },
     };
@@ -91,6 +93,11 @@ pub enum Schema {
     GraphHop,
     ProjectionRequest,
     ProjectionResponse,
+    BatchRequest,
+    BatchResponse,
+    BatchRows,
+    BatchRow,
+    BatchValue,
     ProjectionTarget,
     ProjectionRow,
     DirectoryVertexRequest,
@@ -206,10 +213,18 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::GraphStep, 1 | 2) => (K::Message(S::GraphHop), false, true),
         (S::GraphStep, 3 | 4) => (K::Message(S::Empty), false, true),
         (S::GraphHop, 1) => (K::Bytes, false, false),
-        (S::ProjectionRequest | S::ProjectionResponse, 1) => {
+        (S::ProjectionRequest | S::ProjectionResponse | S::BatchRequest | S::BatchResponse, 1) => {
             (K::Message(S::ProjectionTarget), false, false)
         }
-        (S::ProjectionRequest, 2..=5)
+        (S::BatchRequest, 4) => (K::Ids, true, false),
+        (S::BatchResponse, 4) | (S::BatchRow, 1) => (K::Message(S::Empty), false, true),
+        (S::BatchResponse, 5) => (K::Message(S::BatchRows), false, true),
+        (S::BatchRows, 1) => (K::Message(S::BatchRow), true, false),
+        (S::BatchRow, 2) => (K::Message(S::BatchValue), false, true),
+        (S::BatchValue, 1) => (K::Ids, true, false),
+        (S::BatchRequest, 2 | 3 | 5)
+        | (S::BatchResponse, 2 | 3)
+        | (S::ProjectionRequest, 2..=5)
         | (S::ProjectionResponse, 2 | 3)
         | (S::ProjectionTarget, 1 | 2 | 5) => (K::Var(u64::MAX), false, false),
         (S::ProjectionTarget, 3 | 4) => (K::Bytes, false, false),
@@ -409,6 +424,7 @@ fn field(s: Schema, t: u32) -> Option<Field> {
 struct Budget {
     fields: usize,
     messages: usize,
+    batch_ids: usize,
 }
 fn var(bytes: &[u8], at: &mut usize) -> Result<u64, Status> {
     let mut value = 0u64;
@@ -446,8 +462,10 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
     let mut job_phase = 0;
     let mut members = 0usize;
     let mut batch_rows = 0usize;
-    let mut remaining_ids = if matches!(schema, Schema::ProjectionRow) {
+    let mut remaining_ids = if matches!(schema, Schema::ProjectionRow | Schema::BatchValue) {
         velagraph::ordered_projection::MAX_ROW_ENTRIES
+    } else if matches!(schema, Schema::BatchRequest) {
+        MAX_OBSERVED_ROWS
     } else {
         32
     };
@@ -458,6 +476,12 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
         let tag = u32::try_from(key >> 3).map_err(|_| bad())?;
         let wire = key & 7;
         let field = field(schema, tag).ok_or_else(bad)?;
+        if matches!(schema, Schema::BatchRows) {
+            batch_rows += 1;
+            if batch_rows > MAX_OBSERVED_ROWS {
+                return Err(limit());
+            }
+        }
         if matches!(schema, Schema::Binding) && tag == 5 {
             members += 1;
             if members > d2_raft::transaction_decisions::MAX_PARTICIPANTS {
@@ -490,6 +514,7 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
         match field.kind {
             Kind::Ids => {
                 // All occurrences share one element budget, including mixed encodings.
+                let before = remaining_ids;
                 match wire {
                     0 => scan_id(bytes, &mut at, &mut remaining_ids)?,
                     2 => {
@@ -499,6 +524,12 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
                         }
                     }
                     _ => return Err(bad()),
+                }
+                if matches!(schema, Schema::BatchValue) {
+                    budget.batch_ids = budget
+                        .batch_ids
+                        .checked_sub(before - remaining_ids)
+                        .ok_or_else(limit)?;
                 }
             }
             Kind::Var(max) => {
@@ -565,8 +596,8 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
     }
     let required = match schema {
         Schema::ProjectionTarget => 0b111_1110,
-        Schema::ProjectionRequest => 0b11_1110,
-        Schema::ProjectionResponse => 1 << 1,
+        Schema::BatchRequest | Schema::ProjectionRequest => 0b11_1110,
+        Schema::ProjectionResponse | Schema::BatchResponse | Schema::BatchRows => 1 << 1,
 
         Schema::RpcStatus => (1 << 1) | (1 << 2) | (1 << 3),
         Schema::RpcAny => (1 << 1) | (1 << 2),
@@ -611,6 +642,8 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
             | Schema::Row
             | Schema::WriteResponse
             | Schema::ProjectionResponse
+            | Schema::BatchResponse
+            | Schema::BatchRow
     ) && !oneof
     {
         return Err(bad());
@@ -656,6 +689,22 @@ message!(FixedPageResponse, false);
 message!(FixedCloseResponse, false);
 message!(GraphExecuteRequest, true);
 message!(GraphExecuteResponse, false);
+impl BoundedMessage for crate::managed_gateway::projection_proto::ObserveBatchRequest {
+    fn schema() -> Schema {
+        Schema::BatchRequest
+    }
+    fn request() -> bool {
+        true
+    }
+}
+impl BoundedMessage for crate::managed_gateway::projection_proto::ObserveBatchResponse {
+    fn schema() -> Schema {
+        Schema::BatchResponse
+    }
+    fn request() -> bool {
+        false
+    }
+}
 impl BoundedMessage for crate::managed_gateway::projection_proto::ObserveRequest {
     fn schema() -> Schema {
         Schema::ProjectionRequest
@@ -750,6 +799,7 @@ mod tests {
                 bytes,
                 0,
                 &mut Budget {
+                    batch_ids: MAX_OBSERVED_IDS,
                     fields: 8,
                     messages: 1,
                 },
@@ -1180,6 +1230,7 @@ mod tests {
         // the field-count attack without allocating one Rust String per label.
         let body = [18u8, 0].repeat(32768);
         let mut budget = Budget {
+            batch_ids: MAX_OBSERVED_IDS,
             fields: 100,
             messages: 100,
         };
@@ -1198,6 +1249,7 @@ mod tests {
                 bytes,
                 0,
                 &mut Budget {
+                    batch_ids: MAX_OBSERVED_IDS,
                     fields: 32768,
                     messages: 16384,
                 },

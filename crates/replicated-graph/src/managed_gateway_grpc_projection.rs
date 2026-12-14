@@ -1,4 +1,4 @@
-//! One admitted point read. No source, checkpoint or replica address comes from the wire.
+//! Read-only observations of one admitted projection partition. No source, checkpoint or replica address comes from the wire.
 use super::{admitted, codec, projection_proto as pb, ResponseEnd};
 use crate::{
     managed_gateway::{check_deadline, Entity, Error, QueryFailure, Retained, SnapshotUse, State},
@@ -15,7 +15,7 @@ use std::{
 use tonic::{Request, Response, Status};
 use velagraph::{
     ordered_projection::{
-        replay::{Position, ProjectionLineage, QueryablePosition},
+        replay::{BatchObservationError, Position, ProjectionLineage, QueryablePosition},
         View,
     },
     ExecutionControl, Value,
@@ -88,6 +88,114 @@ fn timeout() -> Status {
 }
 
 impl Handler {
+    fn requested(&self, target: Option<pb::Target>) -> Result<pb::Target, Status> {
+        let requested = target.ok_or_else(|| codec::error(Error::Identity))?;
+        let matches =
+            |binding: &Arc<ProjectionBinding>| pb::Target::from(binding.target()) == requested;
+        let allowed = match self {
+            Self::Fixed(binding) => matches(binding),
+            Self::Published {
+                candidates: Candidates::Admitted(c),
+                ..
+            } => c.iter().any(matches),
+            #[cfg(all(target_os = "linux", feature = "projection-restore"))]
+            Self::Published {
+                candidates: Candidates::Publisher { root, .. },
+                ..
+            } => root.graph().get() == requested.graph_id,
+        };
+        if !allowed {
+            return Err(codec::error(Error::Identity));
+        }
+        Ok(requested)
+    }
+
+    // Keep the outer deadline separate from a completed read's application status.
+    // The transport still needs time to deliver a deadline error on a queued read.
+    async fn with_projection<T: Send + 'static>(
+        &self,
+        requested: pb::Target,
+        call: &super::Call,
+        end: Instant,
+        read: impl FnOnce(
+                &ProjectionBinding,
+                Option<QueryablePosition>,
+                &ExecutionControl,
+            ) -> Result<T, Status>
+            + Send
+            + 'static,
+    ) -> Result<Result<T, Status>, Status> {
+        let reading = async {
+            let snapshot = match self {
+                Self::Fixed(_) => None,
+                Self::Published { state, .. } => {
+                    // An automatic fixed session may legally choose the common older
+                    // prefix of lagging shards. A published read must resolve the release
+                    // at the coordinator's sampled head or report unavailability.
+                    let config = &state.config;
+                    let summary = config
+                        .coordinator
+                        .reference()
+                        .summary(
+                            &config.binding.authority,
+                            config.binding.cohort.coordinator_epoch,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if summary.cohort != config.binding.cohort {
+                        return Err(unavailable());
+                    }
+                    let ttl = end
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(timeout)?;
+                    Some(
+                        state
+                            .capture(
+                                SnapshotUse::FixedSession(Some(summary.resolved_prefix)),
+                                ttl,
+                                end,
+                                call.work.clone(),
+                            )
+                            .await
+                            .map_err(|e| match e {
+                                Error::Capacity => codec::error(e),
+                                _ => unavailable(),
+                            })?,
+                    )
+                }
+            };
+            let handler = self.clone();
+            let work = call.work.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = work;
+                let remaining = end
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(timeout)?;
+                let control =
+                    ExecutionControl::new(Default::default(), remaining).map_err(|_| timeout())?;
+                let (binding, release) =
+                    handler.select(snapshot.as_deref(), &requested, &control)?;
+                if pb::Target::from(binding.target()) != requested {
+                    return Err(codec::error(Error::Identity));
+                }
+                let cut = release.map(|release| QueryablePosition {
+                    applied: release.applied,
+                    version: release.partition_version,
+                });
+                read(&binding, cut, &control)
+            })
+            .await
+            .map_err(|_| unavailable())?
+        };
+        let result = tokio::time::timeout_at(end.into(), reading)
+            .await
+            .map_err(|_| timeout())?;
+        if Instant::now() >= end {
+            return Err(timeout());
+        }
+        Ok(result)
+    }
+
     fn select(
         &self,
         snapshot: Option<&Retained>,
@@ -186,112 +294,89 @@ impl From<&ProjectionTarget> for pb::Target {
 
 #[tonic::async_trait]
 impl pb::projection_service_server::ProjectionService for Handler {
+    async fn observe_batch(
+        &self,
+        request: Request<pb::ObserveBatchRequest>,
+    ) -> Result<Response<pb::ObserveBatchResponse>, Status> {
+        let call = admitted(&request)?;
+        let input = request.into_inner();
+        let requested = self.requested(input.target)?;
+        let floor = codec::required(input.minimum_offset).map_err(codec::error)?;
+        let time = codec::required(input.time).map_err(codec::error)?;
+        if input.row_ids.is_empty() {
+            return Err(codec::error(Error::Protocol));
+        }
+        let budget = Duration::from_millis(input.timeout_millis);
+        check_deadline(budget).map_err(codec::error)?;
+        let end = call.end.min(call.started + budget);
+        let message = self
+            .with_projection(requested, &call, end, move |binding, cut, control| {
+                let observed = binding
+                    .observe_batch(cut, floor, time, &input.row_ids, control)
+                    .map_err(|err| match err {
+                        BatchObservationError::Read(
+                            velagraph::Error::ExecutionDeadlineExceeded,
+                        ) => timeout(),
+                        BatchObservationError::Capacity => codec::error(Error::Capacity),
+                        _ => unavailable(),
+                    })?
+                    .ok_or_else(unavailable)?;
+                use pb::observe_batch_response::Outcome;
+                use pb::observed_row::Value;
+                let outcome = match observed.rows {
+                    None => Outcome::Pending(pb::Empty {}),
+                    Some(rows) => Outcome::Ready(pb::ObservedRows {
+                        rows: rows
+                            .into_iter()
+                            .map(|row| pb::ObservedRow {
+                                value: Some(match row.ids {
+                                    Some(ids) => Value::Present(pb::ProjectionRow { ids }),
+                                    None => Value::Missing(pb::Empty {}),
+                                }),
+                            })
+                            .collect(),
+                    }),
+                };
+                let message = pb::ObserveBatchResponse {
+                    target: Some(binding.target().into()),
+                    applied_offset: observed.position.applied.offset,
+                    partition_version: observed.position.version,
+                    outcome: Some(outcome),
+                };
+                if message.encoded_len() > super::MAX_RESPONSE_BYTES {
+                    return Err(codec::error(Error::Capacity));
+                }
+                codec::bounded::validate_bytes::<pb::ObserveBatchResponse>(
+                    &message.encode_to_vec(),
+                )?;
+                Ok(message)
+            })
+            .await??;
+        call.budget.send_replace(end);
+        let mut response = Response::new(message);
+        response.extensions_mut().insert(ResponseEnd(end));
+        Ok(response)
+    }
+
     async fn observe_point(
         &self,
         request: Request<pb::ObserveRequest>,
     ) -> Result<Response<pb::ObserveResponse>, Status> {
         let call = admitted(&request)?;
         let input = request.into_inner();
-        let requested = input
-            .target
-            .as_ref()
-            .ok_or_else(|| codec::error(Error::Identity))?;
-        let matches =
-            |binding: &Arc<ProjectionBinding>| pb::Target::from(binding.target()) == *requested;
-        let allowed = match self {
-            Self::Fixed(binding) => matches(binding),
-            Self::Published {
-                candidates: Candidates::Admitted(c),
-                ..
-            } => c.iter().any(matches),
-            #[cfg(all(target_os = "linux", feature = "projection-restore"))]
-            Self::Published {
-                candidates: Candidates::Publisher { root, .. },
-                ..
-            } => root.graph().get() == requested.graph_id,
-        };
-        if !allowed {
-            return Err(codec::error(Error::Identity));
-        }
+        let requested = self.requested(input.target)?;
         let floor = codec::required(input.minimum_offset).map_err(codec::error)?;
         let time = codec::required(input.time).map_err(codec::error)?;
         let id = codec::required(input.row_id).map_err(codec::error)?;
         let budget = Duration::from_millis(input.timeout_millis);
         check_deadline(budget).map_err(codec::error)?;
         let end = call.end.min(call.started + budget);
-        let reading = async {
-            let snapshot = match self {
-                Self::Fixed(_) => None,
-                Self::Published { state, .. } => {
-                    // An automatic fixed session may legally choose the common older
-                    // prefix of lagging shards. A fresh point must resolve the release
-                    // at the coordinator's sampled head or report unavailability.
-                    let config = &state.config;
-                    let summary = config
-                        .coordinator
-                        .reference()
-                        .summary(
-                            &config.binding.authority,
-                            config.binding.cohort.coordinator_epoch,
-                        )
-                        .await
-                        .map_err(|_| unavailable())?;
-                    if summary.cohort != config.binding.cohort {
-                        return Err(unavailable());
-                    }
-                    let ttl = end
-                        .checked_duration_since(Instant::now())
-                        .ok_or_else(timeout)?;
-                    Some(
-                        state
-                            .capture(
-                                SnapshotUse::FixedSession(Some(summary.resolved_prefix)),
-                                ttl,
-                                end,
-                                call.work.clone(),
-                            )
-                            .await
-                            .map_err(|e| match e {
-                                Error::Capacity => codec::error(e),
-                                _ => unavailable(),
-                            })?,
-                    )
-                }
-            };
-            let handler = self.clone();
-            let work = call.work.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = work;
-                let remaining = end
-                    .checked_duration_since(Instant::now())
-                    .ok_or_else(timeout)?;
-                let control =
-                    ExecutionControl::new(Default::default(), remaining).map_err(|_| timeout())?;
-                let (binding, release) = handler.select(
-                    snapshot.as_deref(),
-                    input
-                        .target
-                        .as_ref()
-                        .ok_or_else(|| codec::error(Error::Identity))?,
-                    &control,
-                )?;
-                let target = pb::Target::from(binding.target());
-                if input.target.as_ref() != Some(&target) {
-                    return Err(codec::error(Error::Identity));
-                }
-                let observed = match release {
-                    Some(release) => binding.observe_published_point(
-                        QueryablePosition {
-                            applied: release.applied,
-                            version: release.partition_version,
-                        },
-                        floor,
-                        time,
-                        id,
-                        &control,
-                    ),
+        let message = self
+            .with_projection(requested, &call, end, move |binding, cut, control| {
+                let observed = match cut {
+                    Some(cut) => binding.observe_published_point(cut, floor, time, id, control),
                     None => binding
-                        .observe_point(binding.target(), floor, time, id, &control)
+                        .observe_point(binding.target(), floor, time, id, control)
                         .map(Some),
                 }
                 .map_err(|e| {
@@ -313,7 +398,7 @@ impl pb::projection_service_server::ProjectionService for Handler {
                     },
                 };
                 let message = pb::ObserveResponse {
-                    target: Some(target),
+                    target: Some(binding.target().into()),
                     applied_offset: point.position.applied.offset,
                     partition_version: point.position.version,
                     outcome: Some(outcome),
@@ -324,15 +409,7 @@ impl pb::projection_service_server::ProjectionService for Handler {
                 codec::bounded::validate_bytes::<pb::ObserveResponse>(&message.encode_to_vec())?;
                 Ok::<_, Status>(message)
             })
-            .await
-            .map_err(|_| unavailable())?
-        };
-        let message = tokio::time::timeout_at(end.into(), reading)
-            .await
-            .map_err(|_| timeout())?;
-        if Instant::now() >= end {
-            return Err(timeout());
-        }
+            .await?;
         call.budget.send_replace(end);
         let mut response = Response::new(message?);
         response.extensions_mut().insert(ResponseEnd(end));
