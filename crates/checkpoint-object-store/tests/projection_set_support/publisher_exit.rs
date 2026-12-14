@@ -92,6 +92,20 @@ fn observe(key: &Key, payload: &PutPayload) {
         BLOB_PUTS.fetch_add(1, Ordering::Relaxed);
         BLOB_BYTES.fetch_add(payload.content_length() as u64, Ordering::Relaxed);
     }
+    if std::env::var(PHASE).unwrap() == "verify-first-race" && key.as_ref().contains("/blobs/") {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let digest = fs::read_to_string(root.join("damaged-digest")).unwrap();
+        if key.as_ref() == format!("fixture/blobs/{digest}") && !root.join("raced").exists() {
+            use std::io::Write;
+            let mut wrong: Vec<_> = bytes::Bytes::from(payload.clone()).into();
+            wrong[0] ^= 1;
+            // Test-only competing object writer, after the real backend returned
+            // NotFound and immediately before the resume's conditional PUT.
+            let mut file = fs::File::create_new(root.join("objects").join(key.as_ref())).unwrap();
+            file.write_all(&wrong).unwrap();
+            fs::write(root.join("raced"), wrong).unwrap();
+        }
+    }
     if *key == object("next") && std::env::var(PHASE).unwrap() == "interrupt" {
         let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
         let bytes: bytes::Bytes = payload.clone().into();
@@ -155,7 +169,18 @@ async fn worker() {
     restore(&reader, &root.join("old-before"), &old, 0).await;
     backend.trace_io.store(false, Ordering::Relaxed);
     assert!(!sealed.join("builder").exists());
-    let damaged = std::env::var(PHASE).unwrap() == "repair";
+    let phase = std::env::var(PHASE).unwrap();
+    let damaged = phase.ends_with("repair");
+    let race = phase.ends_with("race");
+    let missing_after_failure = damaged || race;
+    let verify_first = phase.starts_with("verify-first");
+    let publish = async || {
+        if verify_first {
+            store.resume_upload_set(&sealed, "next", &plan(10)).await
+        } else {
+            store.upload_set(&sealed, "next", &plan(10)).await
+        }
+    };
     if damaged {
         // The supervisor chose a blob absent from the old set. The damaged
         // object still has the correct key and length and both manifests exist.
@@ -165,10 +190,12 @@ async fn worker() {
         assert_ne!(sha(&fs::read(&blob).unwrap()), digest);
         eprintln!("io_phase corrupt-publication");
         backend.trace_io.store(true, Ordering::Relaxed);
-        let error = store
-            .upload_set(&sealed, "next", &plan(10))
-            .await
-            .unwrap_err();
+        let attempts = BLOB_PUTS.load(Ordering::Relaxed);
+        let error = publish().await.unwrap_err();
+        if verify_first {
+            assert_eq!(BLOB_PUTS.load(Ordering::Relaxed), attempts);
+            assert_ne!(sha(&fs::read(&blob).unwrap()), digest);
+        }
         backend.trace_io.store(false, Ordering::Relaxed);
         assert!(matches!(error, Error::Integrity(key) if key == expected_key));
         assert!(matches!(
@@ -180,12 +207,34 @@ async fn worker() {
             "rejected same-length corrupt blob {digest}; retry from sealed input with blob missing"
         );
     }
+    if race {
+        let digest = fs::read_to_string(root.join("damaged-digest")).unwrap();
+        let expected_key = format!("fixture/blobs/{digest}");
+        let blob = root.join("objects").join(&expected_key);
+        assert!(!blob.exists());
+        let attempted = BLOB_PUTS.load(Ordering::Relaxed);
+        eprintln!("io_phase race-after-not-found");
+        backend.trace_io.store(true, Ordering::Relaxed);
+        let result = publish().await;
+        backend.trace_io.store(false, Ordering::Relaxed);
+        assert!(matches!(result, Err(Error::Integrity(key)) if key == expected_key));
+        assert_eq!(BLOB_PUTS.load(Ordering::Relaxed) - attempted, 1);
+        let competing = fs::read(root.join("raced")).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), competing);
+        assert_ne!(sha(&competing), digest);
+        assert!(matches!(
+            backend.head(&object("next")).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        fs::remove_file(blob).unwrap();
+        eprintln!("competing object was not overwritten after NotFound");
+    }
     eprintln!("io_phase resume-publication");
     let before = backend.counts();
     let blob_puts = BLOB_PUTS.load(Ordering::Relaxed);
     let blob_bytes = BLOB_BYTES.load(Ordering::Relaxed);
     backend.trace_io.store(true, Ordering::Relaxed);
-    let resumed = store.upload_set(&sealed, "next", &plan(10)).await.unwrap();
+    let resumed = publish().await.unwrap();
     backend.trace_io.store(false, Ordering::Relaxed);
     let after = backend.counts();
     let [puts, gets, upload, download] = std::array::from_fn(|i| after[i] - before[i]);
@@ -195,8 +244,14 @@ async fn worker() {
     let bytes = BLOB_BYTES.load(Ordering::Relaxed) - blob_bytes;
     // Retransmission is measured, not required. Avoid making redundant PUTs a contract.
     let created = backend.created_blobs.load(Ordering::Relaxed);
-    assert_eq!(created, u64::from(damaged));
-    if damaged {
+    assert_eq!(created, u64::from(missing_after_failure));
+    if verify_first {
+        assert_eq!(attempts, u64::from(missing_after_failure));
+        if !missing_after_failure {
+            assert_eq!(bytes, 0);
+        }
+    }
+    if missing_after_failure {
         let digest = fs::read_to_string(root.join("damaged-digest")).unwrap();
         assert_eq!(
             sha(&fs::read(root.join("objects/fixture/blobs").join(&digest)).unwrap()),
@@ -230,7 +285,7 @@ async fn worker() {
         backend.trace_io.store(false, Ordering::Relaxed);
     }
     eprintln!(
-        "recovery pid={} old={} next={} retry blob PUTs={attempts} payload_bytes={bytes} newly_created_blobs={created}",
+        "recovery mode={phase} pid={} old={} next={} retry blob PUTs={attempts} payload_bytes={bytes} newly_created_blobs={created}",
         std::process::id(), old.manifest_sha256, resumed.manifest_sha256
     );
 }
@@ -251,12 +306,27 @@ fn spawn_worker(root: &Path, phase: &str) -> Child {
 
 #[tokio::test]
 async fn killed_before_set_create_recovers_old_and_resumes_sealed_members() {
-    publisher_exit(false).await;
+    publisher_exit("recover").await;
 }
 
 #[tokio::test]
 async fn retry_detects_same_length_corruption_and_repairs_missing_blob() {
-    publisher_exit(true).await;
+    publisher_exit("repair").await;
+}
+
+#[tokio::test]
+async fn verify_first_does_not_retransmit_intact_blobs_after_publisher_exit() {
+    publisher_exit("verify-first").await;
+}
+
+#[tokio::test]
+async fn verify_first_rejects_corrupt_blob_and_uploads_only_the_missing_blob() {
+    publisher_exit("verify-first-repair").await;
+}
+
+#[tokio::test]
+async fn verify_first_never_overwrites_a_blob_created_after_not_found() {
+    publisher_exit("verify-first-race").await;
 }
 
 fn blob_names(root: &Path) -> BTreeSet<String> {
@@ -266,7 +336,7 @@ fn blob_names(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-async fn publisher_exit(damage: bool) {
+async fn publisher_exit(phase: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["objects", "old", "next"] {
@@ -307,7 +377,7 @@ async fn publisher_exit(damage: bool) {
     let exit = child.wait().unwrap();
     assert_eq!(exit.signal(), Some(9));
     eprintln!("publisher pid={} signal=9 before set PUT", child.id());
-    let phase = if damage {
+    if phase.ends_with("repair") || phase.ends_with("race") {
         let populated = blob_names(root);
         let digest = populated
             .difference(&old_blobs)
@@ -316,12 +386,13 @@ async fn publisher_exit(damage: bool) {
         let path = root.join("objects/fixture/blobs").join(digest);
         let mut bytes = fs::read(&path).unwrap();
         assert_eq!(sha(&bytes), *digest);
-        bytes[0] ^= 1;
-        fs::write(path, bytes).unwrap();
+        if phase.ends_with("race") {
+            fs::remove_file(path).unwrap();
+        } else {
+            bytes[0] ^= 1;
+            fs::write(path, bytes).unwrap();
+        }
         fs::write(root.join("damaged-digest"), digest).unwrap();
-        "repair"
-    } else {
-        "recover"
-    };
+    }
     assert!(spawn_worker(root, phase).wait().unwrap().success());
 }

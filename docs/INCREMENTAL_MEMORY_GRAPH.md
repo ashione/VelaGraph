@@ -124,14 +124,43 @@ for writer serialization and publication, and around candidate table mutations.
 The locks themselves are not cancellable. A single allocation, table mutation or
 destructor is not preemptible.
 
-This uses two logical versions during preparation, with shared unchanged records
-and index shards. It does not maintain two independent full graph buffers or
-replay updates into a standby graph. Slow readers can retain additional versions
+An incremental batch uses two logical versions during preparation, with shared
+unchanged records and index shards. It does not automatically build a standby
+graph or replay updates into one. Slow readers can retain additional versions
 under the existing limits. This shortens version-acquisition stalls; it does not
 reduce traversal or response construction work, guarantee reader fairness, or
 remove allocation and memory-bandwidth contention. Resource errors never turn into partial results.
 Rust allocation failures and arbitrary process termination are not recoverable
 transaction errors. Poisoned locks fail closed.
+
+## Caller-managed full rebuild and activation
+
+For a local COW read model, build a separate `IncrementalGraph` using
+`from_records` (or restore a separately validated checkpoint). The active
+graph continues to serve its reads and incremental batches while that build is
+in progress. An interrupted or invalid build cannot change the active graph.
+
+At the source handoff, the host must reconcile the staged graph to the
+appropriate source cut and associate it with the corresponding active token.
+Call `active.activate_snapshot(&expected, staged)` to consume the staged
+graph. The operation serializes with active COW writers and compares the full
+expected identity and sequence. A racing delta that changes the token rejects
+the install. Do not refresh the expected token and blindly retry an old build;
+reconcile the snapshot and its source evidence first. After a successful swap
+a stale incremental transaction also conflicts. Readers already holding the
+old view keep its original metadata, vertices, edges and both adjacency indexes.
+
+A new view gets the staged graph's identity, progress metadata and complete
+records at the next live sequence, not the staged graph's private sequence.
+A different identity is required; it does not certify the dataset or the
+cursor. Activation rejects Locked destinations, excess active record/byte
+limits, or too many pinned versions. At install, the logical byte budget
+charges the staged state, current state, and still-pinned retired states even
+if the current state has no readers. Before install, the independently built
+stage has its own limits; the host must budget for both graphs in memory.
+This is an in-process swap. Durable checkpoint selection, upstream replay and
+managed/distributed publication remain separate. Tracks a local slice of
+[#360](https://github.com/ashione/VelaGraph/issues/360).
 
 ## Bounds and logical accounting
 
@@ -238,6 +267,22 @@ Old writers that ignore the lock and hostile filesystem replacement are outside
 this coordination guarantee. Checkpoint calls have no preemptible disk-lock/I/O
 deadline. Publication of different files in one directory is serialized.
 
+For a staged full import, `checkpoint_with_receipt` writes the same V1 file
+and returns its exact byte length, whole-file SHA-256, identity and local
+sequence after the normal sync contract. The receipt describes the captured
+bytes, not whatever later happens to occupy that filename. Retain the receipt
+through an independent trusted handoff. `restore_verified` checks the receipt
+against one bounded file read before decoding records, then checks the
+embedded identity and sequence before rebuilding private indexes. A valid
+checkpoint from the same identity and sequence but with different contents
+is not interchangeable. The new APIs are opt-in; the legacy path does not
+perform SHA-256 verification. The receipt neither authenticates its producer
+nor proves a complete upstream source inventory, and private restore does not
+activate the graph, migrate readers or change the checkpoint format. When
+explicitly composing this private restore with `activate_snapshot`, the
+caller must revalidate the source cut independently; a verified but stale
+stage cannot publish against a live token changed by a later delta.
+
 `restore` accepts a regular local file and expected identity. It validates format
 and contents and rebuilds a private graph before returning it. Record strings,
 labels and metadata are compacted; adjacency is rebuilt in tightly packed sorted
@@ -310,3 +355,46 @@ throughput ceiling or a guarantee of faster uncontended queries or updates.
 
 Tracking: [#370](https://github.com/ashione/VelaGraph/issues/370), [PR #371](https://github.com/ashione/VelaGraph/pull/371), v0.0.3. This is
 not completion of the broader managed recovery or CDC milestones.
+
+### Persist a full-snapshot selector locally
+
+Use a dedicated, existing private directory on a local filesystem that
+supports hard links, atomic same-directory rename and directory sync. The
+ordinary V1 checkpoint framing is unchanged.
+
+```rust,ignore
+// Capture the predecessor before building, then certify/reconcile the source cut.
+let old = IncrementalGraph::current_checkpoint_release(&root)?;
+let published = staged.publish_checkpoint_release(&root, old.as_ref(), &control)?;
+// Save "published" if a reader must reopen this exact older release later.
+let recovered = IncrementalGraph::restore_checkpoint_release(
+    &root, &published, IncrementalMode::Cow, limits, &control,
+)?;
+```
+
+Publication compares the complete expected selector under the cooperating
+directory lock. It links synced checkpoint bytes under their full SHA-256
+name, syncs the new name, and only then atomically replaces the bounded
+versioned `CURRENT` selector and syncs the directory again. A different
+successor from the same predecessor conflicts. Retry the same predecessor
+and same checkpoint bytes to finish an uncertain publication. The selector
+commits to the exact predecessor digest, so an exact retry keeps the serial
+but a different same-number predecessor is not accepted. If syncing after rename returns an error,
+the new selector may already be visible; inspect it rather than assuming an
+abort. Do not recapture changed live data and call that an exact retry, or
+refresh the predecessor just to force an already-stale source build through.
+
+A pinned release can be opened after CURRENT changes. Corrupt selected
+metadata or content fails instead of falling back to an older graph. The
+selector serial orders local publications, not graph sequence or source
+position, and the directory/receipt are trusted inputs, not authentication.
+No automatic retention cleanup is performed; unreachable blobs and private
+staging files can remain after interruption. Do not remove files or edit the
+selector while writers or readers may use them.
+
+The tests stop a real local worker immediately before and immediately after
+the selector rename. Recovery reads the old or new full checkpoint respectively,
+and an exact retry advances at most once. This is neither power-loss evidence
+nor transactionally coupled to `activate_snapshot`. The caller still owns
+source-cut reconciliation, pending delta recovery, in-memory reader handoff,
+and all cross-machine coordination.

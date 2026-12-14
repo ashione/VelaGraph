@@ -10,8 +10,8 @@ use super::{
 };
 use velagraph::{
     ordered_projection::replay::{
-        OwnedServingProjection, Partition, PointObservation, Position, ProjectionLineage,
-        QueryablePosition,
+        BatchObservationError, BatchPointObservation, OwnedServingProjection, Partition,
+        PointObservation, Position, ProjectionLineage, QueryablePosition,
     },
     ExecutionControl,
 };
@@ -120,7 +120,18 @@ impl ProjectionBinding {
             id,
             control,
         )?;
-        let current = observed.point.position;
+        Ok(self
+            .certifies_cut(cut, observed.point.position)
+            .then_some(observed))
+    }
+
+    // Only a read of this very binding may witness a release offset/version pair.
+    fn certifies_cut(&self, cut: QueryablePosition, current: QueryablePosition) -> bool {
+        if cut.applied.partition != self.target.partition
+            || current.applied.partition != self.target.partition
+        {
+            return false;
+        }
         #[cfg(all(test, feature = "projection-restore"))]
         {
             let pause = self.after_native_read.lock().unwrap().take();
@@ -129,18 +140,44 @@ impl ProjectionBinding {
             }
         }
         let Ok(mut witness) = self.verified_cut.lock() else {
-            return Ok(None);
+            return false;
         };
         if current == cut {
             if witness.is_none_or(|prior| prior.applied.offset <= cut.applied.offset) {
                 *witness = Some(cut);
             }
-            return Ok(Some(observed));
+            return true;
         }
-        let follows = current.applied.offset > cut.applied.offset
+        current.applied.offset > cut.applied.offset
             && current.version > cut.version
-            && *witness == Some(cut);
-        Ok(follows.then_some(observed))
+            && *witness == Some(cut)
+    }
+
+    /// Read the rows and their cursor together before accepting an optional release cut.
+    pub(crate) fn observe_batch(
+        &self,
+        cut: Option<QueryablePosition>,
+        minimum_offset: u64,
+        time: i64,
+        ids: &[u64],
+        control: &ExecutionControl,
+    ) -> std::result::Result<Option<BatchPointObservation>, BatchObservationError> {
+        if cut.is_some_and(|c| c.applied.partition != self.target.partition) {
+            return Ok(None);
+        }
+        let observed = self.replica.serving().observe_batch_at_least_in_lineage(
+            &self.target.lineage,
+            Position {
+                partition: self.target.partition,
+                offset: cut.map_or(minimum_offset, |c| minimum_offset.max(c.applied.offset)),
+            },
+            time,
+            ids,
+            control,
+        )?;
+        Ok(cut
+            .is_none_or(|c| self.certifies_cut(c, observed.position))
+            .then_some(observed))
     }
 
     /// Return the cursor, version and optional point on one snapshot of this replica.

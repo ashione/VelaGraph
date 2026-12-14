@@ -6,7 +6,7 @@ use std::{net::SocketAddr, time::Duration};
 use tokio::time::Instant;
 
 // Includes queueing, the request, and time spent holding the reply.
-const MAX_AGE: Duration = Duration::from_secs(1);
+pub(super) const MAX_AGE: Duration = Duration::from_secs(1);
 
 /// One observed leader term of one running node instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

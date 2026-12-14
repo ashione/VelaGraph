@@ -178,3 +178,38 @@ history-sized work. [Both capacity profiles](COHORT_CAPACITY_PROFILE.md) keep th
 16 MiB reserved history bound and local D1 limits; only fresh ByteBound16MiBV1
 cohorts replace legacy count caps. There is no v5 fallback, automatic downgrade,
 streamed SnapshotV1 delivery or unlimited lifecycle.
+
+## Observing one pinned participant
+
+An operator with an existing internal managed client can call
+`Client::observe_participant()` on its configured endpoint. The response identifies
+the local Raft role, term and process incarnation. The optional applied prefix
+counts managed decisions on that participant, not Raft log entries. A missing
+prefix means this sample cannot establish progress. The local probe reads
+metadata without reading graph rows or scanning the decision history.
+
+Only a ready local leader triggers a second call, the existing majority-backed
+`Visibility` check with its normal validation. The client records the barrier
+only if its term and incarnation match the first response. A follower can reply.
+A leader can also reply while unable to establish a majority. In either case
+the local response by itself gives no read clearance. The two calls share the
+original deadline and one-second sample lifetime; the optional barrier gets at
+most half the time left. A recorded barrier describes the time of the poll.
+
+Use `client.participant_eligibility(&sample, fixed_version, known_generation)`
+at selection time. An expired sample is unknown. An insufficient prefix, a
+different endpoint or identity, or a follower cannot qualify. Discard prior
+observations on errors, including unsupported operations on older peers. A
+legacy Visibility response without a leader generation cannot supply a proof.
+Keep all existing request-time voter, cohort, version and completeness checks.
+This is an explicit poll; normal traffic does not invoke it. Listener startup
+still requires the original readiness check. A running listener can remain
+reachable after demotion; a missing listener alone cannot classify a node.
+
+The Linux process regression uses three independent RocksDB homes and internal
+gRPC listeners. From the workspace root run
+
+```sh
+cargo test -p replicated-graph --test managed_process \
+  participant_observation::three_voter_liveness_is_separate_from_read_eligibility -- --exact --nocapture
+```

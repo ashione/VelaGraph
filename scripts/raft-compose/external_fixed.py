@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the fixed-read election scenario against an explicitly provisioned test fixture."""
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -9,7 +10,8 @@ import re
 import subprocess
 import tempfile
 
-from fixed_read import MEMBERS, scenario
+from fixed_read import MEMBERS, fixed_inventory, scenario
+from fixed_two_gateways import drill as session_ownership_scenario
 from run import ROOT, sha256
 
 
@@ -90,25 +92,112 @@ class ExternalMembers:
             print(json.dumps(reply), file=out)
 
 
+class ExternalPlacement:
+    """Collect a fixed cut from the disposable fixture, not from saved reports."""
+
+    def __init__(self, helper, root, cluster):
+        self.helper = helper
+        self.helper_sha256 = sha256(helper)
+        self.root = root
+        self.cluster = cluster
+        self.receipts = {}
+
+    def __call__(self, phase, routes, version):
+        if phase not in {"before", "after"} or phase in self.receipts:
+            raise ValueError(f"unexpected placement phase: {phase}")
+        if phase == "after" and self.receipts.get("before", {}).get("version") != version:
+            raise ValueError("after placement requires before placement at the same version")
+
+        roles = {(shard, node): name for name, shard, node in MEMBERS}
+        names = {}
+        for route in (routes["coordinator"], *routes["members"]):
+            identity = route["identity"]
+            shard = identity["group"]
+            name = roles.get((shard, identity["node"]))
+            expected = self.cluster.nodes.get(name)
+            if (shard in names or not expected or identity["target"]["shard"] != shard
+                    or route["endpoint"] != expected["managed"]
+                    or route.get("graph_endpoint") != expected.get("graph")):
+                raise ValueError(f"placement routes disagree with the fixture inventory: shard {shard}")
+            names[shard] = name
+        if set(names) != {7, 8, 9}:
+            raise ValueError("placement requires coordinator and both participants")
+
+        # A successful process must create its own report below an empty,
+        # exclusive phase directory. Do not pass a path to a previous report.
+        stage = self.root / f"placement-{phase}"
+        stage.mkdir()
+        raw = stage / "participants.json"
+        receipt = dict(run_id=self.cluster.run_id, phase=phase,
+                       invocation_id=self.root.name, routes=routes, version=version,
+                       probe_sha256=self.helper_sha256)
+        (stage / "request.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        if sha256(self.helper) != self.helper_sha256:
+            raise RuntimeError("placement probe executable changed during the fixture")
+        env = dict(os.environ, FIXED_PLACEMENT_ROUTES=json.dumps(routes),
+                   FIXED_PLACEMENT_VERSION=str(version), FIXED_PLACEMENT_OUTPUT=str(raw))
+        with (stage / "probe.log").open("w") as log:
+            subprocess.run([self.helper, "compose_fixed::placement", "--exact", "--ignored", "--nocapture"],
+                           env=env, stdout=log, stderr=subprocess.STDOUT, timeout=25, check=True)
+        if not raw.is_file() or raw.is_symlink():
+            raise RuntimeError(f"placement probe did not create a participant report: {phase}")
+        if sha256(self.helper) != self.helper_sha256:
+            raise RuntimeError("placement probe executable changed during the fixture")
+        # Hash the same bytes used for verification. Configured services are
+        # logical test roles, not proof of a container or physical host.
+        raw_bytes = raw.read_bytes()
+        reports = json.loads(raw_bytes, object_pairs_hook=unique_fields)
+        inventory = fixed_inventory(reports, routes, {name: name for name in names.values()}, version)
+        for item in inventory:
+            del item["container"]
+        self.receipts[phase] = dict(
+            **receipt, report=f"{stage.name}/{raw.name}",
+            report_sha256=hashlib.sha256(raw_bytes).hexdigest(), participants=inventory)
+        return self.receipts[phase]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--control", required=True, type=Path, help="operator-supplied fixture controller")
     parser.add_argument("--gateway", required=True, type=Path)
+    parser.add_argument("--placement-probe", type=Path,
+                        help="host managed_process executable for exact-version key checks")
+    parser.add_argument("--session-ownership", action="store_true",
+                        help="check old and replacement gateway ownership in the same placement fixture")
     args = parser.parse_args()
+    if args.session_ownership and not args.placement_probe:
+        parser.error("--session-ownership requires --placement-probe")
     root = Path(tempfile.mkdtemp(prefix="velagraph-fixed-external-"))
     print(f"Evidence directory: {root}", flush=True)
-    result = dict(environment="externally managed fixture", physical_hosts_verified=False)
+    result = dict(environment="externally managed fixture", physical_hosts_verified=False,
+                  placement_mode="fixed-version-inventory" if args.placement_probe else "not-requested",
+                  scenario="session-ownership" if args.session_ownership else "write-retry")
     try:
         if not all(p.is_file() and os.access(p, os.X_OK) for p in (args.control, args.gateway)):
             raise ValueError("control and gateway must be executable files")
+        if args.placement_probe and (not args.placement_probe.is_file() or not os.access(args.placement_probe, os.X_OK)):
+            raise ValueError("placement probe must be an executable file")
         manifest = load_manifest(args.manifest)
         result.update(topology=manifest, gateway_sha256=sha256(args.gateway),
                       revision=subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip())
         cluster = ExternalMembers(manifest, args.control.resolve(), root)
         for name, _, _ in MEMBERS:
             cluster.ready(name)
-        result.update(scenario(args.gateway.resolve(), root, cluster))
+        placement = ExternalPlacement(args.placement_probe.resolve(), root, cluster) if args.placement_probe else None
+        if args.session_ownership:
+            verification = session_ownership_scenario(root, args.gateway.resolve(), cluster, placement)
+        else:
+            verification = scenario(args.gateway.resolve(), root, cluster, placement)
+        if placement and (set(placement.receipts) != {"before", "after"}
+                          or verification.get("placement") != placement.receipts):
+            raise RuntimeError("scenario did not return both verified placement receipts")
+        if args.session_ownership and not {
+            "old_new_open", "old_cursor_to_replacement", "replacement_cursor_to_old",
+            "quorum_loss", "retained_after_quorum_loss",
+        } <= verification.keys():
+            raise RuntimeError("scenario did not return all session ownership and quorum receipts")
+        result.update(verification)
         result["status"] = "passed"
     except Exception as exc:
         result.update(status="failed", error=str(exc))

@@ -1,37 +1,15 @@
 //! Real SDK HTTP tests; no cloud credentials or remote endpoints accepted.
 mod common;
+#[path = "common/loopback_s3.rs"]
+mod loopback_s3;
 use checkpoint_object_store::{CheckpointStore, CreateCapability, Limits};
-use object_store::{
-    aws::{AmazonS3Builder, S3ConditionalPut},
-    path::Path,
-    ObjectStore, ObjectStoreExt, PutMode,
-};
+use object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode};
 use std::{sync::Arc, time::Duration};
 #[tokio::test]
 #[ignore = "requires disposable SeaweedFS endpoint and bucket"]
 async fn actual_s3_checkpoint_transport() {
-    let endpoint = std::env::var("VELAGRAPH_TEST_S3_ENDPOINT").expect("explicit test endpoint");
-    let port: u16 = endpoint
-        .strip_prefix("http://127.0.0.1:")
-        .expect("loopback HTTP only")
-        .parse()
-        .expect("numeric port only");
-    assert_ne!(port, 0);
-    let bucket = std::env::var("VELAGRAPH_TEST_S3_BUCKET").expect("explicit test bucket");
-    assert_eq!(bucket, "velagraph-ci");
-    let inner = Arc::new(
-        AmazonS3Builder::new()
-            .with_access_key_id("velagraph-ci-only")
-            .with_secret_access_key("velagraph-ci-only-secret")
-            .with_region("us-east-1")
-            .with_endpoint(endpoint.clone())
-            .with_bucket_name(bucket)
-            .with_allow_http(true)
-            .with_virtual_hosted_style_request(false)
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .build()
-            .unwrap(),
-    );
+    let (endpoint, backend) = loopback_s3::disposable();
+    let inner = Arc::new(backend);
     let key = Path::from("contract/create-race");
     let (a, b) = tokio::join!(
         inner.put_opts(&key, "a".into(), PutMode::Create.into()),

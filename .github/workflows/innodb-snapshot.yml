@@ -117,6 +117,7 @@ jobs:
           exe=$(jq -ser '[.[] | select(.target.name=="replicated_graph" and .executable!=null) | .executable] | if length==1 then .[0] else error("expected one test binary") end' "$RUNNER_TEMP/window-build.jsonl")
           cases=(
             managed_gateway::tests::cutover_tests::shared::archive_ack::archived_recovery_matches_uninterrupted_ingestion
+            managed_gateway::tests::cutover_tests::shared::archive_ack::storage_process_death_matches_uninterrupted_ingestion
             managed_gateway::tests::cutover_tests::shared::source_window::innodb_commit_before_route_publication
             managed_gateway::tests::cutover_tests::shared::source_window::writers::innodb_writers_resume_after_guarded_submit
           )

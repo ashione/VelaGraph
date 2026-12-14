@@ -1,6 +1,8 @@
 //! Isolated graph/v2 experiment with append-only creation and explicit mutations.
 //! No v1 API reads these records.
 //! Batches are shard-local; composing them is explicitly NOT a transaction.
+pub mod audit;
+
 use crate::graph::{codec, validate_edge, validate_label, validate_vertex};
 use crate::{
     Edge, KeyRange, ReadView, RequestId, ScanLimit, StorageNode, StorageNodeError, Value, Vertex,

@@ -247,7 +247,8 @@ pub(super) async fn run() -> Result<()> {
         }
     }
     let member = dir.join("member");
-    let source: Source = if member.try_exists()? {
+    let sealed_retry = member.try_exists()?;
+    let source: Source = if sealed_retry {
         metadata(&member.join("source.json"))?
     } else {
         if previous.as_ref().is_some_and(|p| p.tick == tick) {
@@ -274,32 +275,37 @@ pub(super) async fn run() -> Result<()> {
         CreateCapability::AtomicCreateVerified,
     )?;
     let roster = Roster::from([("member".to_owned(), vec![source.cut])]);
-    spool
-        .publish(&store, &id, &roster, async |receipt| {
-            if let Some(old) = &previous {
-                if old.tick == tick
-                    && (old.receipt.checkpoint_id != receipt.checkpoint_id
-                        || old.receipt.manifest_sha256 != receipt.manifest_sha256
-                        || old.build != build)
-                {
-                    return Err(checkpoint_object_store::Error::Integrity(
-                        "same tick has another receipt".into(),
-                    ));
-                }
+    let acknowledge = async |receipt: &checkpoint_object_store::Receipt| {
+        if let Some(old) = &previous {
+            if old.tick == tick
+                && (old.receipt.checkpoint_id != receipt.checkpoint_id
+                    || old.receipt.manifest_sha256 != receipt.manifest_sha256
+                    || old.build != build)
+            {
+                return Err(checkpoint_object_store::Error::Integrity(
+                    "same tick has another receipt".into(),
+                ));
             }
-            let release = Release {
-                tick,
-                build,
-                source,
-                receipt: receipt.clone(),
-            };
-            let tmp = root.join("current.tmp");
-            write_synced(&tmp, &serde_json::to_vec(&release)?)?;
-            fs::rename(tmp, &current)?;
-            File::open(&root)?.sync_all()?;
-            Ok(())
-        })
-        .await?;
+        }
+        let release = Release {
+            tick,
+            build,
+            source,
+            receipt: receipt.clone(),
+        };
+        let tmp = root.join("current.tmp");
+        write_synced(&tmp, &serde_json::to_vec(&release)?)?;
+        fs::rename(tmp, &current)?;
+        File::open(&root)?.sync_all()?;
+        Ok(())
+    };
+    if sealed_retry {
+        spool
+            .resume_publish(&store, &id, &roster, acknowledge)
+            .await?;
+    } else {
+        spool.publish(&store, &id, &roster, acknowledge).await?;
+    }
     println!("published {id}");
     if cfg.collect_serving_cache {
         if let Err(error) = cache::collect(&root) {

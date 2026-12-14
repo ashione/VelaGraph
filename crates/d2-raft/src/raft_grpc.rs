@@ -57,6 +57,30 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
         GrpcNetwork { target, channel }
     }
 }
+/// Source-specific relay addresses for physical network-fault fixtures.
+#[cfg(feature = "test-hooks")]
+pub(crate) struct FixtureGrpcNetworkFactory(
+    pub std::collections::BTreeMap<NodeId, std::net::SocketAddr>,
+);
+#[cfg(feature = "test-hooks")]
+impl RaftNetworkFactory<TypeConfig> for FixtureGrpcNetworkFactory {
+    type Network = GrpcNetwork;
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> GrpcNetwork {
+        // This changes only socket delivery, not voting membership or RPC IDs.
+        if let Some(relay) = self.0.get(&target) {
+            GrpcNetworkFactory
+                .new_client(
+                    target,
+                    &BasicNode {
+                        addr: relay.to_string(),
+                    },
+                )
+                .await
+        } else {
+            GrpcNetworkFactory.new_client(target, node).await
+        }
+    }
+}
 impl GrpcNetwork {
     fn client(&self) -> Result<RaftServiceClient<Channel>, Status> {
         Ok(RaftServiceClient::new(
