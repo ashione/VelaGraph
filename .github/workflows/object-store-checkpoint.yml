@@ -150,6 +150,8 @@ jobs:
         run: |
           set -o pipefail
           cases=(
+            managed_gateway::tests::projection::grpc_observe_batch_pins_cursor_version_and_ordered_rows
+            managed_gateway::tests::projection::release::point_follows_committed_release_and_local_replay_on_one_connection
             managed_gateway::tests::projection::grpc_reads_the_bound_restored_copy_at_its_own_applied_position
             managed_gateway::tests::cutover_tests::shared::shared_route_pins_complete_cross_shard_generations
             managed_gateway::tests::cutover_tests::shared::vector::joint_frontier_requires_both_source_partitions
@@ -174,6 +176,9 @@ jobs:
           case_name=managed_gateway::tests::projection::release::lease::leased_publication_survives_cutover_and_collection
           cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/publisher-lease.log"
           grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publisher-lease.log"
+          case_name=managed_gateway::tests::projection::release::lease::leased_batch_survives_cutover_and_collection
+          cargo test --locked -p replicated-graph --features projection-restore --lib "$case_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/publisher-batch-lease.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publisher-batch-lease.log"
           case_name=publication_guard::graph_service_serves_a_warm_bound_publisher_after_restart
           cargo test --locked -p replicated-graph --features projection-restore --test public_service_process "$case_name" -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/publisher-restart.log"
           grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/publisher-restart.log"
