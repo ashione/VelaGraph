@@ -161,15 +161,20 @@ def run(args, root, cluster, ingress, evidence):
             overlap.check(prepared["stage"] == "before_prepare" and
                           prepared["node"] == control["identity"]["node"], prepared)
             evidence["held_prepare"] = prepared
-            started = time.monotonic()
+            clock = evidence["clock"] = dict(held=time.monotonic())
+            evidence["held_sha256"] = f.sha256(gate / "held.json")
+            started = clock["cut"] = time.monotonic()
             evidence["cut"] = ingress.call(ingress.set_cut(all_links))
             overlap.check(sum(s["interrupted"] for s in evidence["cut"]["links"].values()) >= 2 and
                           all(s["active"] == 0 for s in evidence["cut"]["links"].values()),
                           "expected to interrupt two or more established Raft connections")
             overlap.check(not submitted.done(), "write ended before the network cut")
+            clock["blocked"] = time.monotonic()
             (gate / "release").touch()
             overlap.check(overlap.marker(gate / "released.json", process) == prepared,
                           "Prepare request changed at the gate")
+            clock["released"] = time.monotonic()
+            evidence["released_sha256"] = f.sha256(gate / "released.json")
             reads = {direction: callers.submit(overlap.http_outcome, f.open_query, old_addr, 8, query)
                      for direction, query in [("outgoing", f.OUTGOING), ("incoming", f.INCOMING)]}
             evidence["queries_during_cut"] = {n: req.result(timeout=7) for n, req in reads.items()}
@@ -193,7 +198,7 @@ def run(args, root, cluster, ingress, evidence):
         # Restore only links between the two survivors. The original process and
         # its graph RPC remain live; do not pick it from its stale serving file.
         evidence["heal_pair"] = ingress.call(ingress.set_cut(isolated(original)))
-        pair_start = time.monotonic()
+        pair_start = clock["pair"] = time.monotonic()
         replacement, status, pair_config = f.routes(cluster, original, control["term"])
         evidence["replacement"] = dict(name=replacement, status=status)
         with f.gateway(args.gateway, pair_config, root, "pair", "127.0.0.1:0") as pair_addr:
@@ -219,17 +224,20 @@ def run(args, root, cluster, ingress, evidence):
                           receipt["transaction_id"] == pending["transaction_id"] and
                           receipt["status"] == dict(type="committed", ordinal="9", visible=True), receipt)
             evidence["original_retry"] = receipt
-            overlap.check(f.post(pair_addr, "writes:submit", body) == receipt, "duplicate changed receipt")
+            evidence["duplicate_retry"] = f.post(pair_addr, "writes:submit", body)
+            overlap.check(evidence["duplicate_retry"] == receipt, "duplicate changed receipt")
             evidence["v9_pair"] = f.read_cut(pair_addr, 9, [10, 21])
 
             # Return the former leader and remove the replacement's Raft links.
             # A new successful barrier now needs a quorum on the restored pair.
+            clock.update(read=read_at, write=wrote_at, rotate=time.monotonic())
             evidence["rotate_cut"] = ingress.call(ingress.set_cut(all_links))
             evidence["rotate_pair"] = ingress.call(ingress.set_cut(isolated(replacement)))
             third, last, third_config = f.routes(cluster, replacement, status["term"])
             evidence["second_election"] = dict(name=third, status=last)
             with f.gateway(args.gateway, third_config, root, "restored", "127.0.0.1:0") as restored:
-                overlap.check(f.post(restored, "writes:submit", body) == receipt,
+                evidence["restored_retry"] = f.post(restored, "writes:submit", body)
+                overlap.check(evidence["restored_retry"] == receipt,
                               "recovered request identity/decision changed")
                 evidence["v9_restored"] = f.read_cut(restored, 9, [10, 21])
                 evidence["labels_restored"] = f.read_label_paths(restored, 8)
@@ -243,6 +251,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--member", type=Path, required=True)
     parser.add_argument("--gateway", type=Path, required=True)
+    parser.add_argument("--record-provenance", action="store_true",
+                        help="record Git checkout and Actions run for strict CI verification")
     args = parser.parse_args()
     args.member, args.gateway = args.member.resolve(), args.gateway.resolve()
     root = Path(tempfile.mkdtemp(prefix="fixed-network-cut-"))
@@ -251,6 +261,8 @@ def main():
                     member_sha256=f.sha256(args.member), gateway_sha256=f.sha256(args.gateway),
                     after_rotation={}, passed=False)
     try:
+        if args.record_provenance:
+            evidence.update(f.compose_provenance())
         with ExitStack() as stack:
             ingress = RaftLinks()
             stack.callback(ingress.close)

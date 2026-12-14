@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the two recorded single-host Compose acceptance runs without Docker."""
+"""Check two single-host Compose runs and optionally the native relay drill offline."""
 import argparse
 import json
 import math
@@ -234,6 +234,117 @@ def placement_retry(result):
     fixed_cut(result["current"], current, [10, *(r["edge"] for r in successes if r["version"] <= current)])
 
 
+def network_prepare(run, root, leader):
+    marker = run["held_prepare"]
+    txn, nonce = marker["transaction"], marker["nonce"]
+    require(type(nonce) is int and 0 < nonce < 2**64 and
+            type(txn) is list and len(txn) == 16 and any(txn) and
+            all(type(n) is int and 0 <= n <= 255 for n in txn) and
+            type(marker["node"]) is int and type(marker["shard"]) is int and
+            marker == dict(stage="before_prepare", shard=7, node=leader,
+                           nonce=nonce, transaction=txn), "invalid pre-forward Prepare identity")
+    for phase in ("held", "released"):
+        path = root / "prepare-witness" / f"{phase}.json"
+        raw = load(path)
+        require(json.dumps(raw, sort_keys=True) == json.dumps(marker, sort_keys=True)
+                and f.sha256(path) == run[f"{phase}_sha256"], f"{phase} Prepare witness differs")
+
+    external = "15" * 16
+    require(run["request"] == dict(external_id=external, mutation=f.edge(21)), "wrong original request")
+    pending = dict(type="write", external_id=external, transaction_id=bytes(txn).hex(),
+                   status=dict(type="pending"))
+    require(run["status_during_cut"] == run["status_before_retry"] == pending,
+            "Prepare does not match pending transaction")
+    committed = dict(pending, status=dict(type="committed", ordinal="9", visible=True))
+    for key in ("original_retry", "duplicate_retry", "restored_retry"):
+        require(run[key] == committed and run[key]["status"]["visible"] is True,
+                f"{key} did not recover the same visible decision")
+
+
+def network_elections(run):
+    voters = {name: node for name, shard, node in f.MEMBERS if shard == 7}
+    links = {f"{a}>{b}" for a in voters for b in voters if a != b}
+    leaders = []
+    term = 0
+    for phase in ("original", "replacement", "second_election"):
+        name, status = run[phase]["name"], run[phase]["status"]
+        ident = status["identity"]
+        require(name in voters and (not leaders or name != leaders[-1]) and
+                type(ident["node"]) is int and type(status["leader"]) is int and
+                type(status["term"]) is int and status["term"] > term and
+                status["voters"] == sorted(voters.values()) and status["sequence"] > 0 and
+                ident["group"] == ident["target"]["shard"] == 7 and
+                ident["node"] == status["leader"] == voters[name], f"invalid {phase} leader")
+        leaders.append(name)
+        term = status["term"]
+
+    for phase, isolated in (("cut", None), ("during_cut", None), ("heal_pair", leaders[0]),
+                            ("rotate_cut", None), ("rotate_pair", leaders[1])):
+        state = run[phase]
+        blocked = sorted(link for link in links if not isolated or isolated in link.split(">"))
+        require(state["blocked"] == blocked and set(state["links"]) == links and
+                all(state["links"][link]["active"] == 0 for link in blocked), f"invalid blocked links at {phase}")
+    for previous, current in (("heal_pair", "rotate_cut"), ("rotate_pair", "all_links_restored")):
+        pair = links - set(run[previous]["blocked"])
+        require(any(run[current]["links"][link]["connected"] > run[previous]["links"][link]["connected"]
+                    for link in pair), f"no reconnection after {previous}")
+    require(sum(v["interrupted"] for v in run["cut"]["links"].values()) >= 2 and
+            sum(v["rejected"] for v in run["during_cut"]["links"].values()) > 0 and
+            run["all_links_restored"]["blocked"] == [], "missing link interruption or restoration")
+    for stage in (run, run["after_rotation"]):
+        for name, group in (("meta", 9), ("other", 8)):
+            seen = stage["unaffected_quorums"][name]
+            require(seen["identity"]["group"] == group and seen["identity"]["node"] == seen["leader"] == 1
+                    and seen["voters"] == [1] and seen["sequence"] > 0, f"missing {name} quorum")
+    processes = run["processes"]
+    require(set(processes) == {name for name, _, _ in f.MEMBERS} and
+            len(set(processes.values())) == 5 and all(type(p) is int and p > 0 for p in processes.values())
+            and run["after_rotation"]["processes"] == processes, "network cut changed processes")
+    return voters[leaders[0]], leaders
+
+
+def network_cut(root, revision, tree, actions_run, member_sha, gateway_sha):
+    path = only(root, "fixed-network-cut-*/network-cut.json")
+    run = load(path)
+    verify_build([run], revision, tree, actions_run, member_sha, gateway_sha)
+    require(run["environment"] == "single-host loopback directed Raft relay cut" and
+            run["passed"] is True and "failure" not in run, "incomplete native network cut")
+    leader, leaders = network_elections(run)
+    network_prepare(run, path.parent, leader)
+    clock = run["clock"]
+    times = [clock[k] for k in ("held", "cut", "blocked", "released", "pair", "rotate")]
+    require(all(type(t) in (int, float) and math.isfinite(t) for t in times) and
+            all(a < b for a, b in zip(times, times[1:])), "invalid Prepare/cut order")
+    for operation in ("read", "write"):
+        at = clock[operation]
+        require(clock["pair"] < at < clock["rotate"] and at - clock["pair"] <= 30,
+                f"invalid pair recovery time for {operation}")
+        for origin in ("cut", "pair"):
+            require(math.isclose(at - clock[origin], run["timing_seconds"][f"{origin}_to_{operation}"],
+                                 rel_tol=0, abs_tol=1e-6), "network cut clock mismatch")
+
+    rejected = run["queries_during_cut"]
+    require(set(rejected) == {"outgoing", "incoming"}, "missing partitioned query")
+    for response in [*rejected.values(), run["old_route_after_election"]]:
+        require(set(response) == {"http", "error"} and error_only(response["http"], response["error"]),
+                "network cut leaked a query result")
+    require(run["write_during_cut"] in [
+        dict(http=503, error=dict(api="velagraph.http.preview1", error=dict(code=code)))
+        for code in ("outcome_unknown", "rejected_outcome_uncertain")], "unexpected cut write")
+    for key, version, ids in (("v8_before", 8, [10]), ("v8_after_election", 8, [10]),
+                               ("v9_pair", 9, [10, 21]), ("v9_restored", 9, [10, 21]),
+                               ("v10", 10, [10, 21, 22])):
+        fixed_cut(run[key], version, ids)
+    before, pair, restored = (run[k]["incarnation"] for k in ("v8_before", "v9_pair", "v9_restored"))
+    require(len({before, pair, restored}) == 3 and run["v8_after_election"]["incarnation"] == pair and
+            run["v10"]["incarnation"] == restored, "network cut gateway mismatch")
+    label_paths(dict(before=run["labels_before"], after=run["labels_restored"]), before, restored)
+    return dict(environment=run["environment"], leaders=leaders,
+                ordinal=run["restored_retry"]["status"]["ordinal"],
+                pair_to_read=run["timing_seconds"]["pair_to_read"],
+                pair_to_write=run["timing_seconds"]["pair_to_write"])
+
+
 def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run=None,
            member_sha=None, gateway_sha=None):
     fixed = only(root, "velagraph-fixed-compose-*/result.json")
@@ -304,13 +415,21 @@ def main():
     parser.add_argument("--actions-run", nargs=2, metavar=("RUN_ID", "ATTEMPT"))
     parser.add_argument("--member-sha256", help="digest of the fixture executable selected by Cargo")
     parser.add_argument("--gateway-sha256", help="digest of the graph-service executable")
+    parser.add_argument("--require-network-cut", action="store_true",
+                        help="also require the native link-cut drill from this exact build and run")
     parser.add_argument("--allow-legacy-overlap", action="store_true",
                         help="allow older archives without a revision field in overlap.json")
     args = parser.parse_args()
     try:
-        print(json.dumps(verify(args.root, args.revision, allow_legacy_overlap=args.allow_legacy_overlap,
-                                tree=args.tree, actions_run=args.actions_run, member_sha=args.member_sha256,
-                                gateway_sha=args.gateway_sha256)))
+        if args.require_network_cut and args.allow_legacy_overlap:
+            raise ValueError("network cut requires strict build provenance")
+        summary = verify(args.root, args.revision, allow_legacy_overlap=args.allow_legacy_overlap,
+                         tree=args.tree, actions_run=args.actions_run, member_sha=args.member_sha256,
+                         gateway_sha=args.gateway_sha256)
+        if args.require_network_cut:
+            summary["network_cut"] = network_cut(args.root, args.revision, args.tree, args.actions_run,
+                                                 args.member_sha256, args.gateway_sha256)
+        print(json.dumps(summary))
     except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, OverflowError) as exc:
         parser.exit(1, f"Invalid Compose evidence: {exc}\n")
 

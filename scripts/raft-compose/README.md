@@ -155,8 +155,19 @@ python3 scripts/raft-compose/verify_hosted_evidence.py /path/to/extracted-artifa
 Supply the expected checkout, tree, Actions run/attempt and independent binary
 digests from the build. CI hashes the Cargo-selected test executable and the
 graph-service binary before running either Compose fixture. The validator runs
-in the existing Linux Test job after both drivers succeed. A failure still
-reaches the diagnostic artifact upload.
+in the Linux Test job after the two Compose runs and the native relay drill.
+A failure still reaches the diagnostic artifact upload.
+
+The command above retains the two-run contract. Append `--require-network-cut`
+to reproduce the CI gate. CI runs `fixed_network_cut.py --record-provenance`
+with the same binaries. The extra check requires the same Git checkout, tree,
+run and attempt, plus one native report and its raw held/released markers.
+Old reports without this provenance cannot pass the extra check. The marker
+records a Prepare request **before forwarding**, not a participant decision.
+The runner checks the order of its observations, both leader changes, the
+pending transaction, original and repeated visible V9 receipts and exact
+V8–V10 reads. These consistency checks assume a trusted producer and artifact.
+They do not authenticate an independently rewritten bundle or prove multi-host execution.
 
 The verifier checks that the two runs used separate containers and the same
 binaries, checks raw V8 inventories and HTTP results, and cross-checks the
