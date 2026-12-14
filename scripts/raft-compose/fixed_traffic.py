@@ -25,21 +25,29 @@ def check_page(reply, query, expected, version):
 
 
 def query_page(address, query, expected, version):
+    open_start = time.monotonic_ns()
     try:
         reply = f.open_query(address, version, query)
     except HTTPError as error:
         with error:
             body = json.load(error)
+        open_finish = time.monotonic_ns()
         code = body.get("error", {}).get("code")
         if ((error.code, code) not in QUERY_ERRORS
                 or body != {"api": "velagraph.http.preview1", "error": {"code": code}}):
             raise RuntimeError(f"unexpected loaded query response: HTTP {error.code} {body}") from error
-        return dict(http=error.code, error=body)
+        return dict(http=error.code, error=body, open_start_ns=open_start, open_finish_ns=open_finish)
+    # Record the decoded response boundary. Validation and close are outside the open interval.
+    open_finish = time.monotonic_ns()
     session = check_page(reply, query, expected, version)
     # A close failure is not an open failure. Propagate it instead of counting it
     # as evidence that the query was correctly rejected.
+    close_start = time.monotonic_ns()
     f.post(address, "queries:close", dict(session=session))
-    return dict(http=200, incarnation=session["incarnation"], page=reply["page"])
+    close_finish = time.monotonic_ns()
+    return dict(http=200, incarnation=session["incarnation"], page=reply["page"],
+                open_start_ns=open_start, open_finish_ns=open_finish,
+                close_start_ns=close_start, close_finish_ns=close_finish)
 
 
 class ReadTraffic:

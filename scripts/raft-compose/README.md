@@ -373,6 +373,36 @@ The unaffected coordinator and shard 8 must each advance a quorum observation
 sampled after the rejected requests. The options do not change service routing,
 membership or readiness behavior.
 
+### Run both optional overlap checks in Actions
+
+The upstream PR from `v003/442-open-window-compose` to `main` runs
+both variants in the Linux Test job. Other PRs, forks and main pushes skip
+these steps. On main, select **CI → Run workflow → overlap_variants** to
+opt in manually. The manual run uses a separate concurrency group.
+The job reuses its Cargo-selected member, gateway and pinned image.
+It runs `--read-traffic` and then `--retained-page` on separate five-container
+fixtures, with separate temporary roots. No additional Rust build is required.
+
+Download the separate `fixed-variants-RUN-ATTEMPT-SHA` artifact. From the same
+checkout verify the extracted directory with the independent inputs printed
+in the Test log (also check the run, attempt and checkout against Actions).
+
+```bash
+python3 scripts/raft-compose/verify_optional_overlap.py "$DIR" --revision "$SHA" \
+  --tree "$(git rev-parse "${SHA}^{tree}")" --actions-run "$RUN" "$ATTEMPT" \
+  --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA" \
+  --image-id "$IMAGE_ID"
+```
+
+The verifier requires a successful loaded read in each direction overlapping
+the original-ID retry, rejects 429 and partial rows, and checks retained V8
+pages against the original owner and distinct V9 pages. Both runs must meet
+the 30-second read and write limits and reject a fresh minority query. Missing
+or ambiguous evidence fails verification. A diagnostic upload alone is
+insufficient. This tests a single prepared write with explicit gateway
+rebinding per run. Continuous writes, automatic routing and physical host
+isolation remain outside this check.
+
 ### Keep pinned pages during the overlapping election
 
 Add `--retained-page` to the overlap command to keep two V8 cursors on a
@@ -402,9 +432,16 @@ storage groups. This respects the per-gateway two-query execution limit.
 HTTP 429 is not a qualifying failover or quorum-loss response. Both V8 directions and the original
 write receipt must recover within 30 seconds from kill dispatch. After the
 required group loses quorum, fresh V8 opens again must fail without rows.
-`overlap.json` stores each read's route, phase, start/end, and exact page or
-error, plus the write retry interval. This is a correctness drill, not a
-throughput benchmark, automatic route discovery, or physical-host qualification.
+`overlap.json` stores the route, phase, exact page or error and monotonic
+timestamps. Each worker's `start_ns` to `finish_ns` spans the full attempt.
+Only `open_start_ns` to `open_finish_ns` (client call through decoded response)
+counts for overlap with the write retry. Each direction must have a successful
+open with positive overlap. The first validated response in each direction
+sets `first_ms` relative to kill dispatch. Successful reads record cleanup
+separately in `close_start_ns` and `close_finish_ns`. The full attempt still
+has to meet the original recovery limit. Missing intervals cannot qualify
+older recordings. These timings describe client calls on one host and do
+not establish simultaneous server execution or a throughput guarantee.
 
 Use `--native --late-replies` for a separate loopback-only check of delayed
 reply ordering. The test waits for a higher-term data-shard leader and uses an
