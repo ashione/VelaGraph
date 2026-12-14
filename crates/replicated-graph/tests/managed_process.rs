@@ -40,6 +40,8 @@ use velagraph::{
 // Share only fixture helpers, never another target's acceptance tests.
 include!("support/managed_process_fixture.rs");
 
+#[path = "support/adjacency_audit.rs"]
+mod adjacency_audit;
 #[path = "support/compose_fixed_member.rs"]
 mod compose_fixed;
 
