@@ -47,52 +47,81 @@ struct Cluster {
     _processes: Vec<Process>,
     _dirs: Vec<tempfile::TempDir>,
 }
+// The caller's existing startup deadline covers both reports and election.
+async fn bound_pairs(
+    processes: &mut [Process],
+    dirs: &[tempfile::TempDir],
+    stage: &str,
+) -> anyhow::Result<Vec<[SocketAddr; 2]>> {
+    let mut pairs = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let path = dir.path().join(stage);
+        let bytes = loop {
+            for (index, process) in processes.iter_mut().enumerate() {
+                if let Some(status) = process.0.try_wait()? {
+                    anyhow::bail!("node {} exited {status} waiting for {stage}", index + 1);
+                }
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => break bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    sleep(Duration::from_millis(30)).await
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let (pid, id, pair): (u32, u64, [SocketAddr; 2]) = serde_json::from_slice(&bytes)?;
+        ensure!(
+            pid == processes[i].0.id() && id == (i + 1) as u64,
+            "wrong child for {stage}"
+        );
+        for addr in pair {
+            ensure!(
+                addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0,
+                "invalid {stage} endpoint"
+            );
+            // A reported port must still be held, including before bootstrap.
+            ensure!(
+                matches!(std::net::TcpListener::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse),
+                "unreserved {stage} endpoint {addr}"
+            );
+        }
+        pairs.push(pair);
+    }
+    Ok(pairs)
+}
+
 impl Cluster {
     async fn start(scenario: &'static str) -> anyhow::Result<Self> {
-        let mut reserved = Vec::new();
-        for _ in 0..12 {
-            reserved.push(TcpListener::bind("127.0.0.1:0").await?);
-        }
-        let addresses = reserved
-            .iter()
-            .map(|l| l.local_addr())
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let members = (0..3)
-            .map(|i| format!("{}={}", i + 1, addresses[4 * i]))
-            .collect::<Vec<_>>()
-            .join(",");
         let dirs = (0..3)
             .map(|_| tempfile::tempdir())
             .collect::<std::io::Result<Vec<_>>>()?;
-        drop(reserved);
         let mut processes = Vec::new();
-        for i in 0..3 {
+        for (i, dir) in dirs.iter().enumerate() {
             let mut command = typed_graph_node::command();
             command
                 .env(typed_graph_node::SCENARIO_ENV, scenario)
                 .env("TOKIO_WORKER_THREADS", "2")
                 .args([
                     "--allow-insecure-development",
+                    "--report-bound",
                     "--id",
                     &(i + 1).to_string(),
                     "--raft",
-                    &addresses[4 * i].to_string(),
+                    "127.0.0.1:0",
                     "--control",
-                    &addresses[4 * i + 1].to_string(),
+                    "127.0.0.1:0",
                     "--graph",
-                    &addresses[4 * i + 2].to_string(),
+                    "127.0.0.1:0",
                     "--grpc-snapshot",
-                    &addresses[4 * i + 3].to_string(),
+                    "127.0.0.1:0",
                     "--shard",
                     "7",
                     "--epoch",
                     "3",
                     "--data-dir",
-                    dirs[i].path().to_str().context("data path")?,
+                    dir.path().to_str().context("data path")?,
                 ]);
-            if i == 0 {
-                command.args(["--bootstrap", &members]);
-            }
             processes.push(Process(
                 command
                     .stdout(Stdio::null())
@@ -110,7 +139,37 @@ impl Cluster {
                 )
             );
         }
-        let leader = timeout(Duration::from_secs(35), async {
+        let (addresses, leader) = timeout(Duration::from_secs(35), async {
+            let peers = bound_pairs(&mut processes, &dirs, "peer.json").await?;
+            let members = peers
+                .iter()
+                .enumerate()
+                .map(|(i, pair)| ((i + 1) as u64, pair[0].to_string()))
+                .collect();
+            let reply = send_control(
+                &peers[0][1].to_string(),
+                ControlRequest::Initialize { members },
+            )
+            .await?;
+            ensure!(
+                matches!(reply, ControlResponse::Ack),
+                "unexpected bootstrap reply: {reply:?}"
+            );
+            // Graph listeners start only after the group commits activation.
+            let graphs = bound_pairs(&mut processes, &dirs, "graph.json").await?;
+            let mut addresses = Vec::with_capacity(12);
+            for (peer, graph) in peers.into_iter().zip(graphs) {
+                addresses.extend(peer);
+                addresses.extend(graph);
+            }
+            ensure!(
+                addresses
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == 12,
+                "expected twelve distinct endpoints"
+            );
             loop {
                 for i in 0..3 {
                     if let Ok(ControlResponse::Status(s)) =
@@ -130,7 +189,7 @@ impl Cluster {
                             .await
                             .is_ok()
                         {
-                            return i;
+                            return anyhow::Ok((addresses, i));
                         }
                     }
                 }
@@ -138,7 +197,7 @@ impl Cluster {
             }
         })
         .await
-        .context("three-process leader readiness")?;
+        .context("three-process leader readiness")??;
         Ok(Self {
             addresses,
             leader,

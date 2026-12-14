@@ -154,8 +154,11 @@ only touched index shards and adjacency chunks. Gremlin uses the existing execut
 
 This API does not replace `GraphEngine`, temporal assertions or managed storage.
 Memory commits are not individually durable. A separate versioned local checkpoint
-supports model recovery, but the caller still owns source identity, replayability,
-reader lifetimes and aggregate memory policy. See the [design and limits](docs/INCREMENTAL_MEMORY_GRAPH.md).
+supports model recovery. An independently retained checkpoint receipt can verify
+the exact file and local version before a private restore. An optional local
+`CURRENT` selector can publish complete immutable checkpoints without
+replacing pinned releases. It does not persist incremental writes or reconcile
+source cuts. See the [design and limits](docs/INCREMENTAL_MEMORY_GRAPH.md).
 
 ```sh
 cargo run --release --locked -p velagraph --example incremental_memory
@@ -163,8 +166,11 @@ cargo run --release --locked -p velagraph --example incremental_publication
 ```
 
 COW prepares changed index shards outside the reader publication lock and releases
-retired data after unlocking. Its version budget includes the candidate construction
-peak. Checkpoint publication prevents older or conflicting snapshots from replacing
+retired data after unlocking. A caller can activate a separately validated full
+snapshot with a token check so in-flight reads keep their prior version. This
+local swap does not certify the source cut or make it durable. The version budget
+includes the candidate construction peak. Checkpoint publication prevents older
+or conflicting snapshots from replacing
 an existing target and coordinates through a persistent directory lock sidecar.
 The `incremental_publication` example measures version acquisition during writes.
 
@@ -285,10 +291,14 @@ at the requested version. See the
 
 For local ordered projections, one builder can export a frozen input and its
 source positions as a physical checkpoint. Replicas restore their own writable
-copies and resume reads after catching up with the retained log. An admitted
+copies and resume reads after catching up with the retained log. Multiple physical
+databases can be restored as one projection set into a fresh directory; retrying
+an already occupied destination does not contact the object store. An admitted
 replica can report the applied source position and read a row once that
 position is queryable for its partition. See the
-[projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md).
+[projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md). With `projection-sets`, a completed
+offline restore can be checked against its original receipt without downloading
+the database chunks again. This does not admit the replica for reads.
 
 ## What is next?
 

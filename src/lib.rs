@@ -61,9 +61,10 @@ pub mod query_profile;
 /// Experimental bounded incremental memory graph types. Existing disk-backed
 /// engines and temporal APIs retain their separate contracts.
 pub use graph::incremental::{
-    IncrementalCommitStats, IncrementalGraph, IncrementalLimits, IncrementalMemoryError,
-    IncrementalMode, IncrementalMutation, IncrementalQueryLimits, IncrementalReadView,
-    IncrementalToken, IncrementalTransaction,
+    IncrementalCheckpointReceipt, IncrementalCheckpointRelease, IncrementalCommitStats,
+    IncrementalGraph, IncrementalLimits, IncrementalMemoryError, IncrementalMode,
+    IncrementalMutation, IncrementalQueryLimits, IncrementalReadView, IncrementalToken,
+    IncrementalTransaction,
 };
 
 /// Experimental durable ordered projections with independent publication histories.

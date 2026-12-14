@@ -672,7 +672,7 @@ pub struct ReadVoters {
 pub struct Value {
     #[prost(
         oneof = "value::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
     )]
     pub kind: ::core::option::Option<value::Kind>,
 }
@@ -715,6 +715,8 @@ pub mod value {
         Snapshot(super::SnapshotWithProof),
         #[prost(message, tag = "17")]
         ReadVoters(super::ReadVoters),
+        #[prost(message, tag = "18")]
+        ReplicaSample(super::ReplicaSample),
     }
 }
 #[allow(clippy::all)]
@@ -846,7 +848,7 @@ pub struct Read {
 pub struct Operation {
     #[prost(
         oneof = "operation::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
     )]
     pub kind: ::core::option::Option<operation::Kind>,
 }
@@ -893,7 +895,21 @@ pub mod operation {
         Read(super::Read),
         #[prost(message, tag = "19")]
         ReadVoters(super::Target),
+        #[prost(message, tag = "20")]
+        ObserveReplica(super::Target),
     }
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReplicaSample {
+    #[prost(uint64, optional, tag = "1")]
+    pub term: ::core::option::Option<u64>,
+    #[prost(enumeration = "ObservedRole", tag = "2")]
+    pub role: i32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub incarnation: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, optional, tag = "4")]
+    pub applied_prefix: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -1038,6 +1054,46 @@ impl Role {
             "ROLE_UNSPECIFIED" => Some(Self::Unspecified),
             "COORDINATOR" => Some(Self::Coordinator),
             "PARTICIPANT" => Some(Self::Participant),
+            _ => None,
+        }
+    }
+}
+/// A local observation only; no field here certifies a quorum or a read.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ObservedRole {
+    Unspecified = 0,
+    Learner = 1,
+    Follower = 2,
+    Candidate = 3,
+    Leader = 4,
+    Shutdown = 5,
+}
+impl ObservedRole {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "OBSERVED_ROLE_UNSPECIFIED",
+            Self::Learner => "OBSERVED_ROLE_LEARNER",
+            Self::Follower => "OBSERVED_ROLE_FOLLOWER",
+            Self::Candidate => "OBSERVED_ROLE_CANDIDATE",
+            Self::Leader => "OBSERVED_ROLE_LEADER",
+            Self::Shutdown => "OBSERVED_ROLE_SHUTDOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OBSERVED_ROLE_UNSPECIFIED" => Some(Self::Unspecified),
+            "OBSERVED_ROLE_LEARNER" => Some(Self::Learner),
+            "OBSERVED_ROLE_FOLLOWER" => Some(Self::Follower),
+            "OBSERVED_ROLE_CANDIDATE" => Some(Self::Candidate),
+            "OBSERVED_ROLE_LEADER" => Some(Self::Leader),
+            "OBSERVED_ROLE_SHUTDOWN" => Some(Self::Shutdown),
             _ => None,
         }
     }

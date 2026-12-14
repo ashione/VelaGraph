@@ -40,7 +40,9 @@ impl Worker {
         fs::write(
             &input,
             serde_json::to_vec(
-                &json!({"cut":cut,"rows":[{"id":0,"entries":[{"id":value,"from":0,"to":10}]}]}),
+                &json!({"cut":cut,"rows":[{"id":0,"entries":[{"id":value,"from":0,"to":10}]},
+                    {"id":1,"entries":[{"id":value+1,"from":0,"to":10}]},
+                    {"id":2,"entries":[{"id":value+2,"from":10,"to":20}]}]}),
             )?,
         )?;
         fs::write(
@@ -108,6 +110,16 @@ fn reason(s: tonic::Status, expected: wire::error_detail::Reason) -> anyhow::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires VELAGRAPH_PROJECTION_REBUILD pointing at the real publisher binary"]
 async fn leased_publication_survives_cutover_and_collection() -> anyhow::Result<()> {
+    exercise_leased_cutover(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires VELAGRAPH_PROJECTION_REBUILD pointing at the real publisher binary"]
+async fn leased_batch_survives_cutover_and_collection() -> anyhow::Result<()> {
+    exercise_leased_cutover(true).await
+}
+
+async fn exercise_leased_cutover(batch_mode: bool) -> anyhow::Result<()> {
     use wire::error_detail::Reason::{IdentityMismatch, QueryUnavailable};
     let _gate = TEST_GATE.lock().await;
     let temp = tempfile::tempdir()?;
@@ -210,6 +222,15 @@ async fn leased_publication_survives_cutover_and_collection() -> anyhow::Result<
         client.observe_point(request(&old, 41)).await.unwrap_err(),
         QueryUnavailable,
     )?;
+    if batch_mode {
+        reason(
+            client
+                .observe_batch(batch(&old, 41, &[0, 1]))
+                .await
+                .unwrap_err(),
+            QueryUnavailable,
+        )?;
+    }
     fs::rename(worker.db(100), impostor.db(100))?;
     fs::rename(&original, worker.db(100))?;
     let (entered, wait) = tokio::sync::oneshot::channel();
@@ -219,8 +240,38 @@ async fn leased_publication_survives_cutover_and_collection() -> anyhow::Result<
         barrier.recv_timeout(Duration::from_secs(15)).unwrap();
     }));
     let mut prior = client.clone();
-    let old_req = request(&old, 41);
-    let pending = tokio::spawn(async move { prior.observe_point(old_req).await });
+    let old_target = old.clone();
+    let pending = tokio::spawn(async move {
+        if batch_mode {
+            let r = prior
+                .observe_batch(batch(&old_target, 41, &[0, 1, 99, 2, 0]))
+                .await?
+                .into_inner();
+            let rows = ready_rows(r, &old_target, 41, 1);
+            assert_eq!(
+                rows,
+                [
+                    Some(vec![101]),
+                    Some(vec![102]),
+                    None,
+                    Some(vec![]),
+                    Some(vec![101])
+                ]
+            );
+            eprintln!("old pinned batch G3 offset=41/V1 rows={rows:?}");
+        } else {
+            check(
+                prior
+                    .observe_point(request(&old_target, 41))
+                    .await?
+                    .into_inner(),
+                &old_target,
+                41,
+                101,
+            );
+        }
+        Ok::<(), tonic::Status>(())
+    });
     tokio::time::timeout(Duration::from_secs(8), wait).await??;
     let (new, r2) = worker.publish(110, 4, 44, 202)?;
     assert!(worker.db(100).join("CURRENT").is_file());
@@ -236,9 +287,44 @@ async fn leased_publication_survives_cutover_and_collection() -> anyhow::Result<
         44,
         202,
     );
+    if batch_mode {
+        let r = client
+            .observe_batch(batch(&new, 44, &[0, 2, 99, 1, 0]))
+            .await?
+            .into_inner();
+        let rows = ready_rows(r, &new, 44, 1);
+        assert_eq!(
+            rows,
+            [
+                Some(vec![202]),
+                Some(vec![]),
+                None,
+                Some(vec![203]),
+                Some(vec![202])
+            ]
+        );
+        eprintln!("new batch G4 offset=44/V1 rows={rows:?}, old RPC still pinned");
+        assert!(!pending.is_finished());
+        reason(
+            client
+                .observe_batch(batch(&old, 41, &[0, 1]))
+                .await
+                .unwrap_err(),
+            IdentityMismatch,
+        )?;
+        let mut wrong_source = new.clone();
+        wrong_source.partition.source = [0; 16];
+        reason(
+            client
+                .observe_batch(batch(&wrong_source, 44, &[1, 0]))
+                .await
+                .unwrap_err(),
+            IdentityMismatch,
+        )?;
+    }
     assert!(worker.tick(111)?.contains("retained tick-100"));
     resume.send(())?;
-    check(pending.await??.into_inner(), &old, 41, 101);
+    pending.await??;
     assert!(worker.tick(112)?.contains("collected tick-100"));
     assert!(!worker.db(100).exists());
     reason(

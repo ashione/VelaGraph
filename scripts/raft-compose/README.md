@@ -87,6 +87,17 @@ Certified fixed-V reads and recovery under sustained write load
 remain in [#442](https://github.com/ashione/VelaGraph/issues/442).
 The physical-host drill is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
 
+### Two gateways while a shard elects a new leader
+
+Run this separate single-host check with the matching host binaries:
+`python3 scripts/raft-compose/fixed_two_gateways.py --member MANAGED_PROCESS --gateway GRAPH_SERVICE`.
+Both gateways are live while the first retains the stopped leader's configured
+route and the second uses an independently observed replacement. A new request
+through the stale route fails explicitly, and both services reject the other
+owner's continuation. After another write, the second gateway still returns
+its own original fixed page. This does not demonstrate automatic discovery,
+session transfer, load balancing, or physical-host failover.
+
 ### Reopen a fixed managed version after container failover
 
 The separate fixed-read driver uses the same five-service Compose topology.
@@ -131,6 +142,41 @@ The native driver releases its temporary database directories on exit.
 The Linux CI job starts a fresh five-container cluster for this case after the
 fixed-read placement check. The same run artifact retains `overlap.json` and
 the two proxies’ held and released witness records alongside the placement results.
+
+Validate a freshly extracted Actions evidence archive without rebuilding or running
+Docker:
+
+```sh
+python3 scripts/raft-compose/verify_hosted_evidence.py /path/to/extracted-artifact \
+  --revision "$checkout" --tree "$tree" --actions-run "$run_id" "$attempt" \
+  --member-sha256 "$member_digest" --gateway-sha256 "$gateway_digest"
+```
+
+Supply the expected checkout, tree, Actions run/attempt and independent binary
+digests from the build. CI hashes the Cargo-selected test executable and the
+graph-service binary before running either Compose fixture. The validator runs
+in the Linux Test job after the two Compose runs and the native relay drill.
+A failure still reaches the diagnostic artifact upload.
+
+The command above retains the two-run contract. Append `--require-network-cut`
+to reproduce the CI gate. CI runs `fixed_network_cut.py --record-provenance`
+with the same binaries. The extra check requires the same Git checkout, tree,
+run and attempt, plus one native report and its raw held/released markers.
+Old reports without this provenance cannot pass the extra check. The marker
+records a Prepare request **before forwarding**, not a participant decision.
+The runner checks the order of its observations, both leader changes, the
+pending transaction, original and repeated visible V9 receipts and exact
+V8–V10 reads. These consistency checks assume a trusted producer and artifact.
+They do not authenticate an independently rewritten bundle or prove multi-host execution.
+
+The verifier checks that the two runs used separate containers and the same
+binaries, checks raw V8 inventories and HTTP results, and cross-checks the
+held/released RPC witnesses and the original visible write receipt. The CI job
+runs it before uploading. Keep the Actions run, attempt and SHA-256 with any
+archived copy; the verifier checks content, not who produced it. Pre-revision
+overlap records can only be inspected with `--revision FULL_SHA --allow-legacy-overlap`
+and a separately verified Actions ZIP digest. This reports content-only validation.
+Neither this check nor the underlying Compose runs are multi-machine evidence.
 
 For a separately provisioned test fixture, supply its endpoints and lifecycle
 controller using the [external fixture instructions](external-fixed.md).
@@ -185,8 +231,193 @@ the two edge-10 records while preserving the key count on each shard.
 The eight seed receipts must advance from V1 through V8. The result records
 the fault-to-visible-ack time for the writer's interrupted request ID separately
 from the fault-to-fixed-read and fault-to-final-verification times.
-The external fixture runner continues to record its configured endpoint and
-lifecycle evidence separately.
+The [external fixture runner](external-fixed.md) can opt in to independent
+placement probes before and after failover at the same certified version.
+With `--session-ownership`, the same fixture checks both gateway owners and
+reads a retained cursor after a new query loses quorum. This mode does not
+replace the default same-ID write-retry regression. The runner records fixture
+routes and lifecycle evidence, not physical host placement.
+
+### Exercise the structured Go client during fixed-version failover
+
+Build the native `managed_process` test and `graph-service` using the commands
+above. From the repository root, with their absolute paths in `MEMBER` and
+`GATEWAY`, run:
+
+```sh
+probe_dir=$(mktemp -d)
+(cd sdk/go && go build -mod=readonly -o "$probe_dir/go-fixed" ./internal/fixedfailover)
+python3 scripts/raft-compose/go_fixed.py --member "$MEMBER" --gateway "$GATEWAY" --go-client "$probe_dir/go-fixed"
+```
+
+This starts five loopback Raft processes and runs the existing fixed-read
+election and same-ID write recovery scenario. During the original route, after
+explicit gateway rebinding, and after losing the required quorum, the probe
+calls the public Go SDK's structured GraphService.Execute at exact V8. It
+compares the qualified vertices, source-owned edges, row order and multiplicity
+of outgoing and incoming paths for the fixture's matching and distractor labels.
+The minority phase requires an identified RPC error and no query response.
+The evidence directory contains one Go JSONL file per phase and the original
+scenario receipts. Physical host placement and automatic routing are outside
+this fixture.
+
+Add `--mixed-links` to the native Go command to check the later, mixed-scope
+commit. The first leader exits as usual. Before and after a second voter is
+suspended, the Go SDK executes `At(V).V(8,1).Out("links").Path()` twice at
+the exact commit that created edge 12. Healthy results contain local edge 11
+then cross-shard edge 12. During loss of quorum a separate certified shard-8
+inventory must still yield the local path from its vertex, owned edge, and
+matching forward/reverse index keys. Both full Go calls must return no response
+and a typed error matching the precise outbound nonce and binding. Resuming the
+same voter and explicitly binding a new gateway to the elected leader must
+restore both paths at the same version. See `go-mixed-*.jsonl` for Go RPC times,
+`mixed-local-shard8.json` for the live storage proof, and `result.json` for the
+separately timed HTTP check, original write retry and quorum samples. This is
+one host with synthetic data.
+
+### Native recovery of a lost quorum
+
+Build the existing member test target and HTTP gateway from the same checkout:
+
+```sh
+cargo test --locked -j1 -p replicated-graph --test managed_process --no-run
+cargo build --locked -j1 -p replicated-graph --bin graph-service
+python3 scripts/raft-compose/quorum_return.py --member /path/to/managed_process-test-executable --gateway target/debug/graph-service --output /tmp/quorum-return-round1
+```
+
+Choose a fresh output directory per run. The drill stops both followers of
+the required three-voter shard, checks fresh full queries fail without rows
+and reads the other shard alone through its certified participant RPC. It
+then starts just one stopped voter with the same database directories, node
+ID and endpoints. It requires advancing applied logs on the two live voters,
+unchanged membership, exact HTTP reads in both directions, the same visible
+write receipt on retry and a subsequent new write. The JSON records whether
+the original gateway served the recovery or a gateway was explicitly rebound.
+Recovery time starts at the restart call and ends after checking the pinned
+V8 paths. This native loopback drill has no multi-host or timing SLA.
+
+### Keep nodes alive while cutting Raft links
+
+On the same Linux host, use the already-built `managed_process` test binary and
+the real public HTTP gateway:
+
+```sh
+python3 scripts/raft-compose/fixed_network_cut.py --member "$MEMBER" --gateway "$GATEWAY"
+```
+
+Each ordered pair of shard 7 voters gets its own loopback relay to the typed
+Raft gRPC listener. The test-only transport changes socket delivery, not the
+Raft roster, peer identities, or graph RPC. Initially all six links are enabled.
+A typed witness holds the actual shard 7 Prepare request before forwarding
+it. The driver then closes existing streams and refuses new connects while
+all nodes, the original gateway, and the graph RPC handler remain alive.
+Both new V8 reads fail without a successful page. The released write
+returns an uncertain outcome, and a status request proves its originally
+admitted identity is still pending. The unaffected data group and
+coordinator each advance their quorum probe.
+
+Only the links between the two other voters are restored first. After a
+higher-term election and explicit route rebind, confirm the same pending
+transaction. Paired V8 reads and a retry with the **same request ID and
+payload** must complete within 30 seconds of that partial heal. V9 has exactly the expected extra edge. The driver next
+rotates to a different two-voter connection, including the original leader
+while leaving the first replacement isolated. After a second higher-term
+election, the same receipt and V9 results must survive, exact labeled V8 is
+unchanged, and a new write independently advances to V10. The evidence keeps
+process IDs, affected links, active stream and rejection counts, exact reads
+and receipts, terms, and both elapsed times. Elapsed time from the initial
+cut includes the intentional fault hold; the acceptance timer starts at
+partial heal. See `network-cut.json` in the printed evidence directory.
+
+This is a separate **single-host loopback** drill, not another Compose run,
+automatic routing, a multi-host network fault, or a production availability
+guarantee. It requires Python 3.11+ and curl with HTTP/2 support.
+
+### Isolate a replicated coordinator failure
+
+```sh
+python3 scripts/raft-compose/fixed_coordinator.py --member "$MEMBER" --gateway "$GATEWAY"
+```
+
+This native loopback drill starts three coordinator voters, three partition-7
+voters and one partition-8 voter in separate processes with fresh durable
+directories. A test-only proxy holds the successful coordinator Commit command
+reply while the original HTTP Submit remains active. The driver kills only the
+coordinator leader and verifies that the old route cannot certify a fresh read.
+After explicit rebinding, a read-only status lookup must recover the original
+V9 decision before any retry. The gateway must reopen the exact labeled V8
+paths, and retrying the same external ID must finish the same V9 transaction
+without duplicating the edge or changing V8. The driver removes the coordinator
+majority while verifying both data leaders still advance; fresh V8 opens and
+the status lookup must return errors, not rows or a receipt.
+
+The printed `coordinator.json` records the independent voting rosters, terms,
+commit witness, requests, complete results and elapsed times from kill dispatch.
+This is not the five-container data-voter drill, automatic route failover,
+or a physical-host test.
+
+Add `--dual-leader` to test two successive failures before the original write
+becomes visible. First replace only the coordinator and verify the old V8
+paths while the original data leader is still live. Then kill that partition-7
+leader. The second gateway's static data route is now dead even if shard 7 has
+elected another voter: V8 opens fail in both directions, but read-only status
+still reports the same committed V9 ordinal with visibility unconfirmed.
+After independently confirming the higher term in shard 7 and rebinding that
+route, the original V8 reads and original-ID retry must succeed exactly once.
+
+After V9 was observed visible, stop the last surviving shard-7 follower.
+The live coordinator must still report the durable ordinal, but it can no
+longer certify current cohort visibility; fresh exact reads fail rather than
+returning partial rows. This is not rollback, deletion or a proof of data loss.
+The unaffected coordinator and shard 8 must each advance a quorum observation
+sampled after the rejected requests. The options do not change service routing,
+membership or readiness behavior.
+
+### Keep pinned pages during the overlapping election
+
+Add `--retained-page` to the overlap command to keep two V8 cursors on a
+separate gateway through the same election. This is an opt-in variant, not
+part of the existing hosted CI job. It resumes outgoing and incoming page two
+after the leader has exited, while the original public read and write RPC
+replies are still held. The replacement uses the same write ID; the resulting
+V9 edge sorts before an existing edge so its page two differs in both
+directions. Compare all V9 pages, reject both directions of cross-gateway
+cursor use with HTTP 410, and re-read the original V8 pages after commit and
+after a fresh read fails without a required quorum. The additional fetches
+exercise already captured rows on their original owner, not reads from a
+minority shard or automatic transfer of sessions. Both gateways remain live
+and the replacement is explicitly routed. Results and the exact page tuples
+are in `overlap.json`.
+
+Add `--read-traffic` to the overlap command for a bounded two-client load
+check. One worker per direction continuously opens and closes fresh V8
+`knows` then `mentors` two-hop paths; every success must match exact qualified
+vertices, edge owners, order, and multiplicity. The two fault witnesses still
+hold their own ordinary HTTP requests separately from these readers. The load
+uses a still-running gateway bound to the killed voter until both directions
+show explicit error-only responses. The test then rebinds to the elected voter
+while the original-ID write is retried. The readers use separate gateway
+processes from the foreground probes, but all hit the same consensus and
+storage groups. This respects the per-gateway two-query execution limit.
+HTTP 429 is not a qualifying failover or quorum-loss response. Both V8 directions and the original
+write receipt must recover within 30 seconds from kill dispatch. After the
+required group loses quorum, fresh V8 opens again must fail without rows.
+`overlap.json` stores each read's route, phase, start/end, and exact page or
+error, plus the write retry interval. This is a correctness drill, not a
+throughput benchmark, automatic route discovery, or physical-host qualification.
+
+Use `--native --late-replies` for a separate loopback-only check of delayed
+reply ordering. The test waits for a higher-term data-shard leader and uses an
+explicitly rebound gateway to verify exact V8 and V9 in both directions and
+the original transaction's visible receipt while both old-route replies remain
+held. It releases the old data leader's Prepared before the live coordinator's
+Terminal proof, the reverse of the capture order. The original
+gateway must finish Submit before Terminal is released. It then rechecks both
+versions and the identical receipt. Only the fault fixture uses a 10-second
+witness hold and a 12-second gateway deadline; the recovery route keeps its
+normal deadline. An expired witness fails the trial. The exercise reorders
+application RPC replies, not Raft replication messages. It adds no hosted,
+automatic routing, or physical multi-host evidence.
 
 ### Prepared write at gateway exit
 

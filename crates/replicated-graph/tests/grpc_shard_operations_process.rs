@@ -102,7 +102,23 @@ impl ObservedProcess {
         dir: &std::path::Path,
         bootstrap: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_graph-node"));
+        Self::spawn_binary(
+            env!("CARGO_BIN_EXE_graph-node").as_ref(),
+            id,
+            addresses,
+            dir,
+            bootstrap,
+        )
+    }
+
+    fn spawn_binary(
+        executable: &std::path::Path,
+        id: usize,
+        addresses: &[SocketAddr],
+        dir: &std::path::Path,
+        bootstrap: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut command = Command::new(executable);
         command.env("TOKIO_WORKER_THREADS", "2").args([
             "--allow-insecure-development",
             "--group",

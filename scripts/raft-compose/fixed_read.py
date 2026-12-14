@@ -34,10 +34,18 @@ LABEL_EDGES = [(3, 10, SOURCE, TARGET, "knows"), (5, 11, SOURCE, TARGET, "ignore
                (8, 15, TARGET, TEAM, "ignores")]
 
 
-def post(address, action, body):
+def compose_provenance():
+    checkout = Path(__file__).resolve().parent
+    revision, tree = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
+    return dict(revision=revision, tree=tree, run_id=os.getenv("GITHUB_RUN_ID"),
+                attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
+
+
+def post(address, action, body, *, socket_timeout=6):
     request = Request(f"http://{address}/preview1/{action}", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
-    with urlopen(request, timeout=6) as response:
+    with urlopen(request, timeout=socket_timeout) as response:
         return json.load(response)["result"]
 
 
@@ -69,13 +77,13 @@ def paths(ids, origin, end, owner=7):
                                         dict(type="vertex", **end)]) for i in ids]
 
 
-def open_query(address, version, query):
+def open_query(address, version, query, *, socket_timeout=6):
     return post(address, "queries:open", dict(read=dict(type="exact", version=str(version)),
-                ttl_millis=60000, query=query, page_size=64))
+                ttl_millis=60000, query=query, page_size=64), socket_timeout=socket_timeout)
 
 
-def read_query(address, version, query, expected):
-    reply = open_query(address, version, query)
+def read_query(address, version, query, expected, *, socket_timeout=6):
+    reply = open_query(address, version, query, socket_timeout=socket_timeout)
     session, page = reply["session"], reply["page"]
     if (session["version"] != str(version) or reply["query"] != query
             or page != dict(rows=expected, total=len(expected), offset=0,
@@ -132,19 +140,21 @@ def read_label_paths(address, version):
 
 
 @contextmanager
-def gateway(binary, config, root, phase, address):
-    with gateway_process(binary, config, root, phase, address) as (bound, _):
+def gateway(binary, config, root, phase, address, *, grpc=False, timeout_ms=5000):
+    with gateway_process(binary, config, root, phase, address,
+                         grpc=grpc, timeout_ms=timeout_ms) as (bound, _):
         yield bound
 
 
 @contextmanager
-def gateway_process(binary, config, root, phase, address):
+def gateway_process(binary, config, root, phase, address, *, grpc=False, timeout_ms=5000):
     path = root / f"{phase}-config.json"
     path.write_text(json.dumps(config))
     ready = root / f"{phase}-gateway.json"
     with ready.open("w") as out, (root / f"{phase}-gateway.log").open("w") as err:
         proc = subprocess.Popen([binary, "--allow-insecure-development", "--config", path,
-                                "--http", address, "--timeout-ms", "5000", "--drain-timeout-ms", "1000"],
+                                "--http", address, *(["--grpc", "127.0.0.1:0"] if grpc else []),
+                                "--timeout-ms", str(timeout_ms), "--drain-timeout-ms", "1000"],
                                 stdout=out, stderr=err)
         try:
             def started():
@@ -243,7 +253,7 @@ def probe_fixed_handler(endpoint):
     return dict(endpoint=endpoint, method=method, grpc_status="INVALID_ARGUMENT")
 
 
-def verify_quorum_loss(address, topology, old_name, leader):
+def verify_quorum_loss(address, topology, old_name, leader, *, mixed_probe=None, suspend=None):
     # Both edges are owned by shard 8. One full path is local and the other
     # needs shard 7 to validate the endpoint and reverse record.
     local_vertex = dict(partition=8, id="2")
@@ -257,7 +267,12 @@ def verify_quorum_loss(address, topology, old_name, leader):
     baseline = read_query(address, version, query, local_path + cross_path)
 
     follower, = [name for name, shard, _ in MEMBERS if shard == 7 and name not in (old_name, leader)]
-    topology.kill(follower)
+    if mixed_probe:
+        mixed_probe("healthy", version)
+    if suspend:
+        suspend(follower)
+    else:
+        topology.kill(follower)
     start = time.monotonic()
     try:
         returned = open_query(address, version, query)
@@ -279,8 +294,11 @@ def verify_quorum_loss(address, topology, old_name, leader):
     deadline = time.monotonic() + 5
     healthy = {name: until(lambda: find_live(topology, name, sample), f"{name} quorum", deadline)
                for name, sample in controls.items()}
-    return dict(version=version, query=query, baseline=baseline, healthy_path=local_path[0],
-                killed_follower=follower, minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
+    if mixed_probe:
+        mixed_probe("minority", version)
+    fault = {"suspended_follower" if suspend else "killed_follower": follower}
+    return dict(**fault, version=version, query=query, baseline=baseline, healthy_path=local_path[0],
+                minority=leader, minority_rpc=probe_fixed_handler(topology.port(leader, 7002)), healthy=healthy, rejected=rejected)
 
 
 def verify_fresh_fixture(address):
@@ -357,17 +375,19 @@ def collect_placement(helper, root, phase, config, containers, version):
     return inventory
 
 
-def scenario(binary, root, topology, placement=None):
+def scenario(binary, root, topology, placement=None, *, go_probe=None, mixed_probe=None, suspend=None):
     inventories = {}
     # Discover the elected identity before constructing each gateway route.
     old_name, old_status, config = routes(topology, None, 0)
     stop, commits, attempts, interruptions = threading.Event(), Queue(), [], Queue()
     worker = None
     try:
-        with gateway(binary, config, root, "before", "127.0.0.1:0") as address:
+        with gateway(binary, config, root, "before", "127.0.0.1:0", grpc=bool(go_probe or mixed_probe)) as address:
             old_version = seed_label_fixture(address)
             before = read_cut(address, old_version, [10])
             labels_before = read_label_paths(address, old_version)
+            if go_probe:
+                go_probe("before", "before")
             if placement:
                 inventories["before"] = placement("before", config, old_version)
             worker = threading.Thread(target=writer, args=(address, commits, stop, attempts, interruptions))
@@ -405,7 +425,7 @@ def scenario(binary, root, topology, placement=None):
                 else:
                     raise RuntimeError("fresh write succeeded through the dead route")
         new_name, new_status, config = routes(topology, old_name, old_status["term"])
-        with gateway(binary, config, root, "after", address) as recovered:
+        with gateway(binary, config, root, "after", address, grpc=bool(go_probe or mixed_probe)) as recovered:
             first = read_cut(recovered, old_version, [10])
             if before["incarnation"] == first["incarnation"]:
                 raise RuntimeError("gateway incarnation did not change")
@@ -416,7 +436,8 @@ def scenario(binary, root, topology, placement=None):
             if new_version <= old_version:
                 raise RuntimeError("writer did not advance the certified version")
             current = read_cut(recovered, new_version, [10, *range(20, last + 1)])
-            elapsed = time.monotonic() - start
+            verified = time.monotonic()
+            elapsed = verified - start
             stop.set()
             worker.join(8)
             if worker.is_alive() or elapsed > 30:
@@ -431,9 +452,14 @@ def scenario(binary, root, topology, placement=None):
                 raise RuntimeError(f"missing timely visible retry for interrupted edge {failure['edge']}")
             retry = recovered_writes[0]
             labels_after = read_label_paths(recovered, old_version)
+            if go_probe:
+                go_probe("after", "after")
             if placement:
                 inventories["after"] = placement("after", config, old_version)
-            quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name)
+            quorum_loss = verify_quorum_loss(recovered, topology, old_name, new_name,
+                                             mixed_probe=mixed_probe, suspend=suspend)
+            if go_probe:
+                go_probe("minority", "after")
             return dict(**({"placement": inventories} if placement else {}),
                         quorum_loss=quorum_loss, before=before, first=first, reread=again, current=current, writes=attempts,
                         label_paths=dict(vertices=[dict(vertex=v, labels=labels) for _, v, labels in LABEL_VERTICES],
@@ -442,6 +468,7 @@ def scenario(binary, root, topology, placement=None):
                         interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         recovered_write=dict(external_id=bytes([retry["edge"]] * 16).hex(), **retry),
+                        recovery_clock=dict(kill_begin=start, first_v8=first_done, verified=verified),
                         kill_to_write_ack_seconds=retry["received"]-start,
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
@@ -551,8 +578,7 @@ def main():
         result.update(containers=containers, killed_container=victim, exit_code=137)
         result["quorum_loss"].update(killed_container=follower, exit_code=137)
         result.update(image=image_id, member_sha256=sha256(args.member), gateway_sha256=sha256(args.gateway),
-                      revision=subprocess.check_output(["git", "-C", str(Path(__file__).resolve().parent),
-                                                        "rev-parse", "HEAD"], text=True).strip(),
+                      **compose_provenance(),
                       environment="single-host Docker Compose")
         (root / "result.json").write_text(json.dumps(result, indent=2))
         print(f"PASS: fixed V={result['before']['version']}, newer V={result['current']['version']}")

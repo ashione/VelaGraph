@@ -155,7 +155,14 @@ impl ProjectionCheckpointStore {
                 .member_inventory(root, &mut InventoryBudget::new(&store.limits))
                 .await?;
             store
-                .upload_inventory(root, id, physical, None, &mut BTreeSet::new())
+                .upload_inventory(
+                    root,
+                    id,
+                    physical,
+                    None,
+                    &mut BTreeSet::new(),
+                    super::ChunkUploadMode::CreateFirst,
+                )
                 .await
         })
         .await
