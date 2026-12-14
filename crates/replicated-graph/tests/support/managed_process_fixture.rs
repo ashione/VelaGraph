@@ -154,7 +154,24 @@ async fn managed_node_child() -> anyhow::Result<()> {
     let config: ProcessConfig = serde_json::from_slice(&fs::read(directory.join("fixture.json"))?)?;
     restore_fixture_snapshot(&directory).await?;
     let cluster = Cluster::new().in_group(shard);
-    let node = Arc::new(cluster.start_durable(1, directory.join("data")).await?);
+    let (node, durable_timing) = if directory.join("durable-timing.enabled").exists() {
+        let (sink, reports) = d2_raft::durable_write_timing::channel();
+        let node = d2_raft::Node::start_durable_with_write_timing(
+            1,
+            directory.join("data"),
+            cluster.registry.clone(),
+            cluster.policy.clone(),
+            sink,
+        )
+        .await?;
+        (node, Some(reports))
+    } else {
+        (
+            cluster.start_durable(1, directory.join("data")).await?,
+            None,
+        )
+    };
+    let node = Arc::new(node);
     if fresh {
         node.raft
             .initialize(BTreeMap::from([(1, openraft::BasicNode::default())]))
@@ -263,6 +280,15 @@ async fn managed_node_child() -> anyhow::Result<()> {
                 )?;
                 grpc = Some(service);
             }
+        }
+        let timing_request = directory.join("durable-timing.request");
+        if timing_request.exists() {
+            fs::remove_file(timing_request)?;
+            let (reports, dropped) = durable_timing
+                .as_ref()
+                .map(|r| (r.drain(), r.dropped_total()))
+                .unwrap_or_default();
+            atomic_json(&directory.join("durable-timing.json"), &(reports, dropped))?;
         }
         if directory.join("snapshot.request").exists() {
             node.raft.ensure_linearizable().await?;

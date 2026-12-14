@@ -131,7 +131,24 @@ impl Node {
             policy,
             from: id,
         };
-        Self::durable_with_network(id, dir, registry, network).await
+        Self::durable_with_network(id, dir, registry, network, None).await
+    }
+
+    /// Start the same durable node with a process-local write observer.
+    /// Use a fresh channel per fixture node. This does not change storage or RPC options.
+    pub async fn start_durable_with_write_timing(
+        id: NodeId,
+        dir: impl AsRef<Path>,
+        registry: Registry,
+        policy: Arc<DropPolicy>,
+        sink: crate::durable_write_timing::Sink,
+    ) -> anyhow::Result<NodeHandle> {
+        let network = NetworkFactory {
+            registry: registry.clone(),
+            policy,
+            from: id,
+        };
+        Self::durable_with_network(id, dir, registry, network, Some(sink)).await
     }
 
     async fn durable_with_network(
@@ -139,6 +156,7 @@ impl Node {
         dir: impl AsRef<Path>,
         registry: Registry,
         network: impl openraft::network::RaftNetworkFactory<crate::TypeConfig>,
+        write_timing: Option<crate::durable_write_timing::Sink>,
     ) -> anyhow::Result<NodeHandle> {
         let _startup = registry.reserve_startup(id).await?;
         let incarnation = new_incarnation()?;
@@ -146,7 +164,11 @@ impl Node {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create data dir {}", dir.display()))?;
         bind_durable_identity(dir, registry.group_id(), id)?;
-        let (log_store, worker) = DurableLogStore::open_for_node(dir).await?;
+        let (log_store, worker) = DurableLogStore::open_for_node_with_timing(
+            dir,
+            write_timing.map(|sink| sink.bind(registry.group_id(), id, incarnation)),
+        )
+        .await?;
         let state_machine = worker.state.clone();
         let config = Arc::new(
             Config {
@@ -237,6 +259,7 @@ impl Cluster {
             dir,
             self.registry.clone(),
             crate::raft_grpc::GrpcNetworkFactory,
+            None,
         )
         .await?;
         let server = tokio::spawn(crate::raft_grpc::serve(

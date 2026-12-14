@@ -43,6 +43,9 @@ include!("support/managed_process_fixture.rs");
 #[path = "support/compose_fixed_member.rs"]
 mod compose_fixed;
 
+#[path = "support/managed_storage_timing.rs"]
+mod managed_storage_timing;
+
 fn limit() -> ReadLimit {
     ReadLimit {
         rows: 1000,

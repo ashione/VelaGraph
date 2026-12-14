@@ -170,6 +170,11 @@ impl StateMachine {
             .storage
             .as_ref()
             .ok_or_else(|| fail(anyhow::anyhow!("active member lacks disk")))?;
+        let apply_begin = storage
+            .write_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let mut span = None;
         let mut entries = entries.into_iter().peekable();
         let first_command = entries.peek().and_then(|entry| match &entry.payload {
             EntryPayload::Normal(LogCommand::D1V1(command)) => Some(command),
@@ -227,6 +232,9 @@ impl StateMachine {
         let mut out = Vec::new();
         let mut batch = WriteBatch::default();
         for entry in entries {
+            if apply_begin.is_some() {
+                crate::durable_write_timing::LogBatch::note(&mut span, entry.log_id);
+            }
             next.last_applied_log = Some(entry.log_id);
             let mut result = ApplyResult {
                 value: None,
@@ -317,7 +325,7 @@ impl StateMachine {
             MEMBERSHIP_KEY,
             serde_json::to_vec(&next.last_membership).map_err(write_error)?,
         );
-        storage.write_sync(batch)?;
+        storage.write_sync_at(batch, span.zip(apply_begin))?;
         next.archive_cut = Some(cut);
         *storage.metadata.lock().unwrap() = Some(metadata);
         *storage.decision_manifest.lock().unwrap() = Some(manifest);

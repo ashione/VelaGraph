@@ -202,6 +202,7 @@ fn decode_snapshot(bytes: &[u8]) -> anyhow::Result<DecodedSnapshot> {
 #[derive(Debug)]
 struct StateMachineStorage {
     db: DB,
+    write_timing: Option<crate::durable_write_timing::Sink>,
     legacy_d1: AtomicBool,
     request_indexed: AtomicBool,
     decision_indexed: AtomicBool,
@@ -214,15 +215,32 @@ struct StateMachineStorage {
 
 impl StateMachineStorage {
     fn write_sync(&self, batch: WriteBatch) -> Result<(), StorageError<NodeId>> {
+        self.write_sync_at(batch, None)
+    }
+
+    fn write_sync_at(
+        &self,
+        batch: WriteBatch,
+        trace: Option<(crate::durable_write_timing::LogBatch, std::time::Instant)>,
+    ) -> Result<(), StorageError<NodeId>> {
         #[cfg(test)]
         if self.fail_next_write.swap(false, Ordering::Relaxed) {
             return Err(write_error(std::io::Error::other("injected sync failure")));
         }
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.db
-            .write_opt(batch, &options)
-            .map_err(|error| StorageIOError::write_state_machine(&error).into())
+        let result = if let (Some((span, begin)), Some(sink)) = (trace, &self.write_timing) {
+            sink.measure(
+                crate::durable_write_timing::Kind::StateApply,
+                span,
+                Some(begin),
+                batch.size_in_bytes(),
+                || self.db.write_opt(batch, &options),
+            )
+        } else {
+            self.db.write_opt(batch, &options)
+        };
+        result.map_err(|error| StorageIOError::write_state_machine(&error).into())
     }
 }
 
@@ -372,15 +390,30 @@ impl StateMachine {
     /// The persisted keys, applied index, membership and latest snapshot are
     /// loaded eagerly so a restarted node observes the committed state.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::open_with_timing(path, None)
+    }
+
+    pub(crate) fn open_with_timing(
+        path: impl AsRef<Path>,
+        write_timing: Option<crate::durable_write_timing::Sink>,
+    ) -> anyhow::Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.set_compression_type(DBCompressionType::None);
-        Self::load_from_db(DB::open(&options, path.as_ref())?)
+        Self::load_from_db_with_timing(DB::open(&options, path.as_ref())?, write_timing)
     }
 
     fn load_from_db(db: DB) -> anyhow::Result<Self> {
+        Self::load_from_db_with_timing(db, None)
+    }
+
+    fn load_from_db_with_timing(
+        db: DB,
+        write_timing: Option<crate::durable_write_timing::Sink>,
+    ) -> anyhow::Result<Self> {
         let storage = Arc::new(StateMachineStorage {
             db,
+            write_timing,
             legacy_d1: AtomicBool::new(false),
             request_indexed: AtomicBool::new(false),
             decision_indexed: AtomicBool::new(false),
