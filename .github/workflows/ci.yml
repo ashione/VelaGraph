@@ -146,12 +146,16 @@ jobs:
 
       - name: Verify fixed-version graph reads across a five-container Raft election
         env:
-          TMPDIR: ${{ runner.temp }}/velagraph-fixed-compose
+          TMPDIR: ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}
           RUNTIME_IMAGE: ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
         run: |
+          git diff --quiet HEAD --
           mkdir -p "$TMPDIR"
           cargo test --locked --test managed_process --no-run --message-format=json > "$TMPDIR/cargo.jsonl"
           member=$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "managed_process" and .executable != null) | .executable] | select(length == 1) | first' "$TMPDIR/cargo.jsonl")
+          # Independent references from the Cargo-selected binaries before either fixture runs.
+          echo "FIXED_MEMBER_SHA=$(sha256sum "$member" | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
+          echo "FIXED_GATEWAY_SHA=$(sha256sum target/debug/graph-service | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
           docker pull "$RUNTIME_IMAGE"
           python3 scripts/raft-compose/fixed_read.py --placement-probe "$member" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
@@ -159,19 +163,34 @@ jobs:
           python3 scripts/raft-compose/fixed_overlap.py --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
+          python3 scripts/raft-compose/fixed_network_cut.py --record-provenance --member "$member" \
+            --gateway target/debug/graph-service
+
+      - name: Verify recorded Compose and native network cut evidence
+        run: |
+          git diff --quiet HEAD --
+          python3 scripts/raft-compose/verify_hosted_evidence.py --require-network-cut \
+            "${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}" --revision "$GITHUB_SHA" \
+            --tree "$(git rev-parse "${GITHUB_SHA}^{tree}")" --actions-run "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA"
+
       - name: Retain five-container election evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/result.json
-            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/*-placement.json
-            ${{ runner.temp }}/velagraph-fixed-compose/velagraph-fixed-compose-*/*.log
-            ${{ runner.temp }}/velagraph-fixed-compose/fixed-overlap-*/overlap.json
-            ${{ runner.temp }}/velagraph-fixed-compose/fixed-overlap-*/*-witness/*.json
-            ${{ runner.temp }}/velagraph-fixed-compose/fixed-overlap-*/*-witness/*.log
-            ${{ runner.temp }}/velagraph-fixed-compose/fixed-overlap-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/velagraph-fixed-compose-*/result.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/velagraph-fixed-compose-*/*-placement.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/velagraph-fixed-compose-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/overlap.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/network-cut.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/*.log
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-network-cut-*/prepare-witness/*.log
           if-no-files-found: warn
           retention-days: 7
 

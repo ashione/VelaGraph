@@ -253,12 +253,20 @@ impl Cluster {
         dir: impl AsRef<Path>,
         listener: tokio::net::TcpListener,
         stop: tokio::sync::watch::Receiver<bool>,
+        local_peer_routes: std::collections::BTreeMap<NodeId, std::net::SocketAddr>,
     ) -> anyhow::Result<(NodeHandle, tokio::task::JoinHandle<()>)> {
+        anyhow::ensure!(
+            local_peer_routes
+                .values()
+                .all(|addr| addr.ip().is_loopback())
+                && !local_peer_routes.contains_key(&id),
+            "expected local test-only peer routes"
+        );
         let node = Node::durable_with_network(
             id,
             dir,
             self.registry.clone(),
-            crate::raft_grpc::GrpcNetworkFactory,
+            crate::raft_grpc::FixtureGrpcNetworkFactory(local_peer_routes),
             None,
         )
         .await?;

@@ -33,7 +33,32 @@ Every read uses its fixed version, retained local sequences, authority and cohor
 Edges validate the canonical record, outgoing index/source endpoint and incoming
 index/target endpoint from that same version. Adjacency retains its explicit
 index-observed status: arbitrary trusted low-level KV writes could corrupt graph
-structure, and this module does not prove adjacency completeness against them.
+structure. An adjacency lookup only sees keys under its chosen endpoint.
+
+## Auditing a retained graph/v2 snapshot
+
+An operator can call `GraphCohort::snapshot(Some(version), read_limit, lifetime)`
+and then `snapshot.audit_adjacency(AuditLimits::default())` in Rust. Snapshot
+acquisition requires the complete certified cohort. The audit pages through
+the entire graph/v2 key range of each retained shard, including keys below
+nonexistent vertices. It checks record encoding and ownership, both live
+endpoints, and byte-exact equality of the physical outgoing and incoming keys
+with the keys derived from every live edge. A deleted edge contributes a
+tombstone and must have no remaining index entries.
+
+Success reports the fixed version, shard IDs, epochs and local sequences,
+plus counts of vertices, live edges, tombstones, indexes, pages and encoded
+bytes. A missing or mismatched record, incomplete capture, expired snapshot
+or exhausted budget yields an error without a partial success report.
+The limits allow up to 100,000 records and 64 MiB of encoded keys and values
+in total, and up to 128 records per page. Snapshot capture retains its own
+resource limits. The scan and its in-memory comparison sets are operator
+work. Ordinary reads and writes do not invoke them.
+
+The report describes consistency of the stored graph at this cut. Upstream
+completeness needs separate evidence. A later mutation still needs its own
+writer fence covering both endpoints and concurrent edge creation. Managed
+vertex deletion remains unsupported.
 
 ## Immutable full-participant plan
 

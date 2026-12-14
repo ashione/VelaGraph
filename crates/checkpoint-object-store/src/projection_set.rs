@@ -11,6 +11,8 @@ use velagraph::ordered_projection::{
 /// Each pair/view has exactly one owner. Positions include the source incarnation.
 pub type Roster = BTreeMap<String, Vec<Position>>;
 
+const MAX_RETAINED_MANIFEST_BYTES: usize = 1024 * 1024;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -69,6 +71,120 @@ async fn check_catalog(root: &Path, cuts: &[Position]) -> Result<()> {
         .map_err(|e| Error::Invalid(format!("native baseline verification: {e}")))
 }
 
+/// Local bytes checked against one immutable set receipt. This does not admit
+/// replicas, verify remote chunk availability, or advance any source position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredSetVerification {
+    pub members: usize,
+    /// Number of manifest-listed database files, including repeated payloads.
+    pub files: usize,
+    /// Logical database file bytes, not including the local manifest or info logs.
+    pub bytes: u64,
+}
+
+async fn read_set_manifest(
+    store: &CheckpointStore,
+    receipt: &Receipt,
+    expected: &Roster,
+) -> Result<Manifest> {
+    let bytes = store
+        .read_bounded(
+            &set_key(store, &receipt.checkpoint_id),
+            store.limits.manifest_bytes,
+        )
+        .await?;
+    if hash(&bytes) != receipt.manifest_sha256 {
+        return Err(Error::Integrity("set manifest".into()));
+    }
+    let m: Manifest = serde_json::from_slice(&bytes)?;
+    if serde_json::to_vec(&m)? != bytes
+        || m.format != 1
+        || m.generation != receipt.checkpoint_id
+        || &m.roster != expected
+        || m.members.keys().ne(expected.keys())
+    {
+        return Err(Error::Invalid("set identity or roster mismatch".into()));
+    }
+    if m.members
+        .iter()
+        .any(|(name, receipt)| receipt.checkpoint_id != member_id(&m.generation, name))
+    {
+        return Err(Error::Invalid("unexpected member identity".into()));
+    }
+    Ok(m)
+}
+
+// Native read-only catalog verification can leave diagnostic files. They
+// are not WALs and are outside the authenticated database file inventory.
+const MAX_EXTRA_INFO_LOGS: usize = 32;
+
+fn rocksdb_info_log(name: &str) -> bool {
+    name == "LOG"
+        || name
+            .strip_prefix("LOG.old.")
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
+async fn exact_entries(
+    dir: &Path,
+    mut expected: BTreeSet<&str>,
+    allow_info_logs: bool,
+    max_entries: usize,
+) -> Result<()> {
+    require_directory(dir).await?;
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let mut count = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        if count >= max_entries {
+            return Err(Error::Limit);
+        }
+        count += 1;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| Error::Invalid("non-UTF8 restored entry".into()))?;
+        if !expected.remove(name)
+            && !(allow_info_logs && rocksdb_info_log(name) && entry.file_type().await?.is_file())
+        {
+            return Err(Error::Invalid(format!("unexpected restored entry {name}")));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(Error::Invalid("missing restored entries".into()));
+    }
+    Ok(())
+}
+
+async fn verify_local_file(
+    path: &Path,
+    size: u64,
+    digest: &str,
+    description: &str,
+    buffer: &mut [u8],
+) -> Result<()> {
+    require_file(path).await?;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mismatch = || Error::Integrity(format!("local {description}"));
+    if file.metadata().await?.len() != size {
+        return Err(mismatch());
+    }
+    let mut remaining = size;
+    let mut hasher = Sha256::new();
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        let n = file.read(&mut buffer[..n]).await?;
+        if n == 0 {
+            return Err(mismatch());
+        }
+        hasher.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    if file.read(&mut buffer[..1]).await? != 0 || format!("{:x}", hasher.finalize()) != digest {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 impl ProjectionCheckpointStore {
     /// Publish a set receipt last. Retry the same generation only with the same sealed input.
     pub async fn upload_set(
@@ -76,6 +192,31 @@ impl ProjectionCheckpointStore {
         root: &Path,
         generation: &str,
         roster: &Roster,
+    ) -> Result<Receipt> {
+        self.upload_set_inner(root, generation, roster, ChunkUploadMode::CreateFirst)
+            .await
+    }
+
+    /// Retry publication of the exact same sealed generation and roster.
+    /// Fully verify existing chunks before skipping their PUT. Only a missing
+    /// chunk goes through atomic create and read-back. Manifests, bounds and
+    /// final publication order remain identical to a fresh upload.
+    pub async fn resume_upload_set(
+        &self,
+        root: &Path,
+        generation: &str,
+        roster: &Roster,
+    ) -> Result<Receipt> {
+        self.upload_set_inner(root, generation, roster, ChunkUploadMode::VerifyFirst)
+            .await
+    }
+
+    pub(super) async fn upload_set_inner(
+        &self,
+        root: &Path,
+        generation: &str,
+        roster: &Roster,
+        mode: ChunkUploadMode,
     ) -> Result<Receipt> {
         let store = &self.reader.inner;
         safe_id(generation)?;
@@ -96,6 +237,7 @@ impl ProjectionCheckpointStore {
                         inventory,
                         None,
                         &mut verified,
+                        mode,
                     )
                     .await?;
                 members.insert(name.clone(), receipt);
@@ -124,6 +266,90 @@ impl ProjectionCheckpointStore {
 }
 
 impl ProjectionCheckpointReader {
+    /// Audit an already published, offline `destination/ready` against the
+    /// trusted set receipt and independently supplied roster. Useful when a
+    /// caller lost the result of a completed download. Fetches the set and
+    /// member manifests, never chunk bodies, and does not open or modify the
+    /// databases. Keep exclusive, immutable ownership of this directory;
+    /// never apply to an opened or replayed replica. This does not re-sync
+    /// files or grant read admission.
+    pub async fn verify_restored_set(
+        &self,
+        receipt: &Receipt,
+        expected: &Roster,
+        destination: &Path,
+    ) -> Result<RestoredSetVerification> {
+        let store = &self.inner;
+        safe_id(&receipt.checkpoint_id)?;
+        let expected = canonical_roster(expected, &store.limits)?;
+        if !valid_hash(&receipt.manifest_sha256) {
+            return Err(Error::Invalid("set receipt digest".into()));
+        }
+        tokio::time::timeout(store.limits.timeout, async {
+            exact_entries(destination, BTreeSet::from(["ready"]), false, 1).await?;
+            let ready = destination.join("ready");
+            exact_entries(
+                &ready,
+                expected.keys().map(String::as_str).collect(),
+                false,
+                expected.len(),
+            )
+            .await?;
+            let manifest = read_set_manifest(store, receipt, &expected).await?;
+            let mut report = RestoredSetVerification {
+                members: manifest.members.len(),
+                files: 0,
+                bytes: 0,
+            };
+            let mut budget = InventoryBudget::new(&store.limits);
+            let mut buffer = vec![0; 64 * 1024];
+            for (name, member) in manifest.members {
+                let remote = store.read_manifest(&member, &mut budget).await?;
+                let root = ready.join(&name);
+                exact_entries(&root, BTreeSet::from(["checkpoint.json", "db"]), false, 2).await?;
+                verify_local_file(
+                    &root.join("checkpoint.json"),
+                    remote.physical_manifest.len() as u64,
+                    &hash(remote.physical_manifest.as_bytes()),
+                    &format!("{name}/checkpoint.json"),
+                    &mut buffer,
+                )
+                .await?;
+                let names = remote
+                    .files
+                    .iter()
+                    .map(|file| {
+                        file.name.strip_prefix("db/").ok_or_else(|| {
+                            Error::Invalid("unexpected restored database path".into())
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                exact_entries(
+                    &root.join("db"),
+                    names,
+                    true,
+                    remote.files.len().saturating_add(MAX_EXTRA_INFO_LOGS),
+                )
+                .await?;
+                for file in remote.files {
+                    verify_local_file(
+                        &root.join(&file.name),
+                        file.size,
+                        &file.sha256,
+                        &format!("{name}/{}", file.name),
+                        &mut buffer,
+                    )
+                    .await?;
+                    report.files = report.files.checked_add(1).ok_or(Error::Limit)?;
+                    report.bytes = report.bytes.checked_add(file.size).ok_or(Error::Limit)?;
+                }
+            }
+            Ok(report)
+        })
+        .await
+        .map_err(|_| Error::Deadline)?
+    }
+
     /// Restore the caller's pinned set into a fresh directory, publishing
     /// `ready/<member>/db` together. Replay and admission follow separately.
     pub async fn download_set(
@@ -139,49 +365,52 @@ impl ProjectionCheckpointReader {
             return Err(Error::Invalid("set receipt digest".into()));
         }
         tokio::time::timeout(store.limits.timeout, async {
-            let bytes = store
-                .read_bounded(
-                    &set_key(store, &receipt.checkpoint_id),
-                    store.limits.manifest_bytes,
-                )
-                .await?;
-            if hash(&bytes) != receipt.manifest_sha256 {
-                return Err(Error::Integrity("set manifest".into()));
+            // Do not use the remote store or capacity probe for a path we
+            // already know is occupied. Use metadata without following links,
+            // so even a dangling link occupies the target name.
+            match tokio::fs::symlink_metadata(destination).await {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "restore destination exists",
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            let m: Manifest = serde_json::from_slice(&bytes)?;
-            if serde_json::to_vec(&m)? != bytes
-                || m.format != 1
-                || m.generation != receipt.checkpoint_id
-                || m.roster != expected
-                || m.members.keys().ne(expected.keys())
-            {
-                return Err(Error::Invalid("set identity or roster mismatch".into()));
-            }
+            let m = read_set_manifest(store, receipt, &expected).await?;
+            let mut verified = BTreeMap::new();
             if let Some(capacity) = &self.capacity {
-                // Re-read pinned manifests during restore to keep memory bounded
-                // by one manifest even for large sets.
+                // Hold only bounded raw bytes, never the whole decoded set.
+                // Larger or excess manifests are loaded again under their receipt.
+                let mut remaining = store.limits.manifest_bytes.min(MAX_RETAINED_MANIFEST_BYTES);
                 let mut budget = InventoryBudget::new(&store.limits);
                 let mut total = 0u64;
                 for (name, member) in &m.members {
-                    if member.checkpoint_id != member_id(&m.generation, name) {
-                        return Err(Error::Invalid("unexpected member identity".into()));
-                    }
-                    let manifest = store.read_manifest(member, &mut budget).await?;
+                    let bytes = store.read_verified_manifest_bytes(member).await?;
+                    let manifest = store.parse_manifest(&bytes, &mut budget)?;
                     total = total
                         .checked_add(manifest.restore_bytes()?)
                         .ok_or(Error::Limit)?;
+                    if let Some(left) = remaining.checked_sub(bytes.len()) {
+                        verified.insert(name.clone(), bytes.into_boxed_slice());
+                        remaining = left;
+                    }
                 }
                 capacity.check(destination, total).await?;
             }
+            // Still reserve the destination atomically: another caller can
+            // have claimed it while we were reading the pinned manifests.
             tokio::fs::create_dir(destination).await?;
             let pending = destination.join(".pending");
             tokio::fs::create_dir(&pending).await?;
             let mut budget = InventoryBudget::new(&store.limits);
             for (name, member) in m.members {
-                if member.checkpoint_id != member_id(&m.generation, &name) {
-                    return Err(Error::Invalid("unexpected member identity".into()));
-                }
-                let manifest = store.read_manifest(&member, &mut budget).await?;
+                let manifest = match verified.remove(&name) {
+                    Some(bytes) => store.parse_manifest(&bytes, &mut budget)?,
+                    None => store.read_manifest(&member, &mut budget).await?,
+                };
                 let root = pending.join(&name);
                 store.write_download(manifest, &root).await?;
                 check_catalog(&root, &expected[&name]).await?;

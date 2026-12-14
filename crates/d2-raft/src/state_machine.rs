@@ -921,6 +921,34 @@ impl StateMachine {
         })
     }
 
+    /// Local diagnostic counters only. A read certificate still uses the
+    /// verified archive and leader barrier in the ordinary Visibility path.
+    pub(crate) async fn local_participant_visibility(
+        &self,
+        target: &crate::versioned_reads::Target,
+    ) -> Result<Option<crate::cohort_reads::VisibilityInfo>, D1Error> {
+        let state = self.state.read().await;
+        let Some(d1) = &state.d1 else { return Ok(None) };
+        d1.check_shard(target.shard)?;
+        d1.check_epoch(target.epoch)?;
+        if let Some(managed) = &d1.managed {
+            if managed.mode_id != target.mode {
+                return Err(D1Error::ManagedModeConflict);
+            }
+        } else {
+            return Ok(None);
+        }
+        let (Some(visibility), Some(participant)) = (&d1.visibility, &d1.participant) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::cohort_reads::VisibilityInfo {
+            authority: participant.authority.clone(),
+            baseline_sequence: visibility.baseline_sequence,
+            cohort: visibility.journal.cohort().cloned(),
+            applied_prefix: visibility.applied,
+        }))
+    }
+
     // Shared validation for the public visibility getter and the active
     // operation-local history observation. The caller retains the state guard.
     fn participant_visibility_info_at(

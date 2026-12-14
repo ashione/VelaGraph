@@ -348,6 +348,21 @@ async fn check_queued_read() -> anyhow::Result<()> {
         public_proto::error_detail::Reason::QueryDeadline as i32
     );
     assert!(started.elapsed() >= Duration::from_millis(100));
+    let queued_batch = projection_proto::ObserveBatchRequest {
+        target: request.target.clone(),
+        minimum_offset: request.minimum_offset,
+        time: request.time,
+        row_ids: vec![0, 1],
+        timeout_millis: 100,
+    };
+    let status = tokio::time::timeout(listener_budget, client.observe_batch(queued_batch))
+        .await?
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(
+        decode_grpc_error_detail(&status)?.reason,
+        public_proto::error_detail::Reason::QueryDeadline as i32
+    );
     release.send(()).unwrap();
     worker.await?;
 
@@ -373,3 +388,249 @@ mod source_resume;
 
 #[path = "managed_gateway_projection_release_tests.rs"]
 mod release;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grpc_observe_batch_pins_cursor_version_and_ordered_rows() -> anyhow::Result<()> {
+    use projection_proto::{observe_batch_response, observed_row, ObserveBatchRequest};
+    let _gate = TEST_GATE.lock().await;
+    let temp = tempfile::tempdir()?;
+    let (publication, reader) = test_publication(temp.path()).await?;
+    let cut = Position {
+        partition: publication.target.partition,
+        offset: 41,
+    };
+    let ctl = ExecutionControl::new(Default::default(), Duration::from_secs(30))?;
+    let log = SingleEventLog {
+        cut,
+        event: Arc::new(Mutex::new(None)),
+    };
+    let mut restored = publication
+        .restore(&reader, &temp.path().join("restored"), log.clone())
+        .await?;
+    let fixture = Fixture::new().await;
+    let gateway = fixture.gateway().await;
+    let service = gateway
+        .bind_grpc_with_reads(
+            "127.0.0.1:0".parse()?,
+            Duration::from_secs(5),
+            GrpcReadServices {
+                projection: Some(Arc::new(restored.admit(&ctl)?.unwrap())),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mut client =
+        ProjectionServiceClient::connect(format!("http://{}", service.local_addr())).await?;
+    let req = ObserveBatchRequest {
+        target: Some((&publication.target).into()),
+        minimum_offset: Some(41),
+        time: Some(0),
+        row_ids: vec![1, 0, 99, 0],
+        timeout_millis: 3000,
+    };
+    let pending = client
+        .observe_batch(ObserveBatchRequest {
+            minimum_offset: Some(42),
+            ..req.clone()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        (
+            pending.applied_offset,
+            pending.partition_version,
+            pending.outcome
+        ),
+        (
+            41,
+            1,
+            Some(observe_batch_response::Outcome::Pending(Empty {}))
+        )
+    );
+    let target = req.target.clone().unwrap();
+    for wrong in [
+        projection_proto::Target {
+            generation: 4,
+            ..target.clone()
+        },
+        projection_proto::Target {
+            lineage: b"other-build".to_vec(),
+            ..target.clone()
+        },
+        projection_proto::Target {
+            source: vec![20; 16],
+            ..target.clone()
+        },
+    ] {
+        let status = client
+            .observe_batch(ObserveBatchRequest {
+                target: Some(wrong),
+                ..req.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            decode_grpc_error_detail(&status)?.reason,
+            public_proto::error_detail::Reason::IdentityMismatch as i32
+        );
+    }
+    for (count, code) in [
+        (0, tonic::Code::InvalidArgument),
+        (33, tonic::Code::ResourceExhausted),
+    ] {
+        let status = client
+            .observe_batch(ObserveBatchRequest {
+                row_ids: vec![99; count],
+                ..req.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), code);
+    }
+    let present = |ids| Some(observed_row::Value::Present(ProjectionRow { ids }));
+    let missing = Some(observed_row::Value::Missing(Empty {}));
+    let check = |reply: projection_proto::ObserveBatchResponse| {
+        let v = reply.partition_version;
+        assert_eq!(reply.target, req.target);
+        assert_eq!(reply.applied_offset, 40 + v);
+        let Some(observe_batch_response::Outcome::Ready(rows)) = reply.outcome else {
+            panic!("covered floor pending")
+        };
+        let actual = rows
+            .rows
+            .into_iter()
+            .map(|row| row.value)
+            .collect::<Vec<_>>();
+        let first = if v == 1 {
+            missing.clone()
+        } else {
+            present(vec![v * 100 + 1])
+        };
+        assert_eq!(
+            actual,
+            vec![
+                first,
+                present(vec![v * 100]),
+                missing.clone(),
+                present(vec![v * 100])
+            ]
+        );
+        eprintln!(
+            "offset={} version={v} rows={actual:?}",
+            reply.applied_offset
+        );
+        v
+    };
+    assert_eq!(
+        check(client.observe_batch(req.clone()).await?.into_inner()),
+        1
+    );
+    for next in 2..=13 {
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let peer = gate.clone();
+        let source = log.clone();
+        let writer = tokio::spawn(async move {
+            peer.wait().await;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let set = |id, entries| RowChange::Set { id, entries };
+                let entry = |id| Entry {
+                    id,
+                    from: 0,
+                    to: 10,
+                };
+                let mut changes = vec![row(next * 100), set(1, vec![entry(next * 100 + 1)])];
+                if next == 13 {
+                    changes.push(set(3, (0..1024).map(entry).collect()));
+                }
+                *source.event.lock().unwrap() = Some(Event {
+                    previous: 39 + next,
+                    position: Position {
+                        offset: 40 + next,
+                        ..cut
+                    },
+                    changes,
+                });
+                let control = ExecutionControl::new(Default::default(), Duration::from_secs(5))?;
+                assert!(restored.poll(&control)?);
+                Ok(restored)
+            })
+            .await?
+        });
+        gate.wait().await;
+        let observed = check(client.observe_batch(req.clone()).await?.into_inner());
+        assert!(observed == next || observed == next - 1);
+        restored = writer.await??;
+    }
+    assert_eq!(
+        check(client.observe_batch(req.clone()).await?.into_inner()),
+        13
+    );
+    let empty = client
+        .observe_batch(ObserveBatchRequest {
+            time: Some(10),
+            row_ids: vec![0, 99],
+            ..req.clone()
+        })
+        .await?
+        .into_inner();
+    let Some(observe_batch_response::Outcome::Ready(rows)) = empty.outcome else {
+        panic!("missing covered rows")
+    };
+    assert_eq!(
+        rows.rows.into_iter().map(|r| r.value).collect::<Vec<_>>(),
+        [present(vec![]), missing.clone()]
+    );
+    let boundary = client
+        .observe_batch(ObserveBatchRequest {
+            row_ids: [vec![3; 16], vec![99; 16]].concat(),
+            ..req.clone()
+        })
+        .await?
+        .into_inner();
+    let Some(observe_batch_response::Outcome::Ready(rows)) = boundary.outcome else {
+        panic!("boundary pending")
+    };
+    assert_eq!(rows.rows.len(), 32);
+    for row in &rows.rows[..16] {
+        assert_eq!(row.value, present((0..1024).collect()));
+    }
+    for row in &rows.rows[16..] {
+        assert_eq!(row.value, missing);
+    }
+    let excess = client
+        .observe_batch(ObserveBatchRequest {
+            row_ids: vec![3; 17],
+            ..req.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(excess.code(), tonic::Code::ResourceExhausted);
+    let single = client
+        .observe_point(ObserveRequest {
+            target: req.target,
+            minimum_offset: Some(53),
+            time: Some(0),
+            row_id: Some(0),
+            timeout_millis: 3000,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        (
+            single.applied_offset,
+            single.partition_version,
+            single.outcome
+        ),
+        (
+            53,
+            13,
+            Some(Outcome::Present(ProjectionRow { ids: vec![1300] }))
+        )
+    );
+    drop(client);
+    service.shutdown().await;
+    gateway.shutdown().await;
+    fixture.stop().await;
+    Ok(())
+}

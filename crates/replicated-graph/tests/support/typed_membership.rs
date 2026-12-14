@@ -54,16 +54,48 @@ async fn rejects_other_version(control: SocketAddr, desired: &BTreeSet<u64>) -> 
         (before.applied, before.last_log, before.leader),
         (after.applied, after.last_log, after.leader)
     );
+    eprintln!(
+        "unsupported v2 node={} code={:?} before={before:?} after={after:?}",
+        before.id,
+        error.code()
+    );
     Ok(())
+}
+
+async fn raw_status(address: SocketAddr) -> anyhow::Result<wire::NodeStatus> {
+    let mut client =
+        wire::control_service_client::ControlServiceClient::connect(format!("http://{address}"))
+            .await?;
+    let response = client
+        .call(wire::ControlRequest {
+            version: 1,
+            timeout_millis: 3000,
+            command: Some(wire::control_request::Command::Status(wire::Empty {})),
+        })
+        .await?
+        .into_inner();
+    let Some(wire::control_response::Result::Status(status)) = response.result else {
+        anyhow::bail!("unexpected control response {response:?}");
+    };
+    eprintln!("typed v1 {status:?}");
+    Ok(status)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replacing_leader_via_typed_control_preserves_fixed_graph_and_retry() -> anyhow::Result<()>
 {
-    timeout(Duration::from_secs(90), replacement()).await?
+    timeout(Duration::from_secs(90), replacement(None)).await?
 }
 
-async fn replacement() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built pre-423 graph-node"]
+async fn pre423_graph_node_promoted_to_required_voter() -> anyhow::Result<()> {
+    let binary =
+        std::env::var_os("VELA_PRE423_GRAPH_NODE").context("set VELA_PRE423_GRAPH_NODE")?;
+    timeout(Duration::from_secs(90), replacement(Some(binary.as_ref()))).await?
+}
+
+async fn replacement(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
     let mut cluster = Cluster::start().await?;
     let old = cluster.leader;
     let control = cluster.addresses[4 * old + 1];
@@ -104,7 +136,13 @@ async fn replacement() -> anyhow::Result<()> {
     assert_eq!(from_snapshot, Some(Vertex::new(11)));
     let extra = reserve_addresses(4).await?;
     let root = tempfile::tempdir()?;
-    let learner = ObservedProcess::spawn(4, &extra, root.path(), None)?;
+    let learner = ObservedProcess::spawn_binary(
+        legacy.unwrap_or_else(|| env!("CARGO_BIN_EXE_graph-node").as_ref()),
+        4,
+        &extra,
+        root.path(),
+        None,
+    )?;
     wait_applied(extra[1], 4, 0)
         .await
         .context("learner control readiness")?;
@@ -122,6 +160,28 @@ async fn replacement() -> anyhow::Result<()> {
     let mut new_voters = old_voters.clone();
     assert!(new_voters.remove(&cluster.identity(old).node));
     new_voters.insert(4);
+    if legacy.is_some() {
+        // Both final voters are required for every subsequent commit.
+        let current = *new_voters
+            .iter()
+            .find(|&&id| id != 4)
+            .context("current voter")?;
+        new_voters = BTreeSet::from([current, 4]);
+        let new_status = raw_status(control).await?;
+        let observation = new_status.raft.context("current wire observation")?;
+        ensure!(
+            new_status.id == cluster.identity(old).node
+                && observation.term == Some(initial.term)
+                && observation.role == wire::RaftRole::Leader as i32
+                && observation
+                    .incarnation
+                    .as_ref()
+                    .is_some_and(|id| id.len() == 16)
+        );
+        let old_status = raw_status(extra[1]).await?;
+        ensure!(old_status.id == 4 && old_status.raft.is_none());
+        rejects_other_version(extra[1], &new_voters).await?;
+    }
     rejects_other_version(control, &new_voters).await?;
     let changed = change_once(
         control,
@@ -136,10 +196,28 @@ async fn replacement() -> anyhow::Result<()> {
     cluster._dirs.push(root);
     let survivors: Vec<_> = new_voters.iter().map(|id| *id as usize - 1).collect();
     let elected = Cluster::ready_leader(&cluster.addresses, &survivors).await?;
-    let successor = control_status(cluster.addresses[4 * elected + 1])
-        .await?
-        .raft
-        .context("successor Raft observation")?;
+    // If the elected voter predates RaftObservation, read the new term from
+    // its current-version voting peer, requiring agreement on the elected ID.
+    let witness = if legacy.is_some() && elected == 3 {
+        *survivors
+            .iter()
+            .find(|&&i| i != 3)
+            .context("current witness")?
+    } else {
+        elected
+    };
+    let successor = timeout(BUDGET, async {
+        loop {
+            let sample = control_status(cluster.addresses[4 * witness + 1]).await?;
+            if let Some(raft) = sample.raft.filter(|r| {
+                r.term > initial.term && sample.leader == Some(cluster.identity(elected).node)
+            }) {
+                return anyhow::Ok(raft);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     assert!(successor.term > initial.term);
     let next = engine(cluster.grpc(elected), cluster.identity(elected).node)?;
     let retry_id = request.request_id();
@@ -151,6 +229,10 @@ async fn replacement() -> anyhow::Result<()> {
         assert_eq!(fresh.sequence(), 2);
         assert_eq!(fresh.get_vertex(11)?, Some(Vertex::new(11)));
         assert_eq!(fresh.get_vertex(12)?, Some(Vertex::new(12)));
+        eprintln!(
+            "graph retry={:?} V1=[11]; after new write V2=[11,12]",
+            request.request_id()
+        );
         Ok(())
     })
     .await??;
@@ -182,6 +264,52 @@ async fn replacement() -> anyhow::Result<()> {
     .await?;
     // Inspect the committed log and applied membership on the new leader's disk.
     // The two successful admin responses carry indexes, not the voter lists.
+    if legacy.is_some() {
+        let latest = control_status(cluster.addresses[4 * elected + 1])
+            .await?
+            .applied;
+        wait_applied(cluster.addresses[13], 4, latest).await?;
+        let sampled = raw_status(cluster.addresses[13]).await?;
+        ensure!(sampled.id == 4 && sampled.raft.is_none() && sampled.applied >= latest);
+        let process = &mut cluster._processes[3];
+        let old_pid = process.process.0.id();
+        process.process.0.kill()?;
+        let exit = process.process.0.wait()?;
+        process.success = true;
+        let dir = cluster._dirs[3].path();
+        check_legacy_disk(dir, changed, &new_voters).await?;
+        // Reuse this member's original TempDir, addresses and node ID; no bootstrap.
+        let upgraded = ObservedProcess::spawn(4, &cluster.addresses[12..16], dir, None)?;
+        eprintln!(
+            "node 4 same directory and endpoints, old pid={old_pid} exit={exit}, current pid={}",
+            upgraded.process.0.id()
+        );
+        cluster._processes[3] = upgraded;
+        wait_applied(cluster.addresses[13], 4, latest).await?;
+        let upgraded = raw_status(cluster.addresses[13]).await?;
+        ensure!(
+            upgraded.id == 4
+                && upgraded
+                    .raft
+                    .and_then(|obs| obs.incarnation)
+                    .is_some_and(|id| id.len() == 16)
+        );
+        let serving = Cluster::ready_leader(&cluster.addresses, &survivors).await?;
+        let reader = engine(cluster.grpc(serving), cluster.identity(serving).node)?;
+        run_blocking(move || -> velagraph::Result<()> {
+            let view = reader.read_view()?;
+            assert_eq!(view.sequence(), 2);
+            for id in [11, 12] {
+                assert_eq!(view.get_vertex(id)?, Some(Vertex::new(id)));
+            }
+            Ok(())
+        })
+        .await??;
+        eprintln!(
+            "post-upgrade graph read via node {} V2=[11,12]",
+            serving + 1
+        );
+    }
     cluster.stop()?;
     let dir = cluster._dirs[elected].path();
     let mut logs = DurableLogStore::open(dir.join("raft.db"))?;
@@ -236,3 +364,32 @@ async fn replacement() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+async fn check_legacy_disk(
+    dir: &std::path::Path,
+    changed: u64,
+    voters: &BTreeSet<u64>,
+) -> anyhow::Result<()> {
+    let mut disk = Arc::new(StateMachine::open(dir.join("state.db"))?);
+    let (pos, roster) = disk.applied_state().await?;
+    assert_eq!(
+        roster.membership().get_joint_config(),
+        std::slice::from_ref(voters)
+    );
+    assert_eq!(roster.log_id().as_ref().map(|id| id.index), Some(changed));
+    assert_eq!(disk.d1_metadata().await, Some((SHARD, 3, 2)));
+    let rows = disk.scan_raw().await;
+    assert_eq!(rows.len(), 2);
+    for id in [11, 12] {
+        assert_eq!(
+            velagraph::read_vertex_record(4, id, |key| Ok(rows.get(key).cloned()))?,
+            Some(Vertex::new(id))
+        );
+    }
+    eprintln!("old graph-node 4 disk applied={pos:?} voters={voters:?} V2=[11,12]");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[path = "joint_interruption.rs"]
+mod joint_interruption;

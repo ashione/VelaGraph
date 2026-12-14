@@ -40,11 +40,16 @@ use velagraph::{
 // Share only fixture helpers, never another target's acceptance tests.
 include!("support/managed_process_fixture.rs");
 
+#[path = "support/adjacency_audit.rs"]
+mod adjacency_audit;
 #[path = "support/compose_fixed_member.rs"]
 mod compose_fixed;
 
 #[path = "support/managed_storage_timing.rs"]
 mod managed_storage_timing;
+
+#[path = "support/participant_observation.rs"]
+mod participant_observation;
 
 fn limit() -> ReadLimit {
     ReadLimit {

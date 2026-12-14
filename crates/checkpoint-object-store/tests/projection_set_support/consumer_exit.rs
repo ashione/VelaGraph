@@ -6,6 +6,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{Child, Command},
+    sync::atomic::Ordering,
 };
 
 const ROOT: &str = "VELAGRAPH_RESTORE_EXIT_ROOT";
@@ -77,6 +78,42 @@ async fn worker() {
                 std::process::id(),
                 receipt.manifest_sha256
             );
+        }
+        "withhold-complete" => {
+            let dst = root.join("completed-no-ack");
+            reader.download_set(&receipt, &cuts, &dst).await.unwrap();
+            let counts = backend.counts();
+            let marker = json!({"pid": std::process::id(), "receipt": receipt.manifest_sha256,
+                                "get_calls": counts[1], "get_bytes": counts[3],
+                                "blob_gets": backend.blob_gets.load(Ordering::Relaxed)});
+            fs::write(
+                root.join("marker.tmp"),
+                serde_json::to_vec(&marker).unwrap(),
+            )
+            .unwrap();
+            fs::rename(root.join("marker.tmp"), root.join("marker")).unwrap();
+            // The restore is durable according to the call, but the caller
+            // has not received any acknowledgement from this child.
+            tokio::time::sleep(BOUND).await;
+            panic!("supervisor did not kill consumer before acknowledgement");
+        }
+        "verify-ready" => {
+            let dst = root.join("completed-no-ack");
+            let report = reader
+                .verify_restored_set(&receipt, &cuts, &dst)
+                .await
+                .unwrap();
+            let counts = backend.counts();
+            assert_eq!(report.members, 2);
+            assert!(report.files >= 2 && report.bytes > 0);
+            assert_eq!([counts[0], counts[1], counts[2]], [0, 3, 0]);
+            assert!(counts[3] > 0);
+            assert_eq!(backend.blob_gets.load(Ordering::Relaxed), 0);
+            eprintln!(
+                "verified pid={} members={} files={} local_bytes={} get_calls={} get_bytes={} blob_gets=0 positions=[23,36,49]",
+                std::process::id(), report.members, report.files, report.bytes, counts[1], counts[3]
+            );
+            check_ready(&dst, 10);
         }
         phase => panic!("unknown restore phase {phase}"),
     }
@@ -157,4 +194,52 @@ async fn killed_consumer_keeps_partial_set_private_and_retries_pinned_receipt() 
     assert!(spawn(root, "retry").wait().unwrap().success());
     check_ready(&active, 0);
     check_ready(&root.join("retry"), 10);
+}
+
+#[tokio::test]
+async fn completed_restore_is_verifiable_after_consumer_exits_without_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("objects")).unwrap();
+    let published = root.join("published");
+    fs::create_dir(&published).unwrap();
+    seal(&published, 10);
+    let receipt = ProjectionCheckpointStore::new(
+        Arc::new(files(root)),
+        "fixture".into(),
+        Limits::default(),
+        CreateCapability::AtomicCreateVerified,
+    )
+    .unwrap()
+    .upload_set(&published, "ready", &plan(10))
+    .await
+    .unwrap();
+    fs::write(root.join("receipt"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+    let mut child = spawn(root, "withhold-complete");
+    let start = Instant::now();
+    while !root.join("marker").try_exists().unwrap() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "consumer exited before ready"
+        );
+        if start.elapsed() >= BOUND {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("consumer never produced the restore witness");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let marker: Value = serde_json::from_slice(&fs::read(root.join("marker")).unwrap()).unwrap();
+    assert_eq!(marker["pid"], child.id());
+    assert_eq!(marker["receipt"], receipt.manifest_sha256);
+    assert!(marker["get_calls"].as_u64().unwrap() > 3);
+    assert!(marker["blob_gets"].as_u64().unwrap() > 0);
+    assert!(root
+        .join("completed-no-ack/ready/beta/db/CURRENT")
+        .is_file());
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    eprintln!("completed consumer signal=9 before caller acknowledgement: {marker}");
+    assert!(spawn(root, "verify-ready").wait().unwrap().success());
 }

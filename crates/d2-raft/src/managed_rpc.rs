@@ -36,7 +36,10 @@ use tokio::task::JoinHandle;
 pub mod grpc;
 pub(crate) mod grpc_codec;
 mod read_hint;
+mod replica_observation;
 pub use read_hint::{LeaderGeneration, ReadEligibility, ReadObservation};
+pub use replica_observation::ParticipantObservation;
+use replica_observation::ReplicaSample;
 
 /// Protobuf message limit, enforced before allocation and encoding.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -203,6 +206,9 @@ enum Operation {
     Visibility {
         target: Target,
     },
+    ObserveReplica {
+        target: Target,
+    },
     ReadVoters {
         target: Target,
     },
@@ -323,6 +329,7 @@ impl Operation {
             | Self::Terminal { .. }
             | Self::Journal { .. }
             | Self::Visibility { .. }
+            | Self::ObserveReplica { .. }
             | Self::ReadVoters { .. }
             | Self::Prefix { .. }
             | Self::Read { .. } => true,
@@ -348,6 +355,7 @@ impl Operation {
             Self::Command { .. } => 2,
             Self::Visibility { .. } => 3,
             Self::ReadVoters { .. } => 19,
+            Self::ObserveReplica { .. } => 20,
             Self::Prepare { .. } => 4,
             Self::Advance { .. } => 5,
             Self::Prefix { .. } => 6,
@@ -381,6 +389,7 @@ enum Value {
     Unit,
     Visibility(VisibilityInfo, Option<LeaderGeneration>),
     ReadVoters(u64, BTreeSet<u64>),
+    ReplicaSample(ReplicaSample),
     Status(Status),
     Prefix(u64),
     Summary(CoordinatorSummary),
@@ -768,9 +777,9 @@ impl Client {
                     && self.identity.authority == *authority
                     && self.identity.target.epoch == *epoch
             }
-            Operation::Visibility { target } | Operation::ReadVoters { target } => {
-                participant(target)
-            }
+            Operation::Visibility { target }
+            | Operation::ReadVoters { target }
+            | Operation::ObserveReplica { target } => participant(target),
             Operation::PrepareRetained(prepare) => {
                 let descriptor = &prepare.participant;
                 participant(&Target {
@@ -2147,8 +2156,13 @@ async fn execute(
         }
         _ => None,
     };
-    leader_barrier(node, deadline).await?;
+    if !matches!(op, Operation::ObserveReplica { .. }) {
+        leader_barrier(node, deadline).await?;
+    }
     match op {
+        Operation::ObserveReplica { target } => {
+            replica_observation::local_sample(node, incarnation, pinned, &target).await
+        }
         Operation::ConfirmCapacity { .. } => Err(Error::Identity),
         Operation::GrantStatus {
             authority,
@@ -3588,6 +3602,93 @@ mod tests {
         };
         id
     }
+    #[tokio::test]
+    async fn participant_sample_requires_matching_barrier_generation() {
+        let _resources = test_resource_guard().await;
+        for generation in [
+            None,
+            Some(LeaderGeneration {
+                term: 8,
+                incarnation: [2; 16],
+            }),
+            Some(LeaderGeneration {
+                term: 7,
+                incarnation: [9; 16],
+            }),
+        ] {
+            let id = participant_identity();
+            let (client, peer) = typed_peer(id, Duration::from_secs(2), 2, move |req| {
+                let value = match &req.operation {
+                    Operation::ObserveReplica { .. } => Value::ReplicaSample(ReplicaSample {
+                        role: openraft::ServerState::Leader,
+                        term: 7,
+                        incarnation: [2; 16],
+                        applied_prefix: Some(1),
+                    }),
+                    Operation::Visibility { .. } => Value::Visibility(
+                        VisibilityInfo {
+                            authority: req.identity.authority.clone(),
+                            baseline_sequence: 0,
+                            cohort: Some(req.identity.cohort.clone()),
+                            applied_prefix: 1,
+                        },
+                        generation,
+                    ),
+                    _ => panic!("unexpected request"),
+                };
+                Box::pin(async move { wire_reply(req, Ok(value)) })
+            })
+            .await;
+            let observation = client.observe_participant().await.unwrap();
+            assert_eq!(observation.quorum_generation(), None);
+            assert_eq!(
+                client.participant_eligibility(&observation, 1, None),
+                ReadEligibility::Unknown
+            );
+            peer.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn replica_sample_rejects_missing_or_unrecognized_identity_fields() {
+        let good = grpc::wire::ReplicaSample {
+            term: Some(3),
+            role: grpc::wire::ObservedRole::Follower as i32,
+            incarnation: vec![3; 16],
+            applied_prefix: None,
+        };
+        assert_eq!(
+            ReplicaSample::try_from(good.clone())
+                .unwrap()
+                .applied_prefix,
+            None
+        );
+        for bad in [
+            grpc::wire::ReplicaSample {
+                term: None,
+                ..good.clone()
+            },
+            grpc::wire::ReplicaSample {
+                role: 0,
+                ..good.clone()
+            },
+            grpc::wire::ReplicaSample {
+                role: 27,
+                ..good.clone()
+            },
+            grpc::wire::ReplicaSample {
+                incarnation: vec![0; 16],
+                ..good.clone()
+            },
+            grpc::wire::ReplicaSample {
+                incarnation: vec![],
+                ..good
+            },
+        ] {
+            assert!(ReplicaSample::try_from(bad).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn read_hint_rejects_unready_and_treats_legacy_visibility_as_unknown() {
         let _resources = test_resource_guard().await;
