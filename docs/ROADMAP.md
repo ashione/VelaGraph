@@ -20,7 +20,7 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 ## 当前开发优先级
 
-按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据。
+按[发布计划](RELEASE_PLAN.md)，v0.0.3 的静态多图路由、合格副本选择与有界写并发优先于 v0.0.2 的后续实现。已合入的能力和入口见[当前状态](CURRENT_STATUS.md)。同机多进程测试、[#442 的容器回归](https://github.com/ashione/VelaGraph/issues/442)和 [#397 的物理多机验收](https://github.com/ashione/VelaGraph/issues/397)各自记录证据；托管容器记录可用[离线校验器](../scripts/raft-compose/README.md)复核，不能替代物理多机结果。
 
 ## 发布与规划更新（2026-11-19）
 

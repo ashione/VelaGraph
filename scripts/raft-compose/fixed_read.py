@@ -34,6 +34,14 @@ LABEL_EDGES = [(3, 10, SOURCE, TARGET, "knows"), (5, 11, SOURCE, TARGET, "ignore
                (8, 15, TARGET, TEAM, "ignores")]
 
 
+def compose_provenance():
+    checkout = Path(__file__).resolve().parent
+    revision, tree = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
+    return dict(revision=revision, tree=tree, run_id=os.getenv("GITHUB_RUN_ID"),
+                attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
+
+
 def post(address, action, body):
     request = Request(f"http://{address}/preview1/{action}", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
@@ -410,7 +418,8 @@ def scenario(binary, root, topology, placement=None):
             if new_version <= old_version:
                 raise RuntimeError("writer did not advance the certified version")
             current = read_cut(recovered, new_version, [10, *range(20, last + 1)])
-            elapsed = time.monotonic() - start
+            verified = time.monotonic()
+            elapsed = verified - start
             stop.set()
             worker.join(8)
             if worker.is_alive() or elapsed > 30:
@@ -436,6 +445,7 @@ def scenario(binary, root, topology, placement=None):
                         interrupted_write=failure, unavailable_write=unavailable,
                         old_leader=[old_name, victim], new_leader=[new_name, new_status],
                         recovered_write=dict(external_id=bytes([retry["edge"]] * 16).hex(), **retry),
+                        recovery_clock=dict(kill_begin=start, first_v8=first_done, verified=verified),
                         kill_to_write_ack_seconds=retry["received"]-start,
                         kill_to_old_seconds=first_done-start, kill_to_verified_seconds=elapsed)
     finally:
@@ -545,8 +555,7 @@ def main():
         result.update(containers=containers, killed_container=victim, exit_code=137)
         result["quorum_loss"].update(killed_container=follower, exit_code=137)
         result.update(image=image_id, member_sha256=sha256(args.member), gateway_sha256=sha256(args.gateway),
-                      revision=subprocess.check_output(["git", "-C", str(Path(__file__).resolve().parent),
-                                                        "rev-parse", "HEAD"], text=True).strip(),
+                      **compose_provenance(),
                       environment="single-host Docker Compose")
         (root / "result.json").write_text(json.dumps(result, indent=2))
         print(f"PASS: fixed V={result['before']['version']}, newer V={result['current']['version']}")
