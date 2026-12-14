@@ -53,6 +53,21 @@ fn startup_result<T>(
     })
 }
 
+// Snapshot clusters bootstrap only after all children own their Raft listeners.
+// Publish complete pairs atomically in the child's private temporary directory.
+fn report_bound(
+    dir: &str,
+    stage: &str,
+    id: u64,
+    pair: [std::net::SocketAddr; 2],
+) -> anyhow::Result<()> {
+    let path = std::path::Path::new(dir).join(stage);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&(std::process::id(), id, pair))?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut id = None;
@@ -66,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
     let mut shard = None;
     let mut epoch = None;
     let mut trusted = false;
+    let mut report_addresses = false;
     let args: Vec<String> = serde_json::from_str(
         &std::env::var("VELA_TYPED_TEST_NODE_ARGS").context("test fixture arguments")?,
     )?;
@@ -73,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--allow-insecure-development" => trusted = true,
+            "--report-bound" => report_addresses = true,
             "--grpc-snapshot" => {
                 grpc_snapshot_addr = Some(args.next().context("--grpc-snapshot needs a value")?)
             }
@@ -112,13 +129,21 @@ async fn main() -> anyhow::Result<()> {
             id,
             raft_addr,
             control_addr,
-            data_dir: data_dir.into(),
+            data_dir: (&data_dir).into(),
         })
         .await,
         id,
         "tcp-node-start",
     )?;
 
+    if report_addresses {
+        report_bound(
+            &data_dir,
+            "peer.json",
+            id,
+            [node.raft_addr.parse()?, node.control_addr.parse()?],
+        )?;
+    }
     if let Some(spec) = bootstrap {
         let members = parse_members(&spec)?;
         startup_result(node.bootstrap(members).await, id, "bootstrap")?;
@@ -179,6 +204,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     if let Some(grpc) = &grpc_snapshot {
+        if report_addresses {
+            report_bound(
+                &data_dir,
+                "graph.json",
+                id,
+                [service.local_addr(), grpc.local_addr()],
+            )?;
+        }
         println!("grpc-snapshot={}", grpc.local_addr());
     }
     eprintln!("WARNING: plaintext unauthenticated development service; trusted network only");
