@@ -35,6 +35,9 @@ overwrite its bytes is outside the safe API contract.
 
 ## Selecting a graph and logical partition
 
+See [graph selection across a gateway replacement](STATIC_GRAPH_INGRESS.md)
+for the migration contract and the limits of unqualified managed retries.
+
 The Rust D3 client can configure a fixed `routing::directory::GraphDirectory`
 with 1–32 entries. Each entry associates a nonzero, operator-assigned `GraphId`
 with its own metadata resolver, independent data groups and a
