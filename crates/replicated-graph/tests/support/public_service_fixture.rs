@@ -150,7 +150,7 @@ struct NodeReady {
     control: SocketAddr,
     graph: Option<SocketAddr>,
 }
-/// Fresh-node test bootstrap only. No snapshot installation or production
+/// Fresh bootstrap or explicit single-voter reopen. No snapshot installation or production
 /// restoration/activation bypass is introduced by the public service executable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "private independent node-process entrypoint"]
@@ -173,29 +173,48 @@ async fn public_service_node_child() -> anyhow::Result<()> {
             );
         }
     }
-    let voters = if quorum { vec![1, 2, 3] } else { vec![1] };
-    node.raft
-        .initialize(
-            voters
-                .into_iter()
-                .map(|id| (id, openraft::BasicNode::default()))
-                .collect::<BTreeMap<_, _>>(),
-        )
+    // A test can reserve the control and graph ports across a real restart.
+    let mut control_bind = "127.0.0.1:0".parse::<SocketAddr>()?;
+    let mut graph_bind = control_bind;
+    let pinned = directory.join("bindings.json");
+    if pinned.try_exists()? {
+        assert!(shard == 8 && internal_grpc && !quorum);
+        [control_bind, graph_bind] = serde_json::from_slice(&fs::read(pinned)?)?;
+        assert!(control_bind.ip().is_loopback() && graph_bind.ip().is_loopback());
+    }
+    let previous = directory.join("previous.json");
+    if previous.try_exists()? {
+        let previous: NodeReady = serde_json::from_slice(&fs::read(previous)?)?;
+        assert_eq!(
+            (previous.control, previous.graph),
+            (control_bind, Some(graph_bind))
+        );
+        assert!(shard == 8 && internal_grpc && !quorum);
+        assert!(node.raft.is_initialized().await?);
+        node.raft
+            .wait(Some(BUDGET))
+            .current_leader(1, "reopened voter")
+            .await?;
+        node.raft.ensure_linearizable().await?;
+    } else {
+        let voters = if quorum { vec![1, 2, 3] } else { vec![1] };
+        node.raft
+            .initialize(
+                voters
+                    .into_iter()
+                    .map(|id| (id, openraft::BasicNode::default()))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .await?;
+        tokio::time::timeout(BUDGET, async {
+            while node.raft.ensure_linearizable().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await?;
-    tokio::time::timeout(BUDGET, async {
-        while node.raft.ensure_linearizable().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
-    activate_fixture_shard(&node, shard).await?;
-    let managed = Server::bind(
-        node.clone(),
-        identity(shard),
-        "127.0.0.1:0".parse()?,
-        BUDGET,
-    )
-    .await?;
+        activate_fixture_shard(&node, shard).await?;
+    }
+    let managed = Server::bind(node.clone(), identity(shard), control_bind, BUDGET).await?;
     let control = managed.local_addr();
     let graph = if shard != 9 {
         Some(
@@ -208,11 +227,8 @@ async fn public_service_node_child() -> anyhow::Result<()> {
     let graph_grpc = if internal_grpc {
         if let Some(graph) = graph.as_ref() {
             Some(
-                replicated_graph::remote::grpc::GrpcSnapshotService::start(
-                    graph,
-                    "127.0.0.1:0".parse()?,
-                )
-                .await?,
+                replicated_graph::remote::grpc::GrpcSnapshotService::start(graph, graph_bind)
+                    .await?,
             )
         } else {
             None
@@ -298,6 +314,19 @@ impl NodeProcess {
         quorum: bool,
     ) -> anyhow::Result<Self> {
         let directory = tempfile::tempdir()?;
+        let (child, ready) = Self::spawn(directory.path(), shard, internal_grpc, quorum).await?;
+        Ok(Self {
+            child,
+            _directory: directory,
+            ready,
+        })
+    }
+    async fn spawn(
+        directory: &Path,
+        shard: u64,
+        internal_grpc: bool,
+        quorum: bool,
+    ) -> anyhow::Result<(Child, NodeReady)> {
         let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--ignored",
@@ -305,7 +334,7 @@ impl NodeProcess {
                 "public_service_node_child",
                 "--nocapture",
             ])
-            .env(CHILD_ENV, directory.path())
+            .env(CHILD_ENV, directory)
             .env(
                 "VELAGRAPH_PUBLIC_SERVICE_QUORUM",
                 if quorum { "1" } else { "0" },
@@ -325,7 +354,7 @@ impl NodeProcess {
                     child.try_wait()?.is_none(),
                     "node child exited before readiness"
                 );
-                if let Ok(bytes) = fs::read(directory.path().join("ready.json")) {
+                if let Ok(bytes) = fs::read(directory.join("ready.json")) {
                     let ready: NodeReady = serde_json::from_slice(&bytes)?;
                     anyhow::ensure!(ready.pid == child.id(), "stale node readiness");
                     return Ok::<_, anyhow::Error>(ready);
@@ -335,11 +364,7 @@ impl NodeProcess {
         })
         .await;
         match result {
-            Ok(Ok(ready)) => Ok(Self {
-                child,
-                _directory: directory,
-                ready,
-            }),
+            Ok(Ok(ready)) => Ok((child, ready)),
             other => {
                 let _ = child.kill();
                 let _ = child.wait();
