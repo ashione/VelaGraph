@@ -207,3 +207,42 @@ ordinal or incorrect fixed-version read fails the comparison. Both partitions
 are checked after every committed patch at its exact version. The output
 characterizes this two-in-flight fixture with timing enabled; production
 throughput, remote CPU/I/O attribution and scheduling changes remain open.
+
+## Paired public Submit and original-ID retry (#127)
+
+Use a quiet Linux host and a fresh output directory outside the checkout.
+This ignored test uses one test executable for the client, gateway and all
+three child roles. Record the Git tree, Cargo profile, executable SHA-256,
+CPU tick frequency, page size and filesystem behind `TMPDIR` with the output.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  submit_overhead::paired_submit_overhead -- --exact --ignored --nocapture --test-threads=1
+```
+
+A disables gateway phase timing and B enables it. After an excluded A and B,
+eight independent trials run sequentially in ABBA then BAAB order. Each starts
+three fresh single-voter RocksDB groups (coordinator 9 and partitions 7 and 8,
+LegacyCountV1) with loopback gRPC. Two seed creates warm the public client and
+establish V2. Four serial marker patches alternate partitions. Each is followed
+immediately by the identical Submit on the same client, under the same 15 s
+per-call budget. No concurrent workload or background sampler is added.
+
+Only a complete run emits `paired_submit: ` JSON. In each sample, group the
+eight `calls` by `retry` and take the mean of the four `wall_ns` values per
+group. Compare B minus A in adjacent pairs and report both block differences
+alongside the raw spread. Each interval covers one client request through
+decoded response. Enabled `handler_ns` is nested. Disabled samples have no
+receiver and report null. Resource counters bracket all eight calls together
+and follow the owned-process rules above. They include fixture work. The
+owner runs both client and gateway.
+
+Outside those intervals the test checks exact Status receipts, distinct
+transactions, a rejected changed command, both partitions at V2 through V6
+and the fresh latest version. It compares outcomes across trials after
+checking run-local transaction IDs and session identities within each trial.
+Enabled runs also require the measured reports in order and check that the
+retry skips snapshot, validation and admission. Startup, readback, report
+draining and the rejected command are excluded from the latency comparison.
+Four pairs on a shared host cannot isolate scheduler and storage noise. Keep
+negative deltas and avoid inferring throughput or a performance threshold.
