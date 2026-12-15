@@ -137,6 +137,18 @@ run the opt-in variant on a fresh fixture.
 python3 scripts/raft-compose/fixed_overlap.py --verify-fixture --member "$MEMBER" --gateway "$GATEWAY" --image "$RUNTIME_IMAGE"
 ```
 
+On GitHub, select **CI → Run workflow → verify_fixture** on main. The same
+mode runs for the same-repository PR from `v003/442-compose-verified-fixture`
+to main. It adds probes to the existing held-reply election in Linux Test.
+Other runs keep their usual fixture. To check the extracted
+`fixed-compose-*` artifact, add `--require-fixture` to the strict
+`verify_hosted_evidence.py --require-network-cut` command. This requires
+the overlap directory's own before/after and wrong-owner reports, bound to
+its observed leader routes, gateway sessions and container IDs. The separate
+placement drill alone cannot satisfy it. Both drills run on one Docker host.
+Routing to the new leader is explicit. Physical multi-host acceptance remains
+in #397.
+
 The driver first requires an empty certified V0. In `overlap.json`, each
 `placement` phase maps the V8 vertices and source-owned edges to services
 and container IDs, with expected and observed keys. Native runs record

@@ -217,6 +217,42 @@ def overlap(run, root, *, variant=None):
     return (d["v8_complete"]["elapsed_ms"] / 1000, d["original_id_visible"]["elapsed_ms"] / 1000)
 
 
+def verify_fixture(run, root, placement_sessions):
+    """Check the extra observations against this overlap's own election."""
+    events = {e["stage"]: e for e in run["events"]}
+    placement({**run, "containers": run["members"]}, root)
+    for phase, key, stage in (("before", "old_leader", "original_leader"),
+                              ("after", "new_leader", "replacement_leader")):
+        name, status = run[key]
+        event = events[stage]
+        routes = event["routes"]
+        require(name == event["name"] and status["term"] == event["term"]
+                and status["identity"] == routes["members"][0]["identity"]
+                and status["voters"] == [1, 2, 3], f"{phase} election mismatch")
+        rows = load(root / f"{phase}-placement.json")
+        require(f.fixed_inventory(rows, routes, run["members"], 8) == run["placement"][phase],
+                f"{phase} inventory differs from overlap routes")
+
+    original = events["original_leader"]["routes"]
+    replacement = events["replacement_leader"]["routes"]
+    require(original["coordinator"] == replacement["coordinator"]
+            and original["binding"] == replacement["binding"]
+            and original["members"][1] == replacement["members"][1], "mixed overlap routes")
+    fixed_cut(run["before"], 8, [10])
+    before, after = run["before"]["incarnation"], run["recovered_v8"]["incarnation"]
+    require(before not in placement_sessions and after not in placement_sessions, "borrowed placement session")
+    require(before != after and run["minority"]["baseline"]["incarnation"] == after
+            and run["minority"]["version"] == 12, "mixed fixture sessions or version")
+    label_paths(run["label_paths"], before, after)
+    require(events["original_id_visible"]["receipt"]["status"]["visible"] is True
+            and run["duplicate_receipt"]["status"]["visible"] is True, "missing visible retry")
+    end = (events["minority_rejected"]["monotonic_ns"] - events["kill_begin"]["monotonic_ns"]) / 1e6
+    elapsed = run["labels_recovered_ms"]
+    require(max(events[k]["elapsed_ms"] for k in ("v8_complete", "original_id_visible"))
+            <= elapsed <= min(end, 30_000), "label recovery outside the paired recovery window")
+    return elapsed / 1000
+
+
 def verify_build(reports, revision, tree, actions_run, member_sha, gateway_sha):
     require(isinstance(tree, str) and re.fullmatch("[0-9a-f]{40}", tree), "expected checkout tree required")
     require(actions_run and len(actions_run) == 2 and
@@ -360,7 +396,7 @@ def network_cut(root, revision, tree, actions_run, member_sha, gateway_sha):
 
 
 def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run=None,
-           member_sha=None, gateway_sha=None, image_id=None, excluded_containers=()):
+           member_sha=None, gateway_sha=None, image_id=None, excluded_containers=(), require_fixture=False):
     fixed = only(root, "velagraph-fixed-compose-*/result.json")
     held = only(root, "fixed-overlap-*/overlap.json")
     result, run = load(fixed), load(held)
@@ -417,7 +453,11 @@ def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run
     if not allow_legacy_overlap:
         visible = next(e["receipt"] for e in run["events"] if e["stage"] == "original_id_visible")
         require(run["duplicate_receipt"] == visible, "duplicate acknowledgement mismatch")
-    return {"mode": "legacy-content-only" if allow_legacy_overlap else "strict",
+    extra = {}
+    if require_fixture:
+        require(not allow_legacy_overlap, "verified fixture requires strict build provenance")
+        extra["overlap_labels_seconds"] = verify_fixture(run, held.parent, (before, after))
+    return {**extra, "mode": "legacy-content-only" if allow_legacy_overlap else "strict",
             "environment": result["environment"], "revision": revision,
             "overlap_revision_recorded": "revision" in run,
             "placement_fixed_v8_seconds": result["kill_to_old_seconds"],
@@ -433,6 +473,8 @@ def main():
     parser.add_argument("--actions-run", nargs=2, metavar=("RUN_ID", "ATTEMPT"))
     parser.add_argument("--member-sha256", help="digest of the fixture executable selected by Cargo")
     parser.add_argument("--gateway-sha256", help="digest of the graph-service executable")
+    parser.add_argument("--require-fixture", action="store_true",
+                        help="require same-election V8 inventories and label paths in the overlap")
     parser.add_argument("--require-network-cut", action="store_true",
                         help="also require the native link-cut drill from this exact build and run")
     parser.add_argument("--allow-legacy-overlap", action="store_true",
@@ -443,7 +485,7 @@ def main():
             raise ValueError("network cut requires strict build provenance")
         summary = verify(args.root, args.revision, allow_legacy_overlap=args.allow_legacy_overlap,
                          tree=args.tree, actions_run=args.actions_run, member_sha=args.member_sha256,
-                         gateway_sha=args.gateway_sha256)
+                         gateway_sha=args.gateway_sha256, require_fixture=args.require_fixture)
         if args.require_network_cut:
             summary["network_cut"] = network_cut(args.root, args.revision, args.tree, args.actions_run,
                                                  args.member_sha256, args.gateway_sha256)
