@@ -43,6 +43,89 @@ fn check_rows(view: &GraphSnapshot, version: u64, label: &str) -> anyhow::Result
     Ok(())
 }
 
+async fn reopen(
+    root: &Path,
+    expected: &Capture,
+) -> anyhow::Result<d2_raft::cohort_reads::SnapshotSession> {
+    generation::read_snapshot(
+        root,
+        expected.receipt.local_sha256,
+        &authority(),
+        &binding(),
+        1,
+        limit(),
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+// Both digest guards currently return untyped errors. Do not count a
+// missing file or a session acquisition failure as a successful control.
+fn check_rejection(error: &anyhow::Error) {
+    assert!(!error.is::<std::io::Error>(), "{error:#}");
+    assert!(!error.is::<d2_raft::cohort_reads::Error>(), "{error:#}");
+}
+
+// Change only the offline selection. The caller keeps the producer digest
+// associated with the requested graph, independently of the directory.
+async fn check_offline_selection(output: &Path, captures: [&Capture; 2]) -> anyhow::Result<()> {
+    let mut pinned = Vec::new();
+    for capture in captures {
+        let root = output.join(capture.label);
+        let view = GraphSnapshot::from_session(reopen(&root, capture).await?)?;
+        check_rows(&view, 1, capture.label)?;
+        pinned.push(view);
+    }
+    let [first, second] = captures;
+    for (capture, other) in [(first, second), (second, first)] {
+        let error = reopen(&output.join(other.label), capture)
+            .await
+            .unwrap_err();
+        check_rejection(&error);
+        eprintln!(
+            "V1 graph={} other_root={} rejected={error:#}",
+            capture.scope.graph_id, other.scope.graph_id
+        );
+    }
+
+    // Both replicas use group 7, node 1 and vertex 1. Exchange the complete
+    // offline replicas between calls, leaving both authentic selectors intact.
+    let left = output.join(first.label).join("7");
+    let right = output.join(second.label).join("7");
+    let swap = || -> std::io::Result<()> {
+        let spare = output.join("spare");
+        fs::rename(&left, &spare)?;
+        fs::rename(&right, &left)?;
+        fs::rename(spare, &right)
+    };
+    swap()?;
+    for (capture, view) in captures.into_iter().zip(&pinned) {
+        let root = output.join(capture.label);
+        let manifest = generation::SelectedManifest::read(
+            &root,
+            capture.receipt.local_sha256,
+            &authority(),
+            &binding(),
+            1,
+        )?;
+        d2_raft::verify_physical_checkpoint(root.join("7"), 7, 1)?;
+        let (_, expected) = manifest.replicas().find(|(group, _)| *group == 7).unwrap();
+        let actual = Sha256::digest(fs::read(root.join("7/checkpoint.json"))?);
+        assert_ne!(expected, <[u8; 32]>::from(actual));
+        let error = reopen(&root, capture).await.unwrap_err();
+        check_rejection(&error);
+        eprintln!(
+            "V1 graph={} intact_selector=true valid_group_7=true mixed_rejected={error:#}",
+            capture.scope.graph_id
+        );
+        check_rows(view, 1, capture.label)?;
+        let [c, a, b] = &capture.nodes;
+        check_rows(&snapshot(&graph(c, a, b)).await, 2, capture.label)?;
+    }
+    swap()?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_graph_receipts_restore_only_at_their_configured_scope() -> anyhow::Result<()> {
     let scratch = tempfile::tempdir()?;
@@ -158,6 +241,8 @@ async fn independent_graph_receipts_restore_only_at_their_configured_scope() -> 
             );
         }
     }
+
+    check_offline_selection(output.path(), [&captures[0], &captures[1]]).await?;
 
     for Capture {
         scope,

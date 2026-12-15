@@ -303,6 +303,20 @@ cargo test --locked -p replicated-graph --lib \
   -- --exact --nocapture --test-threads=1
 ```
 
+After transport, keep using the local digest from that graph's independently
+retained receipt when calling `generation::read_snapshot`. The same test opens
+both V1 images with identical cohort settings and vertex IDs. Each rejects
+the other directory. Exchanging just the two group 7 directories also prevents
+both sessions from opening, even though the selectors and individual physical
+replicas still verify separately. Pinned V1 and live V2 reads keep their own
+rows. Putting the replicas back allows both offline sessions to reopen.
+
+The local reader takes a digest and cut. It has no GraphID parameter. Selecting
+both a different directory and its matching receipt would open that other
+graph. A host must retain the scope-to-receipt association across restore and
+reopen. This single-host test uses private offline directories between reads
+and exercises no live switch or tenant authorization.
+
 Each stage, publication, verification or restore call gets one configured timeout. Each
 uses at most 65 groups (the coordinator and up to 64 members), one transfer at a
 time. File count and logical payload bytes are charged across the whole cohort.
