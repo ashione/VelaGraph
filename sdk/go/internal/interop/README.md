@@ -124,6 +124,33 @@ the repeated-ID fixture above, so compare methods within the same fixture.
 At 32 IDs the SDK batch saved 1.23 ms at p50 versus text Open. At 8 IDs
 the SDK batch had a higher p95 than text Open in this 20-trial sample.
 
+## Conditional edge batch recovery
+
+Run the normal process check from the repository root after building the Go
+client above.
+
+```sh
+VELAGRAPH_GO_INTEROP_BIN="$PWD/sdk/go/interop" \
+  cargo test --locked -p replicated-graph --test public_service_go_process \
+  go_client_against_real_managed_service -- --ignored --exact --nocapture
+```
+
+The Go client creates four parallel `link` edges within one partition.
+The first three lack a marker and the fourth has an explicit null. Requiring
+a missing marker on the last row must fail with `PRECONDITION_FAILED`,
+an absent status and all original amounts at the same latest version.
+
+With the corrected condition, a test adapter withholds one visible Submit
+response after gRPC receives it. The caller uses the original external ID and
+ordered command to recover the receipt through Status. A fresh session must
+see all four updates **before** replay. Replaying the now-stale conditions
+must return the same transaction and ordinal. Changing one patch or swapping
+two rows must fail both Status and Submit with `IDENTITY_MISMATCH`. The test
+checks both path directions, edge IDs and amounts on the pinned and latest
+views. It runs after any optional timing samples. This models application-level
+acknowledgment loss on one host. It does not simulate a transport failure,
+cross-shard atomic updates, topology changes or CDC.
+
 ## Run against a fresh fixture
 
 ```sh
