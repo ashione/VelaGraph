@@ -91,6 +91,32 @@ admitted ID returns its original decision. An explicit retry of the independent
 create commits at V=2. The conflicting create fails validation. This same-build
 comparison checks admission and recovery behavior under the existing submit mutex.
 
+## Correlating participant PrepareRetained with durable writes
+
+An operator-owned test can start a durable node with
+`Node::start_durable_with_write_timing` and its own 64-record receiver.
+Ordinary nodes do not read the diagnostic clock. Only completed Raft log
+append and active-member apply database writes can produce samples. A full
+or disconnected channel drops reports and counts loss. No command contents,
+graph data, client IDs or transaction IDs are recorded.
+
+Each batch carries its first and last full Raft log ID, actual entry count,
+group, node and startup incarnation. Times are monotonic relative to the
+local sink origin. Compare within one receiver and node incarnation only.
+Write duration covers the RocksDB synchronous call; size is serialized batch
+bytes. Member apply entry to database write includes verifying the archive,
+reducing commands, and staging metadata. Time between append completion and
+member apply entry remains unattributed. Reports exclude delivery and work
+after the state database returns, and do not measure a device fsync separately.
+
+The Linux process regression
+`matches_prepare_append_and_apply_to_public_receipt` verifies the original
+public gRPC receipt against the exact PrepareRetained entry in the reopened
+participant log. It accepts a timing pair only for two successful singleton
+batches at that same log ID, from the independently observed leader instance,
+with no dropped reports. A shared write batch must be reported as a whole;
+it cannot supply a per-command duration. The fixture uses single voters.
+
 ## Lifecycle attribution
 
 The existing release lifecycle runner explicitly sets

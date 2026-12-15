@@ -45,6 +45,9 @@ mod adjacency_audit;
 #[path = "support/compose_fixed_member.rs"]
 mod compose_fixed;
 
+#[path = "support/managed_storage_timing.rs"]
+mod managed_storage_timing;
+
 #[path = "support/participant_observation.rs"]
 mod participant_observation;
 

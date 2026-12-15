@@ -19,6 +19,7 @@ mod d1;
 mod decision_segments;
 mod durable_log_store;
 mod durable_worker;
+pub mod durable_write_timing;
 mod log_store;
 pub mod managed_rpc;
 mod network;

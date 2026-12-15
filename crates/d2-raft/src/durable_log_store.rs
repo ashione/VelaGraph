@@ -6,6 +6,7 @@
 //! process restart.
 
 use crate::durable_worker::{stopped, terminate, DurableWorker, Phase};
+use crate::durable_write_timing::{Kind, LogBatch, Sink};
 use std::fmt::Debug;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
@@ -83,25 +84,43 @@ struct Publication {
 
 struct DurableLogStoreInner {
     db: DB,
+    write_timing: Option<Sink>,
 }
 
 impl DurableLogStore {
     /// Open or create the log database at `path`.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::open_with_timing(path, None)
+    }
+
+    fn open_with_timing(
+        path: impl AsRef<Path>,
+        write_timing: Option<Sink>,
+    ) -> anyhow::Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.set_compression_type(DBCompressionType::None);
         let db = DB::open(&options, path.as_ref())?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(DurableLogStoreInner { db })),
+            inner: Arc::new(Mutex::new(DurableLogStoreInner { db, write_timing })),
             publication: None,
         })
     }
     /// Validate the two persisted boundaries before OpenRaft can replay or
     /// clean up logs. Neither store has been handed to a worker at this point.
     pub(crate) async fn open_for_node(dir: &Path) -> anyhow::Result<(Self, DurableWorker)> {
-        let mut logs = Self::open(dir.join("raft.db"))?;
-        let state = Arc::new(StateMachine::open(dir.join("state.db"))?);
+        Self::open_for_node_with_timing(dir, None).await
+    }
+
+    pub(crate) async fn open_for_node_with_timing(
+        dir: &Path,
+        write_timing: Option<Sink>,
+    ) -> anyhow::Result<(Self, DurableWorker)> {
+        let mut logs = Self::open_with_timing(dir.join("raft.db"), write_timing.clone())?;
+        let state = Arc::new(StateMachine::open_with_timing(
+            dir.join("state.db"),
+            write_timing,
+        )?);
         let applied = state.applied().await;
         let purged = {
             let inner = logs.inner.lock().await;
@@ -261,9 +280,24 @@ impl DurableLogStoreInner {
     }
 
     fn write_batch(&self, batch: WriteBatch) -> Result<(), StorageError<NodeId>> {
+        self.write_batch_at(batch, None)
+    }
+
+    fn write_batch_at(
+        &self,
+        batch: WriteBatch,
+        span: Option<LogBatch>,
+    ) -> Result<(), StorageError<NodeId>> {
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.db.write_opt(batch, &options).map_err(write_error)
+        let result = if let (Some(span), Some(sink)) = (span, &self.write_timing) {
+            sink.measure(Kind::LogAppend, span, None, batch.size_in_bytes(), || {
+                self.db.write_opt(batch, &options)
+            })
+        } else {
+            self.db.write_opt(batch, &options)
+        };
+        result.map_err(write_error)
     }
 
     fn last_log_id(&self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
@@ -482,12 +516,16 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
         let inner = self.inner.lock().await;
         blocking_section(|| {
             let mut batch = WriteBatch::default();
+            let mut span = None;
             for entry in entries {
+                if inner.write_timing.is_some() {
+                    LogBatch::note(&mut span, entry.log_id);
+                }
                 let key = log_key(entry.log_id.index);
                 let value = serde_json::to_vec(&entry).map_err(write_error)?;
                 batch.put(key, value);
             }
-            inner.write_batch(batch)?;
+            inner.write_batch_at(batch, span)?;
             callback.log_io_completed(Ok(()));
             Ok(())
         })
@@ -535,6 +573,7 @@ mod tests {
         let mut options = Options::default();
         options.create_if_missing(true);
         let inner = DurableLogStoreInner {
+            write_timing: None,
             db: DB::open(&options, directory.path()).unwrap(),
         };
         // Malformed adjacent rows make accidental out-of-range decoding observable.
@@ -755,6 +794,7 @@ pub(crate) fn validate_checkpoint_log(
     snapshot: Option<LogId<NodeId>>,
 ) -> anyhow::Result<CheckpointLogBoundary> {
     let inner = DurableLogStoreInner {
+        write_timing: None,
         db: DB::open_for_read_only(&Options::default(), path, false)?,
     };
     let purged = inner.last_purged()?;
