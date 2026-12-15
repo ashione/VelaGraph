@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 
+from fixed_overlap import run as run_overlap
 from fixed_read import MEMBERS, fixed_inventory, scenario
 from fixed_two_gateways import drill as session_ownership_scenario
 from run import ROOT, sha256
@@ -163,9 +164,14 @@ def main():
     parser.add_argument("--gateway", required=True, type=Path)
     parser.add_argument("--placement-probe", type=Path,
                         help="host managed_process executable for exact-version key checks")
-    parser.add_argument("--session-ownership", action="store_true",
-                        help="check old and replacement gateway ownership in the same placement fixture")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--session-ownership", action="store_true",
+                      help="check old and replacement gateway ownership in the same placement fixture")
+    mode.add_argument("--prepared-overlap", action="store_true",
+                      help="hold real Terminal and Prepared replies across the same placement election")
     args = parser.parse_args()
+    if args.prepared_overlap and not args.placement_probe:
+        parser.error("--prepared-overlap requires --placement-probe")
     if args.session_ownership and not args.placement_probe:
         parser.error("--session-ownership requires --placement-probe")
     root = Path(tempfile.mkdtemp(prefix="velagraph-fixed-external-"))
@@ -173,6 +179,8 @@ def main():
     result = dict(environment="externally managed fixture", physical_hosts_verified=False,
                   placement_mode="fixed-version-inventory" if args.placement_probe else "not-requested",
                   scenario="session-ownership" if args.session_ownership else "write-retry")
+    if args.prepared_overlap:
+        result.update(scenario="prepared-overlap", events=[])
     try:
         if not all(p.is_file() and os.access(p, os.X_OK) for p in (args.control, args.gateway)):
             raise ValueError("control and gateway must be executable files")
@@ -185,7 +193,15 @@ def main():
         for name, _, _ in MEMBERS:
             cluster.ready(name)
         placement = ExternalPlacement(args.placement_probe.resolve(), root, cluster) if args.placement_probe else None
-        if args.session_ownership:
+        if args.prepared_overlap:
+            opts = argparse.Namespace(member=placement.helper, gateway=args.gateway.resolve(), image=None,
+                                      write_load=False, retained_page=False, read_traffic=False, late_replies=False)
+            run_overlap(opts, root, cluster, result, placement=placement)
+            if not {"before", "recovered_v8", "reread_v8", "v9", "duplicate_receipt", "minority",
+                    "labels_recovered_ms", "label_paths"} <= result.keys():
+                raise RuntimeError("incomplete prepared overlap receipts")
+            verification = dict(placement=result["placement"])
+        elif args.session_ownership:
             verification = session_ownership_scenario(root, args.gateway.resolve(), cluster, placement)
         else:
             verification = scenario(args.gateway.resolve(), root, cluster, placement)
@@ -204,7 +220,8 @@ def main():
         raise
     finally:
         (root / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"PASS: fixed V={result['before']['version']}, newer V={result['current']['version']}")
+    current = result["v9"] if args.prepared_overlap else result["current"]
+    print(f"PASS: fixed V={result['before']['version']}, newer V={current['version']}")
 
 
 if __name__ == "__main__":
