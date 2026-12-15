@@ -149,7 +149,7 @@ struct Io {
 }
 
 #[derive(Serialize)]
-struct ProcessSample {
+pub(super) struct ProcessSample {
     cpu_memory: Option<CpuMemory>,
     io: Option<Io>,
 }
@@ -167,7 +167,7 @@ fn bounded_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn process_sample(pid: u32) -> ProcessSample {
+pub(super) fn process_sample(pid: u32) -> ProcessSample {
     let root = Path::new("/proc").join(pid.to_string());
     ProcessSample {
         cpu_memory: bounded_text(&root.join("stat")).and_then(|text| parse_stat(&text, pid)),

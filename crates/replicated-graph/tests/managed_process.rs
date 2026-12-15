@@ -1847,6 +1847,9 @@ async fn exact_old_prefix_captures_while_other_transactions_commit() -> anyhow::
 #[path = "support/dynamic_query_model.rs"]
 mod dynamic_query_model;
 
+#[path = "support/submit_overhead.rs"]
+mod submit_overhead;
+
 #[path = "support/lifecycle_metrics.rs"]
 mod lifecycle_metrics;
 use lifecycle_metrics::Metrics;
