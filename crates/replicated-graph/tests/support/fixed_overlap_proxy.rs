@@ -108,7 +108,10 @@ fn observation(req: &wire::Request, reply: &wire::Reply) -> Option<serde_json::V
 
 // Opt-in: wait for the real coordinator's successful durable Decision command.
 // The Unit reply is not a public visible receipt; no participant sync is inferred.
-fn coordinator_commit(req: &wire::Request, reply: &wire::Reply) -> Option<serde_json::Value> {
+pub(super) fn coordinator_commit(
+    req: &wire::Request,
+    reply: &wire::Reply,
+) -> Option<serde_json::Value> {
     let id = req.identity.as_ref()?;
     if id.group != 9
         || reply.identity.as_ref() != Some(id)
