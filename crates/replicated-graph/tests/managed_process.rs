@@ -212,6 +212,129 @@ async fn independent_managed_processes_partial_commit_and_durable_recovery() -> 
     })
     .await?
 }
+
+struct DecidedEdge<'a> {
+    graph: GraphCohort<'a>,
+    write: Write,
+    plan: replicated_graph::managed_graph::Plan,
+    record: RequestRecord,
+    decided: Journal,
+    ordinal: u64,
+}
+
+// Share the actual two-participant decision boundary. Each caller controls
+// which participant consumes the committed prefix first.
+async fn decide_edge_at_three<'a>(
+    c_client: &'a Client,
+    a_client: &'a Client,
+    b_client: &'a Client,
+) -> anyhow::Result<DecidedEdge<'a>> {
+    let edge = CrossEdge {
+        id: 10,
+        from: VertexRef {
+            partition: 7,
+            id: 1,
+        },
+        to: VertexRef {
+            partition: 8,
+            id: 1,
+        },
+        label: "knows".into(),
+        properties: BTreeMap::new(),
+    };
+    let write = Write {
+        external_id: [3; 16],
+        mutation: Mutation::CreateEdge {
+            edge: EdgeData::from(edge.clone()),
+        },
+    };
+    // Controlled failure boundary: the trusted fixture prepares and admits the
+    // same canonical command as the gateway and stops before either apply.
+    let graph = GraphCohort::from_endpoints(
+        NodeRef::Remote(c_client),
+        authority(),
+        1,
+        vec![
+            (NodeRef::Remote(a_client), target(7)),
+            (NodeRef::Remote(b_client), target(8)),
+        ],
+    );
+    let snapshot = graph
+        .snapshot(None, limit(), Duration::from_secs(60))
+        .await?;
+    let candidate = snapshot.prepare_edge(&edge)?;
+    let canonical = serde_json::to_vec(&("managed-graph-command-v1", binding(), &write.mutation))?;
+    let plan = graph
+        .admit_request(write.external_id, canonical, &candidate)
+        .await?;
+    let c = NodeRef::Remote(c_client);
+    let admitted = c.journal(&authority(), 1).await?;
+    let record = admitted
+        .request(write.external_id)
+        .context("admitted request")?
+        .clone();
+    let durable = d2_raft::request_plans::Plan::decode(&record.payload)
+        .map_err(|e| anyhow!("plan decode: {e:?}"))?;
+    assert_eq!(durable.parts.len(), 2);
+    // Internal transport must recover by transaction ID, not accidentally look
+    // up the external ID and skip the admitted Plan's exact-body check.
+    let mut changed_request = durable.parts[0].request.clone();
+    changed_request.expected_sequence = Some(changed_request.expected_sequence.unwrap() + 1);
+    assert!(matches!(
+        NodeRef::Remote(a_client)
+            .prepare(
+                &authority(),
+                &durable.parts[0].descriptor,
+                changed_request,
+                &admitted,
+            )
+            .await,
+        Err(d2_raft::managed_rpc::Error::Identity)
+    ));
+    for (part, client) in durable.parts.iter().zip([a_client, b_client]) {
+        NodeRef::Remote(client)
+            .prepare(
+                &authority(),
+                &part.descriptor,
+                part.request.clone(),
+                &admitted,
+            )
+            .await?;
+        c.command(
+            &authority(),
+            1,
+            DecisionCommand::Prepared {
+                id: plan.id(),
+                participant: part.descriptor.clone(),
+            },
+        )
+        .await?;
+    }
+    c.command(
+        &authority(),
+        1,
+        DecisionCommand::Decide {
+            id: plan.id(),
+            decision: Decision::Commit,
+        },
+    )
+    .await?;
+    let decided = c.journal(&authority(), 1).await?;
+    let ordinal = decided
+        .transaction(plan.id())
+        .context("decided transaction")?
+        .ordinal;
+    assert_eq!(ordinal, 3);
+    Ok(DecidedEdge {
+        graph,
+        write,
+        plan,
+        record,
+        decided,
+        ordinal,
+    })
+}
+
 async fn scenario() -> anyhow::Result<()> {
     let mut coordinator = Process::start(9).await?;
     let mut a = Process::start(7).await?;
@@ -255,103 +378,15 @@ async fn scenario() -> anyhow::Result<()> {
     assert_eq!(old.version, 2);
     assert_eq!(read(&g, &old, 7, "g.V(1)").await?, vec![vertex(7)]);
     assert_eq!(read(&g, &old, 8, "g.V(1)").await?, vec![vertex(8)]);
-    let edge = CrossEdge {
-        id: 10,
-        from: VertexRef {
-            partition: 7,
-            id: 1,
-        },
-        to: VertexRef {
-            partition: 8,
-            id: 1,
-        },
-        label: "knows".into(),
-        properties: BTreeMap::new(),
-    };
-    let write = Write {
-        external_id: [3; 16],
-        mutation: Mutation::CreateEdge {
-            edge: EdgeData::from(edge.clone()),
-        },
-    };
-    // Controlled failure boundary: the trusted fixture prepares and admits the
-    // same canonical command as the gateway, but pauses before the second apply.
-    // No typed graph reads are used for any assertion.
-    let graph = GraphCohort::from_endpoints(
-        NodeRef::Remote(&c_client),
-        authority(),
-        1,
-        vec![
-            (NodeRef::Remote(&a_client), target(7)),
-            (NodeRef::Remote(&b_client), target(8)),
-        ],
-    );
-    let snapshot = graph
-        .snapshot(None, limit(), Duration::from_secs(60))
-        .await?;
-    let candidate = snapshot.prepare_edge(&edge)?;
-    let canonical = serde_json::to_vec(&("managed-graph-command-v1", binding(), &write.mutation))?;
-    let plan = graph
-        .admit_request(write.external_id, canonical, &candidate)
-        .await?;
+    let DecidedEdge {
+        graph,
+        write,
+        plan,
+        record,
+        decided,
+        ordinal,
+    } = decide_edge_at_three(&c_client, &a_client, &b_client).await?;
     let c = NodeRef::Remote(&c_client);
-    let admitted = c.journal(&authority(), 1).await?;
-    let record = admitted
-        .request(write.external_id)
-        .context("admitted request")?
-        .clone();
-    let durable = d2_raft::request_plans::Plan::decode(&record.payload)
-        .map_err(|e| anyhow!("plan decode: {e:?}"))?;
-    assert_eq!(durable.parts.len(), 2);
-    // Internal transport must recover by transaction ID, not accidentally look
-    // up the external ID and skip the admitted Plan's exact-body check.
-    let mut changed_request = durable.parts[0].request.clone();
-    changed_request.expected_sequence = Some(changed_request.expected_sequence.unwrap() + 1);
-    assert!(matches!(
-        NodeRef::Remote(&a_client)
-            .prepare(
-                &authority(),
-                &durable.parts[0].descriptor,
-                changed_request,
-                &admitted,
-            )
-            .await,
-        Err(d2_raft::managed_rpc::Error::Identity)
-    ));
-    for (part, client) in durable.parts.iter().zip([&a_client, &b_client]) {
-        NodeRef::Remote(client)
-            .prepare(
-                &authority(),
-                &part.descriptor,
-                part.request.clone(),
-                &admitted,
-            )
-            .await?;
-        c.command(
-            &authority(),
-            1,
-            DecisionCommand::Prepared {
-                id: plan.id(),
-                participant: part.descriptor.clone(),
-            },
-        )
-        .await?;
-    }
-    c.command(
-        &authority(),
-        1,
-        DecisionCommand::Decide {
-            id: plan.id(),
-            decision: Decision::Commit,
-        },
-    )
-    .await?;
-    let decided = c.journal(&authority(), 1).await?;
-    let ordinal = decided
-        .transaction(plan.id())
-        .context("decided transaction")?
-        .ordinal;
-    assert_eq!(ordinal, 3);
     NodeRef::Remote(&a_client)
         .advance(&authority(), &target(7), ordinal, &decided)
         .await?;
