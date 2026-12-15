@@ -144,6 +144,7 @@ struct Outcome {
     latest: u64,
     latest_contents: Vec<Vec<QueryRow>>,
     data_contents: Vec<Vec<QueryRow>>,
+    first_commit_contents: Vec<Vec<QueryRow>>,
     old_contents: Vec<Vec<QueryRow>>,
     consumer_cut: Json,
 }
@@ -157,6 +158,34 @@ struct Seed<'a> {
     baseline: u64,
 }
 impl Seed<'_> {
+    fn invalid_archive(&self, wrong_dataset: bool) -> anyhow::Result<tempfile::TempDir> {
+        let Self { sql, archive, .. } = *self;
+        let input = tempfile::tempdir()?;
+        let mut manifest = sql.clone();
+        if wrong_dataset {
+            // The log bytes and cut are identical; only the input dataset claim differs.
+            manifest["graph"]["projection"]["source"][0] = (self.sql["graph"]["projection"]
+                ["source"][0]
+                .as_u64()
+                .unwrap()
+                ^ 1)
+            .into();
+            fs::copy(
+                archive.join(sql["rotated_commit"][0].as_str().unwrap()),
+                input
+                    .path()
+                    .join(sql["rotated_commit"][0].as_str().unwrap()),
+            )?;
+        }
+        let predecessor = sql["writer_commit"][0].as_str().unwrap();
+        fs::copy(archive.join(predecessor), input.path().join(predecessor))?;
+        fs::write(
+            input.path().join("sql-and-receipts.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        Ok(input)
+    }
+
     async fn rejections(
         &self,
         read: &Reader,
@@ -166,11 +195,11 @@ impl Seed<'_> {
     ) -> anyhow::Result<()> {
         let Self {
             sql,
-            archive,
             active,
             image,
             old,
             baseline,
+            ..
         } = *self;
         let before = active.source_cut;
         let snapshot = read.open(None).await;
@@ -178,29 +207,7 @@ impl Seed<'_> {
         let untouched = contents(read, &snapshot).await;
         read.close(snapshot).await;
         for &wrong_dataset in cases {
-            let input = tempfile::tempdir()?;
-            let mut manifest = sql.clone();
-            if wrong_dataset {
-                // The log bytes and cut are identical; only the input dataset claim differs.
-                manifest["graph"]["projection"]["source"][0] = (self.sql["graph"]["projection"]
-                    ["source"][0]
-                    .as_u64()
-                    .unwrap()
-                    ^ 1)
-                .into();
-                fs::copy(
-                    archive.join(sql["rotated_commit"][0].as_str().unwrap()),
-                    input
-                        .path()
-                        .join(sql["rotated_commit"][0].as_str().unwrap()),
-                )?;
-            }
-            let predecessor = sql["writer_commit"][0].as_str().unwrap();
-            fs::copy(archive.join(predecessor), input.path().join(predecessor))?;
-            fs::write(
-                input.path().join("sql-and-receipts.json"),
-                serde_json::to_vec(&manifest)?,
-            )?;
+            let input = self.invalid_archive(wrong_dataset)?;
             let cmd = consumer(input.path(), cursor, addr, image);
             let out = run(cmd).await?;
             let expected = if wrong_dataset {
@@ -326,6 +333,7 @@ impl Drop for ArchiveStorage {
 
 async fn recover_after_storage_crashes(
     seed: &Seed<'_>,
+    reference: &Outcome,
     branch: &Path,
     cursor: &Path,
     new: [i64; 2],
@@ -345,6 +353,7 @@ async fn recover_after_storage_crashes(
     let mut image = seed_image;
     let mut expected_previous = (baseline, old, [before; 2]);
     let mut old_contents = None;
+    let mut first_commit_contents = None;
     for (phase, stop) in [Some(1u8), Some(2), None].into_iter().enumerate() {
         let (host, endpoints) = ArchiveStorage::start(branch, signals.path(), phase).await?;
         let read = Reader(GatewayClient::new(endpoints.grpc, bound()));
@@ -352,6 +361,11 @@ async fn recover_after_storage_crashes(
         let visible = read.open(None).await;
         assert_eq!(visible.version, previous);
         evidence(&read, &visible, image, amounts, cuts).await;
+        if previous == baseline + 1 {
+            let first = contents(&read, &visible).await;
+            assert_eq!(first, reference.first_commit_contents);
+            first_commit_contents = Some(first);
+        }
         read.close(visible).await;
         let (current, old_session) = read.enter().await;
         assert_eq!(current, active);
@@ -431,20 +445,6 @@ async fn recover_after_storage_crashes(
             "storage phase={phase}, original receipts={got:?}; active V{}",
             active.graph_version
         );
-        if stop.is_none() {
-            // A process death before the cursor advance cannot invoke this mutation.
-            assert_eq!(pos(&file_cut), after);
-            assert_eq!(
-                read.write(10, replace_route(active, image)).await,
-                image.graph_version + 1
-            );
-            released(&read, image, new).await;
-            eprintln!(
-                "storage replay published data V{} with route V{}",
-                image.graph_version,
-                image.graph_version + 1
-            );
-        }
         read.0.close();
         host.crash()?;
         eprintln!(
@@ -453,6 +453,88 @@ async fn recover_after_storage_crashes(
         );
     }
     let (host, endpoints) = ArchiveStorage::start(branch, signals.path(), 3).await?;
+    let read = Reader(GatewayClient::new(endpoints.grpc, bound()));
+    // The cursor rename and directory sync completed, but no route write was sent.
+    // Check the reopened stores before replay can repair anything.
+    let durable_cursor = fs::read(cursor)?;
+    let cut: Json = serde_json::from_slice(&durable_cursor)?;
+    assert_eq!(cut, sql["rotated_commit"]);
+    assert_eq!(pos(&cut), after);
+    let latest = read.open(None).await;
+    assert_eq!(latest.version, baseline + 2);
+    evidence(&read, &latest, image, new, [after; 2]).await;
+    let recovered = contents(&read, &latest).await;
+    assert_eq!(recovered, reference.data_contents);
+    assert_eq!(cut, reference.consumer_cut);
+    read.close(latest).await;
+    released(&read, active, old).await;
+    eprintln!(
+        "cold pre-publication V{}, rows={new:?}, cursor={cut}, route V{}",
+        image.graph_version, active.graph_version
+    );
+
+    for wrong_dataset in [false, true] {
+        let input = seed.invalid_archive(wrong_dataset)?;
+        let mut cmd = consumer(input.path(), cursor, endpoints.http, image);
+        cmd.arg("--redeliver-applied");
+        let out = run(cmd).await?;
+        let expected = if wrong_dataset {
+            "retained delivery has no original receipt".to_owned()
+        } else {
+            format!(
+                "missing rotated suffix: {}",
+                sql["rotated_commit"][0].as_str().unwrap()
+            )
+        };
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), expected);
+        assert!(out.stdout.is_empty());
+        assert_eq!(fs::read(cursor)?, durable_cursor);
+        released(&read, active, old).await;
+        let current = read.open(None).await;
+        assert_eq!(current.version, image.graph_version);
+        assert_eq!(contents(&read, &current).await, recovered);
+        read.close(current).await;
+        eprintln!(
+            "post-cursor refusal: {expected}; route V{}",
+            active.graph_version
+        );
+    }
+
+    let mut cmd = consumer(archive, cursor, endpoints.http, image);
+    cmd.arg("--redeliver-applied");
+    let out = run(cmd).await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "retained duplicate: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let duplicates = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Json>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(duplicates, receipts);
+    assert_eq!(fs::read(cursor)?, durable_cursor);
+    let current = read.open(None).await;
+    assert_eq!(current.version, image.graph_version);
+    assert_eq!(contents(&read, &current).await, recovered);
+    read.close(current).await;
+    released(&read, active, old).await;
+    eprintln!("verified both statuses before duplicate, unchanged receipts={duplicates:?}");
+    assert_eq!(
+        read.write(10, replace_route(active, image)).await,
+        image.graph_version + 1
+    );
+    released(&read, image, new).await;
+    eprintln!(
+        "storage replay published data V{} with route V{}",
+        image.graph_version,
+        image.graph_version + 1
+    );
+    read.0.close();
+    host.crash()?;
+
+    let (host, endpoints) = ArchiveStorage::start(branch, signals.path(), 4).await?;
     let read = Reader(GatewayClient::new(endpoints.grpc, bound()));
     released(&read, image, new).await;
     let data = read.open(Some(image.graph_version)).await;
@@ -475,6 +557,7 @@ async fn recover_after_storage_crashes(
         latest: route.version,
         latest_contents: contents(&read, &route).await,
         data_contents,
+        first_commit_contents: first_commit_contents.unwrap(),
         old_contents,
         consumer_cut: serde_json::from_slice(&fs::read(cursor)?)?,
     };
@@ -591,9 +674,11 @@ async fn compare_archived_recovery(crash_storage: bool) -> anyhow::Result<()> {
         copy_checkpoint(root.path(), branch.path())?;
         let cursor = branch.path().join("cursor.json");
         if interrupted && crash_storage {
+            let expected = reference.as_ref().unwrap();
             let outcome =
-                recover_after_storage_crashes(&seed, branch.path(), &cursor, new, after).await?;
-            assert_eq!(reference.as_ref(), Some(&outcome));
+                recover_after_storage_crashes(&seed, expected, branch.path(), &cursor, new, after)
+                    .await?;
+            assert_eq!(expected, &outcome);
             eprintln!("storage-process recovery and uninterrupted ingestion match exact rows, positions, IDs, ordinals and publication");
             continue;
         }
@@ -701,6 +786,9 @@ async fn compare_archived_recovery(crash_storage: bool) -> anyhow::Result<()> {
         evidence(&read, &s, image, new, [after; 2]).await;
         let data_contents = contents(&read, &s).await;
         read.close(s).await;
+        let first = read.open(Some(baseline + 1)).await;
+        let first_commit_contents = contents(&read, &first).await;
+        read.close(first).await;
         let route_snapshot = read.open(None).await;
         assert_eq!(route_snapshot.version, image.graph_version + 1);
         // An independent admission allocates its own transaction ID. Each retry in
@@ -714,6 +802,7 @@ async fn compare_archived_recovery(crash_storage: bool) -> anyhow::Result<()> {
             latest: route_snapshot.version,
             latest_contents: contents(&read, &route_snapshot).await,
             data_contents,
+            first_commit_contents,
             old_contents,
             consumer_cut: serde_json::from_slice(&fs::read(&cursor)?)?,
         };

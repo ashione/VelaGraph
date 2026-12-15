@@ -75,6 +75,29 @@ Use a trusted fixture controller and probe from the known build. Local
 receipts and digests bind the captured files; they do not verify the remote
 operator, map a route to a physical host, or prove host independence.
 
+### Prepared overlap
+
+Use a fresh fixture and a host `managed_process` executable from the gateway
+checkout. It supplies both local reply proxies and the placement probe.
+
+```sh
+python3 scripts/raft-compose/external_fixed.py --manifest /path/to/nodes.json \
+  --control /path/to/fixture-controller --gateway /path/to/graph-service \
+  --placement-probe /path/to/managed_process --prepared-overlap
+```
+
+This runs the same prepared-write election as `fixed_overlap.py --verify-fixture`.
+The controller retains responsibility for readiness and confirmed exit.
+The driver verifies V0 before seeding, holds the coordinator's Terminal
+and shard 7's Prepared replies across the first stop, and explicitly
+binds a new gateway to the observed higher-term leader. Inspect `result.json`
+for the two V8 inventories, matching and distractor paths, the read and
+original-ID retry timers under `events`, the V9 receipt and the final
+error-only `minority` response. The two proxies keep their held and
+released receipts. This mode is exclusive with `--session-ownership`.
+The local probe digest identifies the helper, not the remote executables.
+No physical host identity or automatic rerouting is inferred.
+
 ### Check cursor ownership in the same election
 
 Add `--session-ownership` together with `--placement-probe` to combine
