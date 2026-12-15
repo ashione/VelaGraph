@@ -3,6 +3,9 @@ use super::*;
 use crate::fixed_membership::Proxy;
 use d2_raft::managed_rpc::Client;
 use projection::{observe_batch_response::Outcome, observed_row::Value as Cell};
+use replicated_graph::managed_gateway::published_batch_graph_version;
+
+const GRAPH_VERSION: &str = "velagraph-published-graph-version";
 
 fn batch(release: &Value, floor: u64) -> anyhow::Result<projection::ObserveBatchRequest> {
     Ok(projection::ObserveBatchRequest {
@@ -20,9 +23,31 @@ async fn check_batch(
     floor: u64,
     offset: u64,
     value: u64,
+    selected_version: u64,
 ) -> anyhow::Result<()> {
     let request = batch(release, floor)?;
-    let response = client.observe_batch(request.clone()).await?.into_inner();
+    let mut reply = client.observe_batch(request.clone()).await?;
+    let graph = published_batch_graph_version(&request, &reply);
+    assert_eq!(graph, (floor <= offset).then_some(selected_version));
+    if graph.is_some() {
+        let mut other = request.clone();
+        other.target.as_mut().unwrap().generation += 1;
+        assert_eq!(published_batch_graph_version(&other, &reply), None);
+        other = request.clone();
+        other.minimum_offset = Some(offset + 1);
+        assert_eq!(published_batch_graph_version(&other, &reply), None);
+        // Client-only controls on the actual response, after checking its wire metadata.
+        let saved = reply.metadata_mut().remove(GRAPH_VERSION).unwrap();
+        assert_eq!(published_batch_graph_version(&request, &reply), None);
+        reply.metadata_mut().insert(GRAPH_VERSION, "03".parse()?);
+        assert_eq!(published_batch_graph_version(&request, &reply), None);
+        reply.metadata_mut().insert(GRAPH_VERSION, saved.clone());
+        reply.metadata_mut().append(GRAPH_VERSION, saved);
+        assert_eq!(published_batch_graph_version(&request, &reply), None);
+    } else {
+        assert!(!reply.metadata().contains_key(GRAPH_VERSION));
+    }
+    let response = reply.into_inner();
     assert_eq!(response.target, request.target);
     assert_eq!(
         (response.applied_offset, response.partition_version),
@@ -40,7 +65,7 @@ async fn check_batch(
     };
     assert_eq!(response.outcome, Some(expected));
     eprintln!(
-        "generation={} floor={floor} observed={offset}/V2 rows={:?}",
+        "generation={} floor={floor} observed={offset}/V2 graph={graph:?} rows={:?}",
         release["generation"], response.outcome
     );
     Ok(())
@@ -75,8 +100,8 @@ async fn after_switch(
     let retired = point.observe_batch(batch(g3, 90)?).await.unwrap_err();
     assert_eq!(retired.code(), tonic::Code::FailedPrecondition);
     assert_reason(&retired, pb::error_detail::Reason::IdentityMismatch);
-    check_batch(&mut point, g4, 90, 41, 200).await?;
-    check_batch(&mut point, g4, 41, 41, 200).await?;
+    check_batch(&mut point, g4, 90, 41, 200, session.version).await?;
+    check_batch(&mut point, g4, 41, 41, 200, session.version).await?;
     assert_eq!(open(&mut fixed).await?.version, 3);
     Ok(())
 }
@@ -139,7 +164,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         property(&mut fixed, &pinned, 1, "release").await?,
         g3.to_string()
     );
-    check_batch(&mut point, &g3, 90, 90, 100).await?;
+    check_batch(&mut point, &g3, 90, 90, 100, pinned.version).await?;
 
     // Only shard 8's AdvanceRetained is blocked. Both sealed builds stay available.
     gate.pause_advances(true);
@@ -174,6 +199,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         let error = point.observe_batch(batch(target, 0)?).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+        assert!(!error.metadata().contains_key(GRAPH_VERSION));
     }
     assert_eq!(
         property(&mut fixed, &pinned, 1, "release").await?,
@@ -217,6 +243,29 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
     eprintln!(
         "cold_gateway={} same_receipt=true latest_graph=3 retired=identity_mismatch",
         cold.child.id()
+    );
+    // The release was written at ordinal 3. An unrelated write changes the
+    // graph version selecting it without advancing the checkpoint or its rows.
+    let (code, later) = post(cold.address, SUBMIT, vertex(4, 8, "3")).await?;
+    assert_eq!(code, 200);
+    assert_eq!(
+        later["result"]["status"],
+        json!({"type":"committed","ordinal":"4","visible":true})
+    );
+    let channel = grpc_channel(cold.grpc).await?;
+    let mut point = Point::new(channel.clone());
+    check_batch(&mut point, &g4, 41, 41, 200, 4).await?;
+    let mut fixed = Fixed::new(channel);
+    let v4 = fixed
+        .open(exact(4))
+        .await?
+        .into_inner()
+        .session
+        .context("V4")?;
+    assert_eq!(v4.version, 4);
+    assert_eq!(
+        property(&mut fixed, &v4, 1, "release").await?,
+        g4.to_string()
     );
     cold.graceful_stop().await?;
     Ok(())

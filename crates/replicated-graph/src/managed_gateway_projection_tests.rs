@@ -522,10 +522,11 @@ async fn grpc_observe_batch_pins_cursor_version_and_ordered_rows() -> anyhow::Re
         );
         v
     };
-    assert_eq!(
-        check(client.observe_batch(req.clone()).await?.into_inner()),
-        1
-    );
+    let fixed = client.observe_batch(req.clone()).await?;
+    assert!(!fixed
+        .metadata()
+        .contains_key("velagraph-published-graph-version"));
+    assert_eq!(check(fixed.into_inner()), 1);
     for next in 2..=13 {
         let gate = Arc::new(tokio::sync::Barrier::new(2));
         let peer = gate.clone();

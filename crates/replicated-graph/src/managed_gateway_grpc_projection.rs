@@ -87,6 +87,42 @@ fn timeout() -> Status {
     codec::error(Error::Query(QueryFailure::Timeout))
 }
 
+// Response metadata preserves the closed protobuf schema used by older clients.
+const GRAPH_VERSION: &str = "velagraph-published-graph-version";
+
+/// Return the fixed managed graph version that selected this exact published
+/// partition cut. Pass the request and its own successful ObserveBatch reply
+/// from a trusted listener, before calling into_inner(). None means that this
+/// pair cannot establish publication at the requested floor. A caller must
+/// separately know which target and source offset cover its batch.
+pub fn published_batch_graph_version(
+    request: &pb::ObserveBatchRequest,
+    response: &Response<pb::ObserveBatchResponse>,
+) -> Option<u64> {
+    let reply = response.get_ref();
+    let pb::observe_batch_response::Outcome::Ready(rows) = reply.outcome.as_ref()? else {
+        return None;
+    };
+    if request.target.as_ref()? != reply.target.as_ref()?
+        || reply.applied_offset < request.minimum_offset?
+        || request.row_ids.is_empty()
+        || rows.rows.len() != request.row_ids.len()
+        || rows.rows.iter().any(|row| row.value.is_none())
+    {
+        return None;
+    }
+    let mut headers = response.metadata().get_all(GRAPH_VERSION).iter();
+    let raw = headers.next()?.to_str().ok()?;
+    let version = raw.parse::<u64>().ok()?;
+    (headers.next().is_none() && version.to_string() == raw).then_some(version)
+}
+
+#[derive(Clone, Copy)]
+struct PublishedCut {
+    position: QueryablePosition,
+    graph_version: u64,
+}
+
 impl Handler {
     fn requested(&self, target: Option<pb::Target>) -> Result<pb::Target, Status> {
         let requested = target.ok_or_else(|| codec::error(Error::Identity))?;
@@ -117,11 +153,7 @@ impl Handler {
         requested: pb::Target,
         call: &super::Call,
         end: Instant,
-        read: impl FnOnce(
-                &ProjectionBinding,
-                Option<QueryablePosition>,
-                &ExecutionControl,
-            ) -> Result<T, Status>
+        read: impl FnOnce(&ProjectionBinding, Option<PublishedCut>, &ExecutionControl) -> Result<T, Status>
             + Send
             + 'static,
     ) -> Result<Result<T, Status>, Status> {
@@ -178,10 +210,21 @@ impl Handler {
                 if pb::Target::from(binding.target()) != requested {
                     return Err(codec::error(Error::Identity));
                 }
-                let cut = release.map(|release| QueryablePosition {
-                    applied: release.applied,
-                    version: release.partition_version,
-                });
+                let cut = match release {
+                    Some(release) => Some(PublishedCut {
+                        position: QueryablePosition {
+                            applied: release.applied,
+                            version: release.partition_version,
+                        },
+                        // The same retained session supplied the release vertex in select().
+                        graph_version: snapshot
+                            .as_ref()
+                            .ok_or_else(unavailable)?
+                            .descriptor
+                            .version,
+                    }),
+                    None => None,
+                };
                 read(&binding, cut, &control)
             })
             .await
@@ -309,10 +352,16 @@ impl pb::projection_service_server::ProjectionService for Handler {
         let budget = Duration::from_millis(input.timeout_millis);
         check_deadline(budget).map_err(codec::error)?;
         let end = call.end.min(call.started + budget);
-        let message = self
+        let (message, graph_version) = self
             .with_projection(requested, &call, end, move |binding, cut, control| {
                 let observed = binding
-                    .observe_batch(cut, floor, time, &input.row_ids, control)
+                    .observe_batch(
+                        cut.map(|c| c.position),
+                        floor,
+                        time,
+                        &input.row_ids,
+                        control,
+                    )
                     .map_err(|err| match err {
                         BatchObservationError::Read(
                             velagraph::Error::ExecutionDeadlineExceeded,
@@ -323,6 +372,11 @@ impl pb::projection_service_server::ProjectionService for Handler {
                     .ok_or_else(unavailable)?;
                 use pb::observe_batch_response::Outcome;
                 use pb::observed_row::Value;
+                // A witnessed release can admit later local replay for ordinary reads.
+                // Never label that newer cursor with the older graph's selection.
+                let graph_version = cut
+                    .filter(|c| observed.rows.is_some() && observed.position == c.position)
+                    .map(|c| c.graph_version);
                 let outcome = match observed.rows {
                     None => Outcome::Pending(pb::Empty {}),
                     Some(rows) => Outcome::Ready(pb::ObservedRows {
@@ -349,11 +403,16 @@ impl pb::projection_service_server::ProjectionService for Handler {
                 codec::bounded::validate_bytes::<pb::ObserveBatchResponse>(
                     &message.encode_to_vec(),
                 )?;
-                Ok(message)
+                Ok((message, graph_version))
             })
             .await??;
         call.budget.send_replace(end);
         let mut response = Response::new(message);
+        if let Some(version) = graph_version {
+            response
+                .metadata_mut()
+                .insert(GRAPH_VERSION, version.into());
+        }
         response.extensions_mut().insert(ResponseEnd(end));
         Ok(response)
     }
@@ -374,7 +433,9 @@ impl pb::projection_service_server::ProjectionService for Handler {
         let message = self
             .with_projection(requested, &call, end, move |binding, cut, control| {
                 let observed = match cut {
-                    Some(cut) => binding.observe_published_point(cut, floor, time, id, control),
+                    Some(cut) => {
+                        binding.observe_published_point(cut.position, floor, time, id, control)
+                    }
                     None => binding
                         .observe_point(binding.target(), floor, time, id, control)
                         .map(Some),

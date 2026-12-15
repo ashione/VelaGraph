@@ -42,6 +42,7 @@ pub struct GrpcReadServices {
     pub directory: Option<Arc<crate::routing::directory::GraphDirectory>>,
     pub projection: Option<Arc<crate::routing::projection::ProjectionBinding>>,
 }
+pub use grpc::projection::published_batch_graph_version;
 pub use grpc::GrpcService;
 /// Decode and validate the standard rich gRPC error envelope for this public API.
 /// Transport errors without application details are not evidence of an aborted write.

@@ -411,10 +411,13 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
     );
     let following = point
         .observe_batch(batch(&g4.target, 41, &[99, 0, 0]))
-        .await?
-        .into_inner();
+        .await?;
+    // A witnessed offset 44/V2 admits later replay, but never publishes 46/V4.
+    assert!(!following
+        .metadata()
+        .contains_key("velagraph-published-graph-version"));
     assert_eq!(
-        ready_rows(following, &g4.target, 46, 4),
+        ready_rows(following.into_inner(), &g4.target, 46, 4),
         [None, Some(vec![210]), Some(vec![210])]
     );
     let head = partial_publication(&fixture, &next, &first).await?;
