@@ -150,6 +150,20 @@ reconcile the snapshot and its source evidence first. After a successful swap
 a stale incremental transaction also conflicts. Readers already holding the
 old view keep its original metadata, vertices, edges and both adjacency indexes.
 
+An ordinary local write can leave the opaque source marker unchanged. Retain
+the active token captured before staging even in that case. The test below
+pauses after verified restore, commits a vertex deletion and property change,
+and checks that the stale install conflicts. The host then replays that known
+batch on a private copy and publishes a second release before activation.
+The deletion also removes an incident edge unique to the candidate. Both
+previously pinned views retain their full rows and adjacency. The host supplies
+the batch here. The local API cannot infer missing source changes from metadata.
+
+```sh
+cargo test --locked -p velagraph --test incremental_checkpoint_release \
+  verified_release_cannot_resurrect_a_delete_with_unchanged_metadata -- --exact --nocapture
+```
+
 A new view gets the staged graph's identity, progress metadata and complete
 records at the next live sequence, not the staged graph's private sequence.
 A different identity is required; it does not certify the dataset or the
