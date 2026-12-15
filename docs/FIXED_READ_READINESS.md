@@ -126,27 +126,58 @@ session only after it verifies every required member. A retained session reads
 its original materialized data. Writes, latest-version opens and data-local
 query sessions continue to use their configured endpoints.
 
-The gateway performs this fallback on demand. A test-only comparison polls the
-alternate's bound Visibility RPC once per explicit open and tries it first if
-it can serve V. The test runs two public gRPC gateways against the same
-three-voter data group, second data shard and coordinator on loopback. It
-measures from stopping the elected Raft node to the first successful V2 open.
-Each driver retries failed opens after 20 ms and checks a distinct vertex in
-each shard. It also checks future-version rejection and quorum loss with a
-previously opened session still in use. Outside the measured intervals it
-pauses the other required shard for one second during a healthy 1.5-second
-open, then holds that shard past a 500 ms TTL during a post-failover retry.
-It checks both shards' rows in the first case and the public expiry error
-and released session reservation in the second. All listeners are already
-bound before the measured failure. The fixture keeps the third voter from campaigning so
-both policies encounter the same eligible successor.
+The gateway performs this fallback on demand. Only the test build has a
+comparison mode that probes the alternate's bound Visibility RPC before
+each explicit open and tries it first when eligible. Both arms use real
+public gRPC listeners, a three-voter in-memory Raft group on shard 7, a
+second required data shard and a coordinator on one host. Each arm keeps
+its own public client and channel from the steady phase through leader loss.
+Both see the same fault. Voter 3 replicates and votes without campaigning.
+A separate voter RPC checks the same applied membership index and roster on
+leaders 2 and 1 outside the measured intervals.
 
-Run the paired regression with
-`cargo test --locked -p replicated-graph --lib explicit_version_read_selection_after_leader_loss -- --nocapture`.
-The output includes elapsed microseconds, failed public opens, failed internal
-capture attempts and extra gRPC probes dispatched. Each invocation starts a
-fresh cluster.
+The loss clock starts immediately before stopping node 2. `open_us` stops at
+the first successful V2 open. `complete_us` also includes both sequential
+public reads and exact checks for 7:11 and 8:22 in that session. It excludes
+close. Both arms have the same ten-second bound, 5 s session TTL and 20 ms
+pause after an unknown open. A failed read or missing row fails the round.
+The public completeness field stays `Unverified`. The fixture checks the
+expected rows independently.
 
+Run a pair in each order with the following commands. Each invocation uses a
+fresh group. The test variable swaps gateway assignment and initial poll
+order. The two futures then progress concurrently.
+
+```sh
+for first in 0 1; do
+  VELAGRAPH_TEST_HINT_FIRST=$first cargo test --locked -p replicated-graph --lib \
+    managed_gateway::tests::read_selection::explicit_version_read_selection_after_leader_loss \
+    -- --exact --nocapture --test-threads=1
+done
+```
+
+Count unsuccessful invocations as failed rounds. The log distinguishes
+public opens and successful reads, failed capture attempts and extra probe
+dispatches. Internal RPC counts cover the coordinator, primary, alternate
+(excluding those probes) and shard 8. They count dispatches before transport,
+including failed calls. No periodic poller runs. Outside timing, both arms
+must reject a future version and fail a fresh V2 open after shard 7 loses
+quorum, even though shard 8 can still serve its nonempty V2 snapshot. The
+test also checks a retained session, the slow required shard and TTL expiry
+during a retry.
+
+Eight paired Linux runs (unoptimized test profile, alternating first arm)
+all passed. After leader loss, median time through both V2 reads was
+1,228.77 ms primary-first and 1,234.26 ms with the visibility probe.
+The probe arm finished first in three of eight pairs. Its paired median
+difference was +3.19 ms. It had 235 failed opens versus 246 and dispatched
+243 extra probes versus zero. Each arm checked 16 row replies. These small
+loopback samples give no consistent recovery advantage to probing on every
+open. Keep primary-first as the default. Background polling and production
+recovery costs remain unmeasured.
+
+The following historical measurements used one-shot clients and ended at
+open. They exclude the subsequent row checks.
 Ten paired runs on one Apple Silicon host (Rust 1.100.0, debug profile) all
 returned V2 and the expected rows from both shards. Latencies are medians;
 failure and probe counts are totals across ten rounds.

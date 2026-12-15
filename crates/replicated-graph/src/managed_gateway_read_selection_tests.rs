@@ -36,41 +36,92 @@ fn client(endpoint: &(Server, Identity)) -> Client {
     .unwrap()
 }
 
-async fn first_complete(g: &Gateway, start: Instant) -> (u64, u64, u64, u64) {
-    let counts = &g.state.config.alternate_read.as_ref().unwrap().counts;
-    let before_probes = counts.probes.load(Ordering::Relaxed);
-    let before_failures = counts.failed_attempts.load(Ordering::Relaxed);
+async fn first_complete(
+    g: &Gateway,
+    rpc: &GatewayClient,
+    alternate_client: &Client,
+    phase: &str,
+    start: Instant,
+) -> (u64, u64) {
+    let config = &g.state.config;
+    let alt = config.alternate_read.as_ref().unwrap();
+    let counts = &alt.counts;
+    let probes = || counts.probes.load(Ordering::Relaxed);
+    let failures = || counts.failed_attempts.load(Ordering::Relaxed);
+    let before_probes = probes();
+    let before_failures = failures();
+    // Each gateway owns its transports. Only this arm uses them in this interval.
+    let dispatches = || {
+        let calls = |node: &OwnedNode| match node {
+            OwnedNode::Remote(client) => client.dispatched_calls(),
+            OwnedNode::Local(_) => panic!("expected remote member"),
+        };
+        [
+            calls(&config.coordinator),
+            calls(&config.members[0]),
+            alternate_client.dispatched_calls(),
+            calls(&config.members[1]),
+        ]
+    };
+    let before = dispatches();
     let mut failed_opens = 0;
-    let (elapsed, session) = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match call(
-                g,
-                Operation::OpenSession {
-                    version: Some(2),
-                    ttl_millis: 5000,
-                },
-            )
-            .await
-            {
-                Ok(Reply::OpenSession(s)) => break (start.elapsed(), s),
-                Err(Error::Unknown) => failed_opens += 1,
-                other => panic!("unexpected open result {other:?}"),
+    let mut reads = 0;
+    let deadline = Duration::from_secs(15);
+    let (opened, complete, session) =
+        tokio::time::timeout_at((start + Duration::from_secs(10)).into(), async {
+            let session = loop {
+                match rpc
+                    .request(
+                        Operation::OpenSession {
+                            version: Some(2),
+                            ttl_millis: 5000,
+                        },
+                        deadline,
+                    )
+                    .await
+                {
+                    Ok(Reply::OpenSession(s)) => break s,
+                    Err(Error::Unknown) => failed_opens += 1,
+                    other => panic!("unexpected open result {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let opened = start.elapsed();
+            assert_eq!(session.version, 2);
+            for (partition, id, text) in [(7, 11, "g.V(11)"), (8, 22, "g.V(22)")] {
+                let operation = Operation::Read {
+                    session: session.clone(),
+                    query: query(partition, text),
+                };
+                let Reply::Read { data, .. } = rpc.request(operation, deadline).await.unwrap()
+                else {
+                    panic!("missing V2 read reply");
+                };
+                reads += 1;
+                assert_eq!(data.completeness, QueryCompleteness::Unverified);
+                assert_eq!(data.rows, vec![v(partition, id)]);
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("no complete V2 read within ten seconds");
-    assert_eq!(session.version, 2);
-    assert_eq!(read(g, &session, query(7, "g.V(11)")).await, vec![v(7, 11)]);
-    assert_eq!(read(g, &session, query(8, "g.V(22)")).await, vec![v(8, 22)]);
-    close(g, session).await;
-    (
-        elapsed.as_micros() as u64,
-        failed_opens,
-        counts.failed_attempts.load(Ordering::Relaxed) - before_failures,
-        counts.probes.load(Ordering::Relaxed) - before_probes,
-    )
+            (opened, start.elapsed(), session)
+        })
+        .await
+        .expect("no complete V2 read within ten seconds");
+    let extra = probes() - before_probes;
+    let failed = failures() - before_failures;
+    let after = dispatches();
+    let [coord, primary, alternate, other] = std::array::from_fn(|i| after[i] - before[i]);
+    let alternate = alternate.checked_sub(extra).unwrap();
+    assert!(coord > 0 && other > 0 && primary + alternate > 0);
+    let hint = counts.probe_before_open.load(Ordering::Relaxed);
+    eprintln!(
+        "read_selection phase={phase} hint={hint} open_us={} complete_us={} \
+         opens={} failed_opens={failed_opens} reads={reads} failed_captures={failed} \
+         probes={extra} coord={coord} primary={primary} alternate={alternate} other={other} V2=[7:11,8:22]",
+        opened.as_micros(), complete.as_micros(), failed_opens + 1
+    );
+    rpc.request(Operation::Close { session }, deadline)
+        .await
+        .unwrap();
+    (failed, extra)
 }
 
 // Hold the other required shard past the old half-deadline with a healthy primary.
@@ -189,14 +240,16 @@ async fn explicit_version_read_selection_after_leader_loss() {
         Gateway::bind_remote_with_read_alternate(config(), client(&primary), bind, deadline).await,
         Err(Error::Identity)
     ));
-    let alternate = client(&alt);
-    let plain =
-        Gateway::bind_remote_with_read_alternate(config(), alternate.clone(), bind, deadline)
-            .await
-            .unwrap();
-    let hinted = Gateway::bind_remote_with_read_alternate(config(), client(&alt), bind, deadline)
-        .await
-        .unwrap();
+    // Alternate listener assignment and initial poll order across paired runs.
+    let hint_first = std::env::var("VELAGRAPH_TEST_HINT_FIRST").as_deref() == Ok("1");
+    let alternates = [client(&alt), client(&alt)];
+    let make = |i: usize| {
+        Gateway::bind_remote_with_read_alternate(config(), alternates[i].clone(), bind, deadline)
+    };
+    let gateways = [make(0).await.unwrap(), make(1).await.unwrap()];
+    let ordered = usize::from(hint_first);
+    let (plain, hinted) = (&gateways[ordered], &gateways[1 - ordered]);
+    let alternate = &alternates[ordered];
     hinted
         .state
         .config
@@ -206,15 +259,30 @@ async fn explicit_version_read_selection_after_leader_loss() {
         .counts
         .probe_before_open
         .store(true, Ordering::Relaxed);
-    let steady = Instant::now();
-    let (a, b) = tokio::join!(
-        first_complete(&plain, steady),
-        first_complete(&hinted, steady)
-    );
-    eprintln!("read_selection phase=steady fields=us,failed_opens,failed_captures,extra_probe_rpcs ordered={a:?} hinted={b:?}");
-    assert_eq!(a.3, 0);
-    assert_eq!(b.3, 1);
-    for g in [&plain, &hinted] {
+    let clients = gateways
+        .each_ref()
+        .map(|g| GatewayClient::new(g.local_addr(), bound()));
+    let compare = |phase, start| {
+        let (gateways, clients, alternates) = (&gateways, &clients, &alternates);
+        async move {
+            let (first, second) = tokio::join!(biased;
+                first_complete(&gateways[0], &clients[0], &alternates[0], phase, start),
+                first_complete(&gateways[1], &clients[1], &alternates[1], phase, start)
+            );
+            if hint_first {
+                (second, first)
+            } else {
+                (first, second)
+            }
+        }
+    };
+    let roster = client(&primary).certified_read_voters().await.unwrap();
+    assert_eq!(roster.1, BTreeSet::from([1, 2, 3]));
+    eprintln!("read_selection hint_first={hint_first} roster={roster:?}");
+    let ((_, plain_probes), (_, hinted_probes)) = compare("steady", Instant::now()).await;
+    assert_eq!(plain_probes, 0);
+    assert_eq!(hinted_probes, 1);
+    for g in [plain, hinted] {
         assert!(matches!(
             call(
                 g,
@@ -227,8 +295,8 @@ async fn explicit_version_read_selection_after_leader_loss() {
             Err(Error::Rejected)
         ));
     }
-    slow_required_shard(&plain, &f.nodes[2], &alternate).await;
-    let pinned = open(&hinted, Some(2)).await;
+    slow_required_shard(plain, &f.nodes[2], alternate).await;
+    let pinned = open(hinted, Some(2)).await;
     let loss = Instant::now();
     group.shutdown(&two).await;
     let diagnostic = one.raft.metrics();
@@ -236,15 +304,22 @@ async fn explicit_version_read_selection_after_leader_loss() {
         tokio::time::sleep(Duration::from_secs(4)).await;
         eprintln!("slow leader election: {:?}", *diagnostic.borrow());
     });
-    let (a, b) = tokio::join!(first_complete(&plain, loss), first_complete(&hinted, loss));
-    eprintln!("read_selection phase=leader_loss fields=us,failed_opens,failed_captures,extra_probe_rpcs ordered={a:?} hinted={b:?}");
+    let ((failed, plain_probes), (_, hinted_probes)) = compare("leader_loss", loss).await;
     diagnostic.abort();
-    assert!(a.2 >= 1);
-    assert_eq!(a.3, 0);
-    assert!(b.3 >= 1);
-    ttl_during_retry(&plain, &f.nodes[2], &alternate).await;
+    assert!(failed >= 1);
+    assert_eq!(plain_probes, 0);
+    assert!(hinted_probes >= 1);
+    assert_eq!(client(&alt).certified_read_voters().await.unwrap(), roster);
+    ttl_during_retry(plain, &f.nodes[2], alternate).await;
+    // A complete, nonempty V2 snapshot is still available on shard 8 alone.
+    let healthy = client(&other);
+    let journal = journal(&f).await;
+    let snapshot =
+        || NodeRef::Remote(&healthy).read(&healthy.identity().target, 2, limit(), &journal);
+    let expected = snapshot().await.unwrap();
+    assert!(!expected.entries.is_empty());
     group.shutdown(&three).await;
-    for g in [&plain, &hinted] {
+    for g in [plain, hinted] {
         assert!(matches!(
             call(
                 g,
@@ -258,12 +333,18 @@ async fn explicit_version_read_selection_after_leader_loss() {
         ));
     }
     assert_eq!(
-        read(&hinted, &pinned, query(7, "g.V(11)")).await,
+        read(hinted, &pinned, query(7, "g.V(11)")).await,
         vec![v(7, 11)]
     );
-    close(&hinted, pinned).await;
-    plain.shutdown().await;
-    hinted.shutdown().await;
+    close(hinted, pinned).await;
+    assert_eq!(snapshot().await.unwrap(), expected);
+    eprintln!(
+        "read_selection lost_quorum=7 both_unknown=true shard8_v2_entries={}",
+        expected.entries.len()
+    );
+    for g in gateways {
+        g.shutdown().await;
+    }
     for (server, _) in [primary, alt, other, coord] {
         server.shutdown().await;
     }
