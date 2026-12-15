@@ -157,23 +157,85 @@ impl ObservedProcess {
     }
 }
 
+// Keep the numeric ports off Linux's shared 127.0.0.1 listener and client
+// allocator until every child exits, including the gap during a restart.
+// Only this fixture uses 127.0.0.2 with the corresponding live guards.
+// The guards never listen. The real graph-node children bind their own
+// endpoints, and a conflicting bind there still fails the test.
+#[cfg(target_os = "linux")]
+fn voter_ports() -> anyhow::Result<(Vec<SocketAddr>, Vec<tokio::net::TcpSocket>)> {
+    let mut addresses = Vec::with_capacity(12);
+    let mut guards = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(false)?;
+        socket
+            .bind(([127, 0, 0, 1], 0).into())
+            .context("guard port")?;
+        addresses.push(([127, 0, 0, 2], socket.local_addr()?.port()).into());
+        guards.push(socket);
+    }
+    Ok((addresses, guards))
+}
+
+// Exercise the shared-address contenders without ever opening a temporary
+// listener on a real voter endpoint in the parent.
+#[cfg(target_os = "linux")]
+async fn check_port_guards(
+    addresses: &[SocketAddr],
+    guards: &[tokio::net::TcpSocket],
+) -> anyhow::Result<()> {
+    assert_eq!(addresses.len(), 12);
+    assert_eq!(guards.len(), addresses.len());
+    for (endpoint, guard) in addresses.iter().zip(guards) {
+        let shared = guard.local_addr()?;
+        assert_eq!(shared, ([127, 0, 0, 1], endpoint.port()).into());
+        assert_eq!(*endpoint, ([127, 0, 0, 2], shared.port()).into());
+        assert_eq!(
+            TcpListener::bind(shared).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        let client = tokio::net::TcpSocket::new_v4()?;
+        assert_eq!(
+            client.bind(shared).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn voter_ports_exclude_competing_loopback_allocations() -> anyhow::Result<()> {
+    let (addresses, guards) = voter_ports()?;
+    let (other, other_guards) = voter_ports()?;
+    assert!(other.iter().all(|addr| !addresses.contains(addr)));
+    check_port_guards(&addresses, &guards).await?;
+    check_port_guards(&other, &other_guards).await
+}
+
 struct Cluster {
     addresses: Vec<SocketAddr>,
     leader: usize,
     _processes: Vec<ObservedProcess>,
     _dirs: Vec<tempfile::TempDir>,
+    port_guards: Vec<tokio::net::TcpSocket>,
 }
 impl Cluster {
     async fn start() -> anyhow::Result<Self> {
         let dirs = (0..3)
             .map(|_| tempfile::tempdir())
             .collect::<std::io::Result<Vec<_>>>()?;
-        let addresses = reserve_addresses(12).await?;
-        Self::launch(addresses, dirs, true).await
+        #[cfg(target_os = "linux")]
+        let (addresses, guards) = voter_ports()?;
+        #[cfg(not(target_os = "linux"))]
+        let (addresses, guards) = (reserve_addresses(12).await?, Vec::new());
+        Self::launch(addresses, guards, dirs, true).await
     }
 
     async fn launch(
         mut addresses: Vec<SocketAddr>,
+        port_guards: Vec<tokio::net::TcpSocket>,
         dirs: Vec<tempfile::TempDir>,
         initialize: bool,
     ) -> anyhow::Result<Self> {
@@ -183,9 +245,8 @@ impl Cluster {
             .join(",");
         let mut processes = Vec::new();
         for i in 0..3 {
-            // Graph listeners bind only after activation. Let the child own the
-            // ephemeral port from bind onward. Restarts keep the original address.
-            if initialize {
+            // Without Linux port guards, keep the existing ephemeral graph bind.
+            if initialize && port_guards.is_empty() {
                 addresses[4 * i + 3].set_port(0);
             }
             processes.push(ObservedProcess::spawn(
@@ -214,11 +275,26 @@ impl Cluster {
                         continue;
                     };
                     let bound: SocketAddr = bound.parse()?;
+                    let expected = format!(
+                        "d2-node id={} raft={} control={}",
+                        i + 1,
+                        addresses[4 * i],
+                        addresses[4 * i + 1]
+                    );
+                    let Some(report) = text
+                        .split_inclusive('\n')
+                        .filter_map(|line| line.strip_suffix('\n'))
+                        .find(|line| line.starts_with("d2-node "))
+                    else {
+                        ready = false;
+                        continue;
+                    };
+                    ensure!(report == expected, "unexpected bound addresses: {report}");
                     let graph = &mut addresses[4 * i + 3];
                     ensure!(bound.ip() == graph.ip() && bound.port() != 0);
                     ensure!(
-                        initialize || bound == *graph,
-                        "restart changed graph address"
+                        (initialize && port_guards.is_empty()) || bound == *graph,
+                        "unexpected graph address"
                     );
                     *graph = bound;
                 }
@@ -236,6 +312,7 @@ impl Cluster {
             leader,
             _processes: processes,
             _dirs: dirs,
+            port_guards,
         })
     }
     async fn ready_leader(addresses: &[SocketAddr], candidates: &[usize]) -> anyhow::Result<usize> {
@@ -283,7 +360,10 @@ impl Cluster {
     async fn restart(mut self) -> anyhow::Result<Self> {
         self.stop()?;
         drop(self._processes);
-        Self::launch(self.addresses, self._dirs, false).await
+        // All old children have been reaped and none of the new ones exist.
+        #[cfg(target_os = "linux")]
+        check_port_guards(&self.addresses, &self.port_guards).await?;
+        Self::launch(self.addresses, self.port_guards, self._dirs, false).await
     }
 
     fn identity(&self, i: usize) -> RemoteIdentity {
@@ -1718,7 +1798,12 @@ async fn graph_engine_recovers_department_membership_after_voter_restart() -> an
         .await??;
 
     // Kill all three OS processes and reopen their original databases.
+    let endpoints = cluster.addresses.clone();
     let mut reopened = cluster.restart().await?;
+    assert_eq!(reopened.addresses, endpoints);
+    eprintln!(
+        "original and reopened voter endpoints (raft, control, unused, graph): {endpoints:?}"
+    );
     let reader = engine(&reopened)?;
     run_blocking(move || -> velagraph::Result<()> {
         assert_eq!(reader.partition(), 4);
