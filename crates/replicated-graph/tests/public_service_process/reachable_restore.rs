@@ -4,7 +4,7 @@ use crate::fixed_membership::Proxy;
 use d2_raft::managed_rpc::{Client, NodeRef};
 use d2_raft::versioned_reads::ReadLimit;
 
-fn edge(id: u8, edge: u64, partition: u32, to: u64) -> Value {
+pub(super) fn edge(id: u8, edge: u64, partition: u32, to: u64) -> Value {
     json!({"external_id":format!("{id:02x}").repeat(16), "mutation":{"type":"create_edge",
         "edge":{"id":edge.to_string(),"from":{"partition":7,"id":"1"},
         "to":{"partition":partition,"id":to.to_string()},"label":"link","properties":{}}}})

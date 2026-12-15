@@ -105,6 +105,32 @@ Unactivated participants and participants with visibility disabled or behind
 the requested version cannot be selected. Discard a sample on poll failure.
 The caller controls polling and backoff; the client performs one request.
 
+### Exercise expiry and missing capture separately
+
+Run the single-host regression with one gateway and three independent
+RocksDB processes (coordinator and two single-voter participants).
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  restore_admission::expiry::fresh_or_expired_advice_never_replaces_required_capture \
+  -- --exact --nocapture
+```
+
+A test proxy holds a genuine shard 8 Visibility reply through the poll
+deadline. The caller has no new sample and the previous participant
+observation has expired. Both classify as `Unknown`. A successful refresh
+on the same term and incarnation qualifies for V5 but cannot certify rows.
+
+The public gateway never receives the operator's sample. Withhold shard 8's
+request-time Visibility response and the HTTP query fails without rows.
+Then arm a gate only for the managed snapshot reply. HTTP uses
+the separate data-local graph route and still returns both exact paths.
+After refresh the gRPC fixed open obtains a snapshot from shard 7 but must fail
+when the proxy withholds shard 8's nonempty V5 snapshot. Delivering both
+replies restores complete V5 results on the same gateway. The original
+session retains its local and cross-shard paths throughout the test.
+This regression changes neither polling nor routing.
+
 ## Explicit-version session failover
 
 `Gateway::bind_remote_with_read_alternate` accepts one additional approved
