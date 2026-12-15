@@ -116,10 +116,20 @@ async fn durable_config(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_joint_survives_outgoing_leader_exit() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), scenario()).await?
+    timeout(Duration::from_secs(90), scenario(None)).await?
 }
 
-async fn scenario() -> anyhow::Result<()> {
+const LEGACY: usize = 2; // zero-based index of voter 3
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a separately built pre-423 graph-node"]
+async fn pre423_voter_survives_joint_leader_exit() -> anyhow::Result<()> {
+    let binary =
+        std::env::var_os("VELA_PRE423_GRAPH_NODE").context("set VELA_PRE423_GRAPH_NODE")?;
+    timeout(Duration::from_secs(90), scenario(Some(binary.as_ref()))).await?
+}
+
+async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
     let addresses = reserve_addresses(12).await?;
     let (nodes, remainder) = addresses.as_chunks::<4>();
     ensure!(nodes.len() == 3 && remainder.is_empty());
@@ -147,7 +157,11 @@ async fn scenario() -> anyhow::Result<()> {
     let mut processes = Vec::new();
     for (i, endpoints) in nodes.iter().enumerate() {
         let dir = tempfile::tempdir()?;
-        processes.push(ObservedProcess::spawn(
+        let executable = legacy
+            .filter(|_| i == LEGACY)
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_graph-node").as_ref());
+        processes.push(ObservedProcess::spawn_binary(
+            executable,
             i + 1,
             endpoints,
             dir.path(),
@@ -205,6 +219,16 @@ async fn scenario() -> anyhow::Result<()> {
         .filter(|id| *id != old_id)
         .collect();
     let survivors: Vec<_> = desired.iter().map(|id| *id as usize - 1).collect();
+    if legacy.is_some() {
+        // Both survivors must vote to form either majority after the exit.
+        ensure!(survivors.contains(&LEGACY) && survivors.len() == 2);
+        wait_applied(
+            addresses[4 * LEGACY + 1],
+            LEGACY as u64 + 1,
+            control_status(ctl).await?.applied,
+        )
+        .await?;
+    }
     cut.set(Cut {
         leader: old_id,
         term,
@@ -222,6 +246,17 @@ async fn scenario() -> anyhow::Result<()> {
         (old_id, term, old_id, term)
     );
     assert_eq!(blocked.index, joint.index + 1);
+    if legacy.is_some() {
+        // A queued stable append cannot certify follower application. Inspect
+        // the legacy log tip now and verify the actual entries on disk later.
+        let peer = raw_status(addresses[4 * LEGACY + 1]).await?;
+        ensure!(peer.id == LEGACY as u64 + 1 && peer.raft.is_none());
+        ensure!(
+            peer.leader == Some(old_id)
+                && peer.last_log == joint.index
+                && peer.applied <= joint.index
+        );
+    }
     let before = control_status(ctl).await?;
     assert_eq!(
         (before.applied, before.last_log, before.leader),
@@ -254,7 +289,19 @@ async fn scenario() -> anyhow::Result<()> {
     let winner = Cluster::ready_leader(&addresses, &survivors).await?;
     let winner_ctl = addresses[4 * winner + 1];
     let elected = control_status(winner_ctl).await?;
-    let new_term = elected.raft.context("new term")?.term;
+    ensure!(elected.id == winner as u64 + 1 && elected.leader == Some(elected.id));
+    let new_term = if legacy.is_some() && winner == LEGACY {
+        // The older leader cannot report a term. Require the other voter
+        // to name that exact leader in a higher term before continuing.
+        ensure!(elected.raft.is_none() && elected.id == LEGACY as u64 + 1);
+        let peer = *survivors
+            .iter()
+            .find(|&&i| i != LEGACY)
+            .context("current voter")?;
+        successor_term(addresses[4 * peer + 1], elected.id, term).await?
+    } else {
+        elected.raft.context("new term")?.term
+    };
     ensure!(new_term > term && elected.applied >= joint.index);
     eprintln!("successor before explicit v1 change: {elected:?}");
     let stable = change_once(winner_ctl, change).await?;
@@ -289,6 +336,11 @@ async fn scenario() -> anyhow::Result<()> {
     for &i in &survivors {
         wait_applied(addresses[4 * i + 1], i as u64 + 1, tip).await?;
     }
+    if legacy.is_some() {
+        let peer = raw_status(addresses[4 * LEGACY + 1]).await?;
+        ensure!(peer.id == LEGACY as u64 + 1 && peer.raft.is_none());
+        ensure!(peer.leader == Some(winner as u64 + 1) && peer.applied >= tip);
+    }
     for &i in &survivors {
         processes[i].process.0.kill()?;
         processes[i].process.0.wait()?;
@@ -308,6 +360,10 @@ async fn scenario() -> anyhow::Result<()> {
             false,
         )
         .await?;
+        if legacy.is_some() && i == LEGACY {
+            ensure!(sc >= tip && sa >= tip);
+            check_legacy_disk(dirs[i].path(), stable, &desired).await?;
+        }
         eprintln!(
             "survivor={} stable={stable} committed={sc} applied={sa} voters={desired:?}",
             i + 1
