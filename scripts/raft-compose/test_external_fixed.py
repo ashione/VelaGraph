@@ -285,6 +285,41 @@ class ExternalPlacementTest(unittest.TestCase):
         directory.assert_not_called()
         fixture.assert_not_called()
 
+    def test_prepared_overlap_requires_probe_and_its_own_fixture(self):
+        args = ["external_fixed.py", "--manifest", "unused", "--control", sys.executable,
+                "--gateway", sys.executable, "--prepared-overlap"]
+        for extra in ([], ["--placement-probe", sys.executable, "--session-ownership"]):
+            with self.subTest(extra=extra), patch.object(sys, "argv", args + extra), patch("sys.stderr"), \
+                 patch("external_fixed.load_manifest") as load, self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+            load.assert_not_called()
+
+    def test_placement_alone_cannot_pass_prepared_overlap(self):
+        run = self.probe(self.reports(self.before), self.reports(self.after))
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps(dict(run_id=self.cluster.run_id, nodes=self.cluster.nodes)))
+        args = ["external_fixed.py", "--manifest", str(manifest), "--control", sys.executable,
+                "--gateway", sys.executable, "--placement-probe", str(run.helper), "--prepared-overlap"]
+
+        def incomplete(opts, root, cluster, evidence, *, placement):
+            self.assertEqual(opts.member, run.helper)
+            self.assertEqual(cluster.run_id, self.cluster.run_id)
+            self.assertIsNone(opts.image)
+            evidence["placement"] = {phase: placement(phase, routes, 8)
+                                     for phase, routes in [("before", self.before), ("after", self.after)]}
+
+        with patch("external_fixed.tempfile.mkdtemp", return_value=str(self.fixture)), \
+             patch.object(ExternalMembers, "ready"), patch("external_fixed.scenario") as default, \
+             patch("external_fixed.run_overlap", side_effect=incomplete), patch.object(sys, "argv", args):
+            with self.assertRaisesRegex(RuntimeError, "incomplete prepared overlap"):
+                main()
+        default.assert_not_called()
+        result = json.loads((self.fixture / "result.json").read_text())
+        self.assertFalse(result["physical_hosts_verified"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["scenario"], "prepared-overlap")
+
     def test_session_ownership_dispatch_and_required_receipts(self):
         run = self.probe(self.reports(self.before), self.reports(self.after))
         manifest = self.root / "manifest.json"

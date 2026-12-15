@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 
 import fixed_read as f
 import fixed_writes
+from verify_hosted_evidence import label_paths
 from fixed_traffic import ReadTraffic
 
 
@@ -268,12 +269,12 @@ class PinnedPages:
             f.post(self.address, "queries:close", dict(session=request["session"]))
 
 
-def run(args, root, cluster, evidence):
+def run(args, root, cluster, evidence, *, placement=None):
     with ExitStack() as keep_owner:
-        run_scenario(args, root, cluster, evidence, keep_owner)
+        run_scenario(args, root, cluster, evidence, keep_owner, placement)
 
 
-def run_scenario(args, root, cluster, evidence, keep_owner):
+def run_scenario(args, root, cluster, evidence, keep_owner, placement):
     events = evidence["events"]
     def record(stage, **details):
         events.append(dict(stage=stage, monotonic_ns=time.monotonic_ns(), **details))
@@ -283,8 +284,15 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
     old, status, config = f.routes(cluster, None, 0)
     record("original_leader", name=old, term=status["term"], routes=config)
     with f.gateway(args.gateway, config, root, "seed", "127.0.0.1:0") as address:
+        if placement:
+            f.verify_fresh_fixture(address)
         check(f.seed_label_fixture(address) == 8, "unexpected seed")
         baseline = f.read_cut(address, 8, [10])
+        if placement:
+            evidence["before"] = baseline
+            evidence["old_leader"] = [old, status]
+            evidence["label_paths"] = {"before": f.read_label_paths(address, 8)}
+            evidence["placement"] = {"before": placement("before", config, 8)}
         if load:
             load.before(address, baseline)
 
@@ -349,6 +357,15 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
             dict(stage="v8_complete", monotonic_ns=read_at, elapsed_ms=(read_at-fault)/1e6),
             dict(stage="original_id_visible", monotonic_ns=ack_at, elapsed_ms=(ack_at-fault)/1e6, receipt=receipt),
         ], key=lambda event: event["monotonic_ns"]))
+        if placement:
+            evidence["new_leader"] = [new, promoted]
+            evidence["label_paths"]["after"] = f.read_label_paths(addr, 8)
+            elapsed = time.monotonic_ns() - fault
+            check(elapsed <= 30_000_000_000, "fixed label paths exceeded the recovery target")
+            evidence["labels_recovered_ms"] = elapsed / 1e6
+            label_paths(evidence["label_paths"], baseline["incarnation"], evidence["recovered_v8"]["incarnation"])
+            # Probe the original cut on the newly observed routes, outside the read timer.
+            evidence["placement"]["after"] = placement("after", replacement, 8)
         return new, addr, receipt, (read_addr, retry_start, ack_at) if traffic else None
 
     # The opt-in schedule must keep the original calls alive across election
@@ -504,6 +521,8 @@ def main():
     mode.add_argument("--native", action="store_true")
     mode.add_argument("--image", help="local, compatible Linux image for the existing Compose topology")
     variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--verify-fixture", action="store_true",
+                         help="check both V8 inventories and labeled paths during the prepared-write drill")
     variant.add_argument("--write-load", action="store_true", help="check five distinct writes across a handoff")
     variant.add_argument("--read-traffic", action="store_true", help="check concurrent bidirectional V8 reads")
     variant.add_argument("--retained-page", action="store_true", help="retain V8 cursors on the original owner")
@@ -521,14 +540,21 @@ def main():
         evidence["read_traffic"] = []
     if args.retained_page:
         evidence["retained_page"] = True
-    if args.image:
+    if args.image or args.verify_fixture:
         evidence.update(f.compose_provenance())
     if args.late_replies:
         evidence["reply_schedule"] = "recover-first-prepared-before-terminal"
     try:
         with topology(args, root, evidence) as (cluster, ids):
             evidence["members"] = ids
-            run(args, root, cluster, evidence)
+            def inventory(phase, routes, version):
+                rows = f.collect_placement(args.member, root, phase, routes, ids, version)
+                if args.native:
+                    for row in rows:
+                        row["pid"] = row.pop("container")
+                return rows
+
+            run(args, root, cluster, evidence, placement=inventory if args.verify_fixture else None)
         evidence["passed"] = True
     except Exception as error:
         evidence["failure"] = str(error)

@@ -130,6 +130,26 @@ and container using compatible binaries from the same checkout:
 python3 scripts/raft-compose/fixed_overlap.py --member "$MEMBER" --gateway "$GATEWAY" --image "$RUNTIME_IMAGE"
 ```
 
+To check placement, two-hop labels and the prepared retry in **one** election,
+run the opt-in variant on a fresh fixture.
+
+```sh
+python3 scripts/raft-compose/fixed_overlap.py --verify-fixture --member "$MEMBER" --gateway "$GATEWAY" --image "$RUNTIME_IMAGE"
+```
+
+The driver first requires an empty certified V0. In `overlap.json`, each
+`placement` phase maps the V8 vertices and source-owned edges to services
+and container IDs, with expected and observed keys. Native runs record
+process IDs instead. Both phases check the two distinct paths through
+7:10 and 8:10 or 8:14, plus the distractor, in both directions. The
+`labels_recovered_ms` interval starts at kill dispatch and ends after all
+four post-election label queries complete, including session cleanup.
+It includes waiting for the paired retry and has its own 30-second bound.
+Placement probes run outside these timers. The final mixed-path rejection
+uses a later version, after adding a shard-local path and a crossing path.
+See [external prepared overlap](external-fixed.md#prepared-overlap) for the
+same checks on an operator-provisioned fixture.
+
 Use `--native` in place of `--image "$RUNTIME_IMAGE"` for five loopback Raft
 processes. The host must provide curl with HTTP/2 support. Two test-only gRPC
 proxies hold successful upstream replies: the coordinator's V8 terminal proof
