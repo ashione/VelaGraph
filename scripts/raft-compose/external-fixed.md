@@ -100,35 +100,42 @@ or that a session could be moved to a different gateway or host.
 This entry point records `physical_hosts_verified: false`. Physical placement,
 host identities and independent host faults require separate evidence for #397.
 
-## Local follow-up: rejoin before a second leader loss
+## Two elections with both voters returning to their original disks
 
-This separate [#442 drill](https://github.com/ashione/VelaGraph/issues/442)
-starts five disposable loopback processes. It does not require Docker and
-does not run against operator-managed endpoints:
+Run the [#442 drill](https://github.com/ashione/VelaGraph/issues/442) from
+a clean checkout. Build the ordinary test binaries once. Use the executable
+printed by Cargo for `managed_process`. For five Docker Compose members use
+the local pinned runtime image from the Linux Test job.
 
 ```sh
 cargo build --locked -p replicated-graph --bin graph-service
 cargo test --locked -p replicated-graph --test managed_process --no-run
 python3 scripts/raft-compose/fixed_rejoin.py \
   --member /path/to/the/managed_process/test/executable \
-  --gateway target/debug/graph-service
+  --gateway target/debug/graph-service \
+  --image ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
 ```
 
-The test kills the first shard-7 leader, checks the exact V8 multi-label
-paths, and commits an additional cross-shard edge at V9 before restarting the
-old voter. The old process's Raft and state RocksDB directories must be reused.
-Reopen skips initialization and activation. Before the second kill the
-harness requires two progressing observations of the original voter's PID,
-identity, higher term, unchanged voting roster and V9 locally applied prefix.
-These are fixture-only observations, not authority to route a production read.
+Omit `--image` for five native loopback processes. Both modes run on one
+host with disposable synthetic data. Compose starts the same container
+again and checks its start time, exit 137, named volume and both database
+directory identities. Its process runs as PID 1 on each start. Native mode
+checks the changed PID and original database directories. Reopen skips
+initialization and activation.
 
-After killing the first replacement, the client independently finds a newer
-leader, checks both directions at distinct exact versions, and replays the
-original V9 request ID. The receipt and latest V9 must be unchanged. The dead
-ingress route rejects the fresh read rather than returning partial data.
-Finally, the same fixture loses quorum and fails the full query while the
-coordinator and other participant continue to report quorum. The per-run
-`rejoin-evidence.json` retains the actual identities, both timings, local
-observations, exact rows and receipts. The test budget is 30 seconds per
-recovery. It does not qualify deployed single-host Compose, physical network
-loss, automatic client rerouting or multiple membership configurations.
+The driver keeps both original V8 page cursors on their original gateway.
+For fresh queries it explicitly starts a gateway bound to each elected
+leader. Each loss starts a separate 30-second clock before the kill. V8
+timing includes both directions and the distractor paths. V9 timing and
+the original-ID replay after the second loss are also checked separately.
+While each leader is offline the client adds one edge. Each returning voter
+must report the unchanged roster, current term and leader, and two progressing
+observations at the new prefix (9 then 10). The first must catch up before
+the second loss. A fresh V8 read checks the restored topology again.
+
+Only then does the driver remove quorum. Both fresh V8 directions and the
+mixed local/cross-shard query must fail without data. The original cursors
+still return their exact second pages. Inspect `rejoin-evidence.json` for
+the checkout, binary digests, identities, timings and checked responses.
+Local follower progress cannot authorize a read. This exercise does not
+establish automatic routing, session migration or physical multi-host recovery.

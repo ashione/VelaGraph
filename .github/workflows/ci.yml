@@ -206,6 +206,41 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Verify two same-volume leader returns at fixed V8
+        id: rejoin
+        if: >-
+          success() && github.repository == 'ashione/VelaGraph' &&
+          github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'v003/442-double-rejoin'
+        timeout-minutes: 5
+        env:
+          TMPDIR: ${{ runner.temp }}/rejoin-${{ github.run_id }}-${{ github.run_attempt }}
+          MEMBER: ${{ steps.fixed.outputs.member }}
+          IMAGE: ${{ steps.fixed.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+          [[ "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" == unix://* ]]
+          test -n "$IMAGE"
+          git diff --quiet HEAD --
+          mkdir "$TMPDIR"
+          python3 scripts/raft-compose/fixed_rejoin.py --member "$MEMBER" \
+            --gateway target/debug/graph-service --image "$IMAGE" 2>&1 | tee "$TMPDIR/driver.log"
+
+      - name: Retain double rejoin evidence
+        if: always() && (steps.rejoin.outcome == 'success' || steps.rejoin.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejoin-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/rejoin-${{ github.run_id }}-${{ github.run_attempt }}/driver.log
+            ${{ runner.temp }}/rejoin-${{ github.run_id }}-${{ github.run_attempt }}/fixed-rejoin-*/rejoin-evidence.json
+            ${{ runner.temp }}/rejoin-${{ github.run_id }}-${{ github.run_attempt }}/fixed-rejoin-*/*.log
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Check optional fixed-read traffic and retained pages
         id: variants
         # These fixtures own separate containers. Collect their evidence even
