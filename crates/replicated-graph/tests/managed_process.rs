@@ -3185,3 +3185,6 @@ async fn data_local_fixed_query_across_managed_processes(
 
 #[path = "support/fixed_overlap_proxy.rs"]
 mod fixed_overlap_proxy;
+
+#[path = "support/submit_queue.rs"]
+mod submit_queue;

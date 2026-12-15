@@ -249,6 +249,31 @@ Null properties, projection/limit/count order, label order, qualified source IDs
 protocol golden fixtures and old typed-wire rejection. These tests do not constitute multi-host, authenticated, full-workspace CI or
 production scalability validation.
 
+### Queued writes behind a committed decision (#223)
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  submit_queue::queued_ids_behind_unacknowledged_commit -- --exact --nocapture
+```
+
+The current per-gateway Submit mutex can still be held after the coordinator
+has committed. This single-host regression uses a public gRPC gateway and
+three separate RocksDB processes. A loopback proxy withholds one correlated
+successful Commit reply for the shard 7 patch. While Status reports ordinal 3
+with `visible=false`, three short attempts expire one at a time behind that
+holder. They repeat the command, change it under the same ID, and patch shard 8
+under another ID. Each client sees Unknown. Only the server phase reports
+establish that these attempts stopped in Queue before command recovery.
+
+Disconnecting the first client leaves the original decision intact. The
+changed command now conflicts. The other ID is still absent. Latest reads
+return V2 and an explicit V3 open fails. Resubmitting the disjoint shard 8
+command first can use the still-current local sequence at V2. In this fixture
+its visible ordinal 4 covers the prior commit too. Both V3 and V4 are read
+before resubmitting the original command. Replays preserve both receipts and
+the retained V2 rows. The test covers this specific ordering under serialized
+execution. It makes no guarantee of parallel scheduling or automatic recovery.
+
 ## Additive remote placement
 
 `Gateway::bind_remote(RemoteConfig, ...)` replaces owned local node handles with
