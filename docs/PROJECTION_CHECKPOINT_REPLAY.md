@@ -419,12 +419,20 @@ newly seeded copy. The source cursor still identifies the first binlog
 commit. Retries of an already-applied shard must return its original
 transaction and ordinal, not add another write.
 
-The caller keeps the old release until the restored graph and the
-persisted source cursor both identify the verified suffix. It then
-publishes by conditional write, kills that storage process as well, and
-verifies the resulting release on a fourth process. Rows, paths, applied
-cuts and the final release match the uninterrupted run, including an
-exact-version reread of old data. The test opens fresh exact-version
+The third storage process dies after the consumer has synced the new cursor
+and its parent directory, before the caller publishes. The fourth process
+opens the old release and checks the recovered data against the uninterrupted
+run before any duplicate. The fixture's `--redeliver-applied` mode requires
+the durable end position, decodes the retained transaction from its original
+predecessor and checks both HTTP write statuses before either resubmission.
+A missing successor or a different dataset with the same end position stops
+the caller here. The valid duplicate must reproduce both full receipts
+without moving the cursor or the graph version.
+
+Only then does the caller conditionally publish and kill the storage process
+again. A fifth process verifies the release. Both commit versions, rows,
+paths, applied cuts and the final release match the uninterrupted run,
+including an exact-version reread of old data. The test opens fresh exact-version
 sessions after restart instead of transferring old cursors. This is
 single-host process-loss coverage, not
 power loss, multi-host failover, atomic cross-shard ingestion, or a

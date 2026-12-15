@@ -35,6 +35,11 @@ def post(address, operation, request):
 def deliver(args):
     sql = json.loads((args.archive / "sql-and-receipts.json").read_text())
     start = json.loads(args.cursor.read_text())
+    if args.redeliver_applied:
+        # Rebuild the last acknowledged delivery from its retained predecessor.
+        # The real cursor stays at the end throughout this audit and duplicate.
+        require(start == sql["rotated_commit"], "cursor has not reached the retained commit")
+        start = sql["writer_commit"]
     successor = args.archive / sql["rotated_commit"][0]
     try:
         tx = decode_binlog(args.basedir, args.archive, start, sql["rotated_commit"])
@@ -43,6 +48,7 @@ def deliver(args):
             raise
         raise SystemExit("missing rotated suffix: " + successor.name) from error
     require(tx == sql["graph"]["second"]["receipt"], "unexpected fixture transaction")
+    requests = []
     for shard_index, (source_id, before, after) in enumerate(tx["rows"]):
         partition = 7 + shard_index
         vertex = args.root_vertex + shard_index
@@ -54,6 +60,24 @@ def deliver(args):
         rows[1]["conditions"]["dataset"] = {"type": "value", "value": {"type": "text", "value": dataset}}
         require(source_id == shard_index + 1, "unexpected source row")
         request = {"external_id": external_id, "mutation": {"type": "patch_vertices_if", "rows": rows}}
+        requests.append(request)
+
+    observed = []
+    if args.redeliver_applied:
+        # Never let a duplicate repair an absent write before we observe it.
+        for request in requests:
+            code, body = post(args.address, "status", request)
+            require(code == 200, f"status HTTP {code}: {body}")
+            receipt = body["result"]
+            if receipt["status"] == {"type": "absent"}:
+                raise SystemExit("retained delivery has no original receipt")
+            require(receipt["external_id"] == request["external_id"] and receipt["transaction_id"]
+                    and receipt["status"]["type"] == "committed" and receipt["status"]["visible"],
+                    f"unconfirmed retained delivery: {receipt}")
+            observed.append(receipt)
+
+    for shard_index, request in enumerate(requests):
+        external_id = request["external_id"]
         code, body = post(args.address, "submit", request)
         if code == 409 and body["error"]["code"] == "precondition_failed":
             status, lookup = post(args.address, "status", request)
@@ -65,10 +89,14 @@ def deliver(args):
         require(receipt["external_id"] == external_id and receipt["transaction_id"]
                 and receipt["status"]["type"] == "committed" and receipt["status"]["visible"],
                 f"batch not visibly committed: {receipt}")
+        if args.redeliver_applied:
+            require(receipt == observed[shard_index], "duplicate changed the observed receipt")
         # Stdout is evidence for the supervising test only. Recovery reads the cursor and binlog.
         print(json.dumps(receipt), flush=True)
         if args.kill_after == shard_index + 1:
             os.kill(os.getpid(), signal.SIGKILL)
+    if args.redeliver_applied:
+        return
     with tempfile.NamedTemporaryFile(dir=args.cursor.parent, mode="w", delete=False) as tmp:
         json.dump(tx["end"], tmp)
         tmp.flush()
@@ -88,6 +116,8 @@ if __name__ == "__main__":
     parser.add_argument("address")
     parser.add_argument("root_vertex", type=int)
     parser.add_argument("marker", type=int)
-    parser.add_argument("--kill-after", type=int, choices=[1, 2])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--redeliver-applied", action="store_true")
+    mode.add_argument("--kill-after", type=int, choices=[1, 2])
     parser.add_argument("--basedir", type=Path, default=Path("/usr"))
     deliver(parser.parse_args())
