@@ -19,12 +19,28 @@ go mod download
 go build -mod=readonly -o interop ./internal/interop
 ```
 
-Bindings come directly from
-`crates/replicated-graph/proto/public_managed.proto`; there is no separately
-maintained Go schema. Generated files live in the SDK at `sdk/go/gen/managedv1`.
+The script generates `sdk/go/gen/managedv1` and `sdk/go/gen/projectionv1`
+directly from `public_managed.proto` and `projection.proto` in
+`crates/replicated-graph/proto`.
 Runtime dependencies are pinned in go.mod; go.sum locks their checksums.
 CI regenerates bindings before building and runs the Rust fixture with
 `VELAGRAPH_GO_INTEROP_BIN` set to the absolute binary path.
+
+## Published projection batches
+
+After building the client above, run from the repository root.
+
+```sh
+VELAGRAPH_GO_INTEROP_BIN="$PWD/sdk/go/interop" \
+  cargo test --locked -p replicated-graph --test public_service_process \
+  publication_guard::visibility::release_status_cannot_lend_a_retired_source_floor \
+  -- --exact --nocapture
+```
+
+The Rust fixture gives Go the exact admitted generation 4 target. At source
+offset 41 and partition version 2 the Go client must observe graph versions
+3 and 4 in separate calls across gateway restart and an unrelated write.
+The retired generation's offset 90 must stay pending with no graph version.
 
 ## Graph-qualified point reads
 

@@ -79,6 +79,26 @@ fn exact(version: u64) -> pb::FixedOpenRequest {
     }
 }
 
+// The Go interop job supplies a real SDK client. Ordinary Rust tests need no Go toolchain.
+fn check_go_batch(dir: &Path, grpc: SocketAddr, g4: &Value, version: u64) -> anyhow::Result<()> {
+    let Some(binary) = std::env::var_os("VELAGRAPH_GO_INTEROP_BIN") else {
+        return Ok(());
+    };
+    let target = point_request(g4)?.target.context("published target")?;
+    let path = dir.join("projection-target.pb");
+    fs::write(&path, prost::Message::encode_to_vec(&target))?;
+    let status = Command::new(binary)
+        .arg("-endpoint")
+        .arg(grpc.to_string())
+        .arg("-projection-target")
+        .arg(path)
+        .arg("-projection-version")
+        .arg(version.to_string())
+        .status()?;
+    anyhow::ensure!(status.success(), "Go projection client failed: {status}");
+    Ok(())
+}
+
 async fn after_switch(
     channel: tonic::transport::Channel,
     g3: &Value,
@@ -221,6 +241,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         Some(3)
     );
     after_switch(channel, &g3, &g4).await?;
+    check_go_batch(dir, service.grpc, &g4, 3)?;
     assert_eq!(
         property(&mut fixed, &pinned, 1, "release").await?,
         g3.to_string()
@@ -267,6 +288,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         property(&mut fixed, &v4, 1, "release").await?,
         g4.to_string()
     );
+    check_go_batch(dir, cold.grpc, &g4, v4.version)?;
     cold.graceful_stop().await?;
     Ok(())
 }

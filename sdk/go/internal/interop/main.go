@@ -267,7 +267,13 @@ func run() {
 	partition := flag.Uint("partition", 7, "fixture partition")
 	first := flag.Uint64("first-id", 9007199254740993, "first fresh vertex ID (reserves four consecutive IDs)")
 	directoryEndpoint := flag.String("directory-endpoint", "", "run the graph-qualified point-read fixture at this address")
+	projectionTarget := flag.String("projection-target", "", "protobuf Target from the published batch fixture")
+	projectionVersion := flag.Uint64("projection-version", 0, "expected managed graph version")
 	flag.Parse()
+	if *projectionTarget != "" {
+		checkProjection(*endpoint, *projectionTarget, *projectionVersion)
+		return
+	}
 	if *directoryEndpoint != "" {
 		checkDirectory(*directoryEndpoint)
 		return
