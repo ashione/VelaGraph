@@ -271,6 +271,13 @@ pub(crate) struct FixedReadWork {
 
 impl GraphService {
     #[cfg(test)]
+    pub(crate) fn dispatched_requests(&self) -> u64 {
+        self.shared
+            .sessions
+            .dispatched
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
     pub(crate) fn metadata_requests(&self) -> u64 {
         self.shared
             .sessions
@@ -334,6 +341,10 @@ async fn execute(
     end: Instant,
 ) -> Result<Reply, RemoteError> {
     let (sessions, query_sessions) = sessions;
+    #[cfg(test)]
+    sessions
+        .dispatched
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if request.version != VERSION {
         return Err(RemoteError::Protocol);
     }

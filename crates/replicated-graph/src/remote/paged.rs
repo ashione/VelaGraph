@@ -81,6 +81,8 @@ pub(super) struct Sessions {
     expired: AtomicU64,
     #[cfg(test)]
     pub(super) metadata_requests: AtomicU64,
+    #[cfg(test)]
+    pub(super) dispatched: AtomicU64,
 }
 fn token() -> Result<[u8; 16], RemoteError> {
     let mut value = [0; 16];
@@ -105,6 +107,8 @@ impl Sessions {
             expired: AtomicU64::new(0),
             #[cfg(test)]
             metadata_requests: AtomicU64::new(0),
+            #[cfg(test)]
+            dispatched: AtomicU64::new(0),
         })
     }
     pub(super) fn expire(&self) {

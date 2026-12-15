@@ -138,6 +138,52 @@ The version is the metadata shard's D1 sequence for one fixed authority. The
 host continues to configure GraphID, dataset generation, members and endpoints.
 Constructing a new resolver starts a separate in-memory history.
 
+### Minimum catalog sequence on restart
+
+A host that knows a trusted minimum D1 sequence for a **specific metadata
+authority** can set it when constructing a resolver. Both
+`RouteResolver::new` and `RouteResolver::new_remote` keep the zero default.
+For example, before installing the resolver in a static graph directory:
+
+```rust,ignore
+let route = RouteResolver::new_remote_with_minimum_catalog_sequence(
+    metadata, &metadata_replicas, &data_replicas, minimum_sequence,
+)?;
+```
+
+Use `new_with_minimum_catalog_sequence` for local node handles. The bound is
+inclusive and shared by all clones. Construction does not wait for catch-up.
+Each operation needing a fresh route still obtains a quorum snapshot and
+checks identity and CAT1 structure. Until the first snapshot at or above
+the bound, a lower sequence returns `RouteError::Storage` with
+`StorageNodeError::Unavailable` before placement lookup or data dispatch.
+The public gRPC directory point read returns `UNAVAILABLE / QUERY_UNAVAILABLE`,
+even for a vertex that would otherwise be a hit. The next request can
+succeed on the same listener. Once a snapshot is accepted the full
+successor checks above apply, including to late responses. Pinned views keep
+their original snapshot and deadline.
+
+Supply the bound again on every restart. Keep it with the trusted catalog
+identity and dataset configuration, independently of the storage being
+restored. An excessive bound can prevent service. A number alone cannot
+detect a conflicting record at the same sequence across restarts or prove
+that prior bindings survived. There is no automatic persistence of the
+highest observed sequence. Never substitute a graph version, data shard
+sequence, source offset, ownership epoch or Raft index. This option grants
+no authority to move a partition or fence its writer.
+
+The local regression restarts the gateway process while the same two
+single-voter groups remain online. A fresh registration ID advances only
+the metadata sequence. Test-only counters check dispatch at the data server.
+
+```sh
+cargo test --locked -p replicated-graph --lib \
+  managed_gateway::tests::local_tests::http_directory::floor::restart_requires_catalog_floor_before_data_access \
+  -- --exact --nocapture
+```
+
+### Registering a partition
+
 `prepare_registration(request_id, partition, placement)` is read-only. It reads
 one snapshot, validates immutable bindings and capacity, and returns a private
 immutable `PreparedRegistration`: the exact catalog bytes, D1 identity, metadata
