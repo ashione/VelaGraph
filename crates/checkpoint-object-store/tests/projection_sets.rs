@@ -11,6 +11,9 @@ mod partial_reopen;
 #[cfg(unix)]
 #[path = "projection_set_support/publisher_exit.rs"]
 mod publisher_exit;
+#[cfg(unix)]
+#[path = "projection_set_support/replay_exit.rs"]
+mod replay_exit;
 #[path = "projection_set_support/restored_audit.rs"]
 mod restored_audit;
 #[path = "projection_set_support/store.rs"]

@@ -2,13 +2,13 @@ use super::*;
 
 // Both sources advertise three events. In the interrupted run beta can supply
 // only the first one. Only that event changes beta row 1.
-struct Suffix {
+pub(super) struct Suffix {
     log: Log,
     beta_through: u64,
 }
 
 impl Suffix {
-    fn new(cuts: &[Position], beta_through: u64) -> Self {
+    pub(super) fn new(cuts: &[Position], beta_through: u64) -> Self {
         Self {
             log: Log {
                 cuts: cuts.to_vec(),
