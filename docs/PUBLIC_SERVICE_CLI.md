@@ -123,6 +123,28 @@ The publisher creates the configured vertex and conditionally updates its `relea
 
 An in-flight point read that has selected the old release and read its replica can finish with the old target, applied offset, partition version and row, even after another call on the same connection observes the new release. A fresh call requesting the retired target then receives `IDENTITY_MISMATCH`.
 
+### Checking a release while a graph participant lags
+
+Use `/preview1/writes:status` with the original publication ID and mutation
+to check the graph decision. A committed ordinal with `visible:false` can
+coexist with a readable older fixed graph. Wait for visibility before relying
+on the new graph version. Read the release property from that fixed view
+and use its exact target with `ProjectionService.ObserveBatch`. Check the
+returned target, native partition version, applied offset and outcome together.
+A graph receipt alone says nothing about which source rows are ready.
+
+The process regression holds shard 8 at graph V2 while shard 7 advances to
+V3. During that gap both published targets reject new batches. After the
+original request resumes, G4 at offset 41 returns Pending for a floor of 90
+even though G3 served 90 and both checkpoints have native version 2. The
+test checks the same receipt and rows after restarting only the gateway.
+These are operator-provisioned checkpoints for one partition. This test
+does not establish source batch coverage or a global ingestion status.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process   publication_guard::visibility::release_status_cannot_lend_a_retired_source_floor   -- --exact --nocapture
+```
+
 ## Process acceptance scope
 
 `public_service_process` starts three independent durable managed node processes

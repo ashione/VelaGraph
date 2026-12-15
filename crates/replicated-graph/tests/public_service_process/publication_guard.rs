@@ -12,6 +12,9 @@ use velagraph::{
     ExecutionControl,
 };
 
+#[path = "publication_visibility.rs"]
+mod visibility;
+
 const SUBMIT: &str = "/preview1/writes:submit";
 const STATUS: &str = "/preview1/writes:status";
 type Fixed = pb::fixed_session_service_client::FixedSessionServiceClient<tonic::transport::Channel>;
@@ -173,14 +176,19 @@ async fn assert_point(client: &mut Point, release: &Value, value: u64) -> anyhow
     );
     Ok(())
 }
+
+fn release_patch(id: u8, old: &Value, next: &Value) -> Value {
+    json!({"external_id":format!("{id:02x}").repeat(16),"mutation":{"type":"patch_vertex_if","vertex":{"partition":7,"id":"1"},
+        "conditions":{"release":matches(release_value(old))},"patch":{"set":{"release":release_value(next)},"remove":[]}}})
+}
+
 async fn replace_release(
     addr: SocketAddr,
     id: u8,
     old: &Value,
     next: &Value,
 ) -> anyhow::Result<()> {
-    let patch = json!({"external_id":format!("{id:02x}").repeat(16),"mutation":{"type":"patch_vertex_if","vertex":{"partition":7,"id":"1"},
-        "conditions":{"release":matches(release_value(old))},"patch":{"set":{"release":release_value(next)},"remove":[]}}});
+    let patch = release_patch(id, old, next);
     let (code, r) = post(addr, SUBMIT, patch).await?;
     assert_eq!(code, 200, "{r}");
     assert_eq!(r["result"]["status"]["type"], "committed");
