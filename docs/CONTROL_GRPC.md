@@ -110,6 +110,29 @@ exposes the next vertex at V2. Managed gateway voter filtering has a separate
 regression, `fixed_membership::independent_gateway_refreshes_fixed_read_voters`
 in `public_service_process`. The four-node run uses one source version.
 
+**Cold restart of a retired managed voter**
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  fixed_membership::retired_restart::cold_retired_voter_is_skipped_at_v1 -- --exact --nocapture
+```
+
+On one host, shard 7 elects node 1 in a child process. Nodes 2 and 3 run
+in the test driver with separate RocksDB directories and loopback Raft gRPC.
+After a public HTTP write and fixed V1 read, both survivors apply V1. The
+driver stops node 1 and uses the Rust membership helper on the elected
+successor to commit voters {2,3}. Node 1 restarts on its original disk and
+Raft address with campaigning disabled. Its old roster still includes 1.
+Its graph metadata RPC answers and its local V1 bytes match node 2, but the
+managed listener cannot pass the leader barrier.
+
+A fresh graph-service uses explicit fixed-read membership. Its public gRPC
+open waits for a current voter proof, skips the counted primary ingress
+(even a failed forwarding attempt would count) and reads vertex 7:11 via
+node 2. With the proof endpoint stopped, a new V1 open fails while the
+captured V1 remains readable. This covers selection after removal only.
+It does not exercise re-admission, automatic discovery or multiple hosts.
+
 To interrupt the v1 change after the joint configuration is committed, run:
 
 ```sh

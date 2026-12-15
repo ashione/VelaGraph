@@ -153,6 +153,9 @@ fn unavailable(status: tonic::Status) {
     assert_reason(&status, pb::error_detail::Reason::OutcomeUnknown);
 }
 
+#[path = "retired_restart.rs"]
+mod retired_restart;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_gateway_refreshes_fixed_read_voters() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(90), scenario()).await?
