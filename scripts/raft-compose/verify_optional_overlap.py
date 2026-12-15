@@ -121,7 +121,7 @@ def audit(path, mode, build):
                             minority_http=r["minority"]["rejected"]["http"], **extra)
 
 
-def verify(args):
+def verify(args, *, default_root=None):
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "invalid revision")
     require(re.fullmatch("sha256:[0-9a-f]{64}", args.image_id), "invalid image")
     seen, results = set(), {}
@@ -130,18 +130,33 @@ def verify(args):
         ids, results[mode] = audit(path, mode, args)
         require(ids.isdisjoint(seen), "reused containers")
         seen.update(ids)
-    return dict(revision=args.revision, tree=args.tree, actions_run=args.actions_run,
-                member_sha256=args.member_sha256, gateway_sha256=args.gateway_sha256,
-                image_id=args.image_id, physical_hosts_verified=False, results=results)
+    summary = dict(revision=args.revision, tree=args.tree, actions_run=args.actions_run,
+                   member_sha256=args.member_sha256, gateway_sha256=args.gateway_sha256,
+                   image_id=args.image_id, physical_hosts_verified=False, results=results)
+    if default_root is not None:
+        require(not default_root.samefile(args.folder), "extract the two artifacts separately")
+        default = gate.verify(default_root, args.revision, tree=args.tree, actions_run=args.actions_run,
+                              member_sha=args.member_sha256, gateway_sha=args.gateway_sha256,
+                              image_id=args.image_id, excluded_containers=seen)
+        default["network_cut"] = gate.network_cut(default_root, args.revision, args.tree, args.actions_run,
+                                                  args.member_sha256, args.gateway_sha256)
+        summary["default"] = default
+    return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path)
+    parser.add_argument("folder", type=Path, help="extracted fixed-variants artifact")
+    parser.add_argument("--with-default", type=Path, metavar="DIR",
+                        help="also require the same job's fixed-compose artifact including native network cut")
     for flag in ("revision", "tree", "member-sha256", "gateway-sha256", "image-id"):
         parser.add_argument("--" + flag, required=True)
     parser.add_argument("--actions-run", nargs=2, required=True, metavar=("RUN", "ATTEMPT"))
-    print(json.dumps(verify(parser.parse_args()), indent=2))
+    args = parser.parse_args()
+    try:
+        print(json.dumps(verify(args, default_root=args.with_default), indent=2))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, OverflowError) as exc:
+        parser.exit(1, f"Invalid overlap evidence: {exc}\n")
 
 
 if __name__ == "__main__":

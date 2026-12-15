@@ -360,7 +360,7 @@ def network_cut(root, revision, tree, actions_run, member_sha, gateway_sha):
 
 
 def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run=None,
-           member_sha=None, gateway_sha=None):
+           member_sha=None, gateway_sha=None, image_id=None, excluded_containers=()):
     fixed = only(root, "velagraph-fixed-compose-*/result.json")
     held = only(root, "fixed-overlap-*/overlap.json")
     result, run = load(fixed), load(held)
@@ -373,8 +373,12 @@ def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run
         verify_build((result, run), revision, tree, actions_run, member_sha, gateway_sha)
     require(result["environment"] == run["environment"] == "single-host Docker Compose",
             "not two Compose runs")
-    require(containers(result["containers"]).isdisjoint(containers(run["members"])),
-            "runs reused a container")
+    placement_ids, overlap_ids = containers(result["containers"]), containers(run["members"])
+    require(placement_ids.isdisjoint(overlap_ids), "runs reused a container")
+    require((placement_ids | overlap_ids).isdisjoint(excluded_containers),
+            "default and optional runs reused a container")
+    if image_id is not None:
+        require(result["image"] == image_id, "unexpected default runtime image")
     for key in ("member_sha256", "gateway_sha256"):
         require(re.fullmatch("[0-9a-f]{64}", result[key]) and result[key] == run[key], f"mismatched {key}")
     require(result["placement_probe_sha256"] == result["member_sha256"] and result["image"] == run["image_id"]
