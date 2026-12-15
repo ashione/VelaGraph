@@ -1,0 +1,223 @@
+//! Contrast a decision, its fixed graph release and one native projection cut.
+use super::*;
+use crate::fixed_membership::Proxy;
+use d2_raft::managed_rpc::Client;
+use projection::{observe_batch_response::Outcome, observed_row::Value as Cell};
+
+fn batch(release: &Value, floor: u64) -> anyhow::Result<projection::ObserveBatchRequest> {
+    Ok(projection::ObserveBatchRequest {
+        target: point_request(release)?.target,
+        minimum_offset: Some(floor),
+        row_ids: vec![0, 99, 0],
+        time: Some(0),
+        timeout_millis: 3000,
+    })
+}
+
+async fn check_batch(
+    client: &mut Point,
+    release: &Value,
+    floor: u64,
+    offset: u64,
+    value: u64,
+) -> anyhow::Result<()> {
+    let request = batch(release, floor)?;
+    let response = client.observe_batch(request.clone()).await?.into_inner();
+    assert_eq!(response.target, request.target);
+    assert_eq!(
+        (response.applied_offset, response.partition_version),
+        (offset, 2)
+    );
+    let expected = if floor > offset {
+        Outcome::Pending(projection::Empty {})
+    } else {
+        let hit = Cell::Present(projection::ProjectionRow { ids: vec![value] });
+        Outcome::Ready(projection::ObservedRows {
+            rows: [hit.clone(), Cell::Missing(projection::Empty {}), hit]
+                .map(|value| projection::ObservedRow { value: Some(value) })
+                .into(),
+        })
+    };
+    assert_eq!(response.outcome, Some(expected));
+    eprintln!(
+        "generation={} floor={floor} observed={offset}/V2 rows={:?}",
+        release["generation"], response.outcome
+    );
+    Ok(())
+}
+
+fn exact(version: u64) -> pb::FixedOpenRequest {
+    pb::FixedOpenRequest {
+        context: context(),
+        version: Some(version),
+        ttl_millis: 60_000,
+    }
+}
+
+async fn after_switch(
+    channel: tonic::transport::Channel,
+    g3: &Value,
+    g4: &Value,
+) -> anyhow::Result<()> {
+    let mut fixed = Fixed::new(channel.clone());
+    let mut point = Point::new(channel);
+    let session = fixed
+        .open(exact(3))
+        .await?
+        .into_inner()
+        .session
+        .context("V3")?;
+    assert_eq!(session.version, 3);
+    assert_eq!(
+        property(&mut fixed, &session, 1, "release").await?,
+        g4.to_string()
+    );
+    let retired = point.observe_batch(batch(g3, 90)?).await.unwrap_err();
+    assert_eq!(retired.code(), tonic::Code::FailedPrecondition);
+    assert_reason(&retired, pb::error_detail::Reason::IdentityMismatch);
+    check_batch(&mut point, g4, 90, 41, 200).await?;
+    check_batch(&mut point, g4, 41, 41, 200).await?;
+    assert_eq!(open(&mut fixed).await?.version, 3);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let old = tempfile::tempdir_in(dir)?;
+    let new = tempfile::tempdir_in(dir)?;
+    // Same graph, source, row IDs and native version. The new build starts lower.
+    let g3 = admitted_release(old.path(), 3, 90, 100)?;
+    let g4 = admitted_release(new.path(), 4, 41, 200)?;
+    assert_eq!(g3["applied"]["partition"], g4["applied"]["partition"]);
+    assert_ne!(g3["lineage"], g4["lineage"]);
+    let (c, a, b) = tokio::try_join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true)
+    )?;
+    let gate = Proxy::start(b.ready.control).await?;
+    let left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+    let right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
+    let config = dir.join("service.json");
+    let mut candidates = [g3.clone(), g4.clone()];
+    candidates[0]["path"] = json!(old.path().join("checkpoint"));
+    candidates[1]["path"] = json!(new.path().join("checkpoint"));
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "binding": binding(), "coordinator":{"endpoint":c.ready.control,"identity":identity(9)},
+            "members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},
+                       {"endpoint":gate.address,"identity":identity(8),"graph_endpoint":b.ready.graph}],
+            "projection_checkpoints":{"record":{"partition":7,"id":1},"candidates":candidates}
+        }))?,
+    )?;
+    let mut service = ServiceProcess::start(&config, dir.join("gateway.stdout")).await?;
+    let addr = service.address;
+    let channel = grpc_channel(service.grpc).await?;
+    let mut fixed = Fixed::new(channel.clone());
+    let mut point = Point::new(channel.clone());
+    let mut seed = vertex(1, 7, "1");
+    seed["mutation"]["vertex"]["properties"] = json!({"release":release_value(&g3)});
+    for (ordinal, write) in [(1, seed), (2, vertex(2, 8, "2"))] {
+        let (code, ack) = post(addr, SUBMIT, write).await?;
+        assert_eq!(code, 200, "{ack}");
+        assert_eq!(
+            ack["result"]["status"],
+            json!({"type":"committed","ordinal":ordinal.to_string(),"visible":true})
+        );
+    }
+    let pinned = fixed
+        .open(exact(2))
+        .await?
+        .into_inner()
+        .session
+        .context("V2")?;
+    assert_eq!(pinned.version, 2);
+    assert_eq!(
+        property(&mut fixed, &pinned, 1, "release").await?,
+        g3.to_string()
+    );
+    check_batch(&mut point, &g3, 90, 90, 100).await?;
+
+    // Only shard 8's AdvanceRetained is blocked. Both sealed builds stay available.
+    gate.pause_advances(true);
+    let write = release_patch(3, &g3, &g4);
+    let (code, ack) = post(addr, SUBMIT, write.clone()).await?;
+    assert_eq!(code, 200, "{ack}");
+    assert!(gate.withheld() > 0);
+    assert_eq!(ack["result"]["external_id"], write["external_id"]);
+    assert!(ack["result"]["transaction_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        ack["result"]["status"],
+        json!({"type":"committed","ordinal":"3","visible":false})
+    );
+    assert_eq!(post(addr, STATUS, write.clone()).await?, (200, ack.clone()));
+    assert_eq!(
+        left.observe_read_visibility().await?.applied_prefix(),
+        Some(3)
+    );
+    assert_eq!(
+        right.observe_read_visibility().await?.applied_prefix(),
+        Some(2)
+    );
+    let unavailable = fixed.open(exact(3)).await.unwrap_err();
+    assert_eq!(unavailable.code(), tonic::Code::Unavailable);
+    assert_reason(
+        &unavailable,
+        pb::error_detail::Reason::RejectedOutcomeUncertain,
+    );
+    for target in [&g3, &g4] {
+        let error = point.observe_batch(batch(target, 0)?).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+    }
+    assert_eq!(
+        property(&mut fixed, &pinned, 1, "release").await?,
+        g3.to_string()
+    );
+    eprintln!(
+        "withheld={} prefixes=3/2 fixed3=unavailable both_batches=unavailable status={ack}",
+        gate.withheld()
+    );
+
+    gate.pause_advances(false);
+    let mut expected = ack;
+    expected["result"]["status"]["visible"] = json!(true);
+    let (code, ack) = post(addr, SUBMIT, write.clone()).await?;
+    assert_eq!((code, &ack), (200, &expected));
+    assert_eq!(post(addr, STATUS, write.clone()).await?, (200, ack.clone()));
+    assert_eq!(
+        right.observe_read_visibility().await?.applied_prefix(),
+        Some(3)
+    );
+    after_switch(channel, &g3, &g4).await?;
+    assert_eq!(
+        property(&mut fixed, &pinned, 1, "release").await?,
+        g3.to_string()
+    );
+    eprintln!(
+        "gateway={} pinned_graph=2 latest_graph=3 visible={ack}",
+        service.child.id()
+    );
+    drop((fixed, point));
+    service.graceful_stop().await?;
+
+    // Cold gateway, same sealed files and live cohort. No old session is reused.
+    let mut cold = ServiceProcess::start(&config, dir.join("cold.stdout")).await?;
+    assert_eq!(
+        post(cold.address, STATUS, write.clone()).await?,
+        (200, ack.clone())
+    );
+    assert_eq!(post(cold.address, SUBMIT, write).await?, (200, ack));
+    after_switch(grpc_channel(cold.grpc).await?, &g3, &g4).await?;
+    eprintln!(
+        "cold_gateway={} same_receipt=true latest_graph=3 retired=identity_mismatch",
+        cold.child.id()
+    );
+    cold.graceful_stop().await?;
+    Ok(())
+}
