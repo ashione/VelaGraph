@@ -229,12 +229,23 @@ cargo test --locked -p replicated-graph --test public_service_process \
   -- --exact --nocapture --test-threads=1
 ```
 
-An admitted HTTP body holds A alive after SIGTERM closes both listeners. A
-client with a warmed gRPC channel attempts a new Submit to A. B checks its
-status with the same ID and command while A drains and again after A exits.
-The test checks B's pre-existing fixed session and a fresh traversal against
-exact cross-shard paths after a separate write. The client explicitly selects
-B for recovery and logs the original call budget and elapsed time.
+An admitted HTTP body keeps A alive after SIGTERM closes both listeners.
+Closing the listeners alone tells us nothing about an existing HTTP/2 stream.
+A test relay warms one connection with a V3 traversal and holds the initial
+graceful GOAWAY until it sees terminal response headers for the next stream.
+The client sends one Submit while the notification is held. The relay forwards
+the original bytes in order. The drain guard rejects before decoding a call
+identity, so the Rust client reports `Identity`. The fixture then closes both relay sockets.
+An explicit probe with the same ID and command returns `Unknown`.
+Each call keeps its one-second budget.
+
+Neither error establishes a write outcome. B must report `Absent` after each
+probe and again after A exits. B commits a separate edge at V5 while its V4
+session retains both original paths. Only an explicit submission to B may
+commit the probed command at V6. A separate direct client checks the original
+address after replacement, including rejection of A's old session and exact
+V3 and V6 traversals. This single-host test controls notification delivery.
+It does not identify the response from any earlier uninstrumented failure.
 
 ## Live versus fixed-read capture readiness
 

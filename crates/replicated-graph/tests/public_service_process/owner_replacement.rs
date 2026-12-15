@@ -93,6 +93,78 @@ fn edge(request: u8, id: &str) -> Value {
     })
 }
 
+// Keep a real, warmed HTTP/2 connection one round trip behind the server.
+// h2 sends an initial GOAWAY(MAX, NO_ERROR) and waits for a ping ACK before
+// retiring the connection. Hold that notification and subsequent frames in
+// order until the one new stream gets its terminal response from the server.
+async fn gate_drain(
+    listener: tokio::net::TcpListener,
+    grpc: SocketAddr,
+    draining: tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const GOAWAY: u8 = 7;
+    const HEADERS: u8 = 1;
+    const END_STREAM: u8 = 1;
+    let (mut client, _) = listener.accept().await?;
+    drop(listener); // Exactly one connection. No reconnect to another owner.
+    let mut server = tokio::net::TcpStream::connect(grpc).await?;
+    let (mut requests, mut replies) = client.split();
+    let (mut upstream, mut downstream) = server.split();
+    let responses = async {
+        let mut held = Vec::new();
+        let mut notify = Some(draining);
+        let mut last_stream = 0;
+        loop {
+            let mut header = [0; 9];
+            upstream.read_exact(&mut header).await?;
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            anyhow::ensure!(
+                held.len() + 9 + len <= 64 * 1024,
+                "unexpected drain frame budget"
+            );
+            let stream = u32::from_be_bytes(header[5..9].try_into()?);
+            let offset = held.len() + 9;
+            held.extend_from_slice(&header);
+            held.resize(offset + len, 0);
+            upstream.read_exact(&mut held[offset..]).await?;
+            if header[3] == GOAWAY {
+                anyhow::ensure!(stream == 0 && len >= 8 && last_stream == 1);
+                assert_eq!(&held[offset..offset + 4], &0x7fff_ffff_u32.to_be_bytes());
+                assert_eq!(&held[offset + 4..offset + 8], &[0; 4]);
+                notify
+                    .take()
+                    .context("second GOAWAY before rejection")?
+                    .send(())
+                    .map_err(|_| anyhow!("drain observer gone"))?;
+            }
+            if notify.is_some() {
+                last_stream = last_stream.max(stream);
+                replies.write_all(&held).await?;
+                held.clear();
+            } else if header[3] == HEADERS {
+                anyhow::ensure!(
+                    stream == last_stream + 2 && header[4] & END_STREAM != 0,
+                    "expected terminal HEADERS for a new stream"
+                );
+                replies.write_all(&held).await?;
+                eprintln!("drain: GOAWAY(MAX, NO_ERROR) after stream {last_stream}, terminal HEADERS on {stream}");
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = responses => result?,
+        result = tokio::io::copy(&mut requests, &mut downstream) => {
+            anyhow::bail!("client disconnected before the terminal response: {result:?}")
+        }
+    }
+    // The caller owns retirement after consuming the rejection. Do not
+    // race either peer's post-GOAWAY shutdown or relay cleanup frames.
+    Ok((client, server))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() -> anyhow::Result<()>
 {
@@ -146,20 +218,52 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
     };
     let caller_budget = Duration::from_secs(1);
 
+    // Keep cached connected directly to A for the same-address replacement.
+    // Only the Submit probe goes through the single-connection relay, warmed
+    // by one V3 traversal on stream 1. Submit must get stream 3.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let warm = GatewayClient::new(listener.local_addr()?, binding());
+    let (draining, notice) = tokio::sync::oneshot::channel();
+    let gate = tokio::spawn(tokio::time::timeout(
+        BUDGET,
+        gate_drain(listener, grpc, draining),
+    ));
+    paths(&warm, &old, 3, &[10]).await?;
+
     // HTTP 100 Continue pins an admitted request while actual SIGTERM closes
     // both listeners. B must make an independent admission during this window.
     let mut held = admitted_partial_probe(http).await?;
     tokio::try_join!(owner.graceful_stop(), async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         wait_ingress_closed(http, grpc).await?;
+        notice.await.context("missing graceful GOAWAY")?;
         let started = std::time::Instant::now();
+        // The pre-decode drain refusal lacks a call identity. It cannot
+        // establish a write outcome, even when the stream gets a response.
         assert_eq!(
-            cached
-                .request(Operation::Submit(attempted.clone()), caller_budget)
+            warm.request(Operation::Submit(attempted.clone()), caller_budget)
+                .await,
+            Err(Error::Identity)
+        );
+        let guard_elapsed = started.elapsed();
+        assert_eq!(
+            surviving
+                .request(Operation::Status(attempted.clone()), BUDGET)
+                .await?,
+            absent
+        );
+        let finished = gate.await.context("join HTTP/2 relay")?;
+        let sockets = finished.context("drain relay timed out")??;
+        drop(sockets);
+        // The relay and both ingress listeners are now closed. The same
+        // client has no remaining transport to the draining owner.
+        let retired = std::time::Instant::now();
+        assert_eq!(
+            warm.request(Operation::Submit(attempted.clone()), caller_budget)
                 .await,
             Err(Error::Unknown)
         );
-        let elapsed = started.elapsed();
+        let retired_elapsed = retired.elapsed();
         assert_eq!(
             surviving
                 .request(Operation::Status(attempted.clone()), BUDGET)
@@ -175,7 +279,7 @@ async fn warm_fixed_client_rejects_old_owner_after_same_address_replacement() ->
             json!({"type":"committed","ordinal":"5","visible":true})
         );
         paths(&surviving, &peer_v4, 4, &[10, 11]).await?;
-        eprintln!("drain: warm Submit id=05*16 budget={caller_budget:?} elapsed={elapsed:?} result=Unknown; B status=Absent; B committed edge 13 at V5");
+        eprintln!("drain: warm Submit id=05*16 per-call budget={caller_budget:?} guard=Identity ({guard_elapsed:?}) retired=Unknown ({retired_elapsed:?}); B status=Absent after each; B committed edge 13 at V5");
         // The old HTTP/2 connection can already be closed here. Only the
         // reachable peer and replacement must return a typed ownership error.
         let during_drain = cached.request(traverse(&old), BUDGET).await.unwrap_err();
