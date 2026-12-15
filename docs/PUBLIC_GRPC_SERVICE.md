@@ -366,18 +366,32 @@ future query.
 ### Membership checks for new fixed sessions
 
 The loopback `graph-service` config accepts an optional `fixed_read_membership`
-object with two fields, `source` and `alternate`. Each uses the same
+object with required fields `source` and `alternate`, and an optional
+`fallback_source`. Each uses the same
 `endpoint` and `identity` fields as the managed coordinator endpoint.
 The alternate identifies a different node in one configured participant group.
 The source must serve the same participant group, target, authority and cohort.
 
 When enabled, gateway startup and each `FixedSessionService.Open` obtain the
 applied stable voter configuration from the pinned source with a Raft quorum
-read. Only configured data endpoints whose node IDs are voters may be tried.
+read. Before and after each capture attempt, the gateway requires the data
+node to be a voter in both this open's proof and the most recent voter set
+accepted by the gateway. A concurrent open can disqualify a removed node,
+but cannot make a newly promoted node eligible for an earlier open.
 Snapshot acquisition still checks the complete cohort and requested version.
-An unavailable source, a joint configuration, a stale reply, or conflicting
-voters at one configuration index causes the open to fail. The authority
-endpoint must reach the current leader. Leader discovery is outside this mode.
+Without a fallback source, the configured source must reach the current leader.
+For an explicitly versioned open, a configured fallback may supply the same
+quorum-backed voter proof if the primary listener refuses the TCP connection
+before dispatch. Configure its endpoint and complete participant identity
+explicitly, with the same group, authority, cohort and target, and a distinct
+node and address. Setting a data alternate alone grants no proof authority.
+With this option, each explicit open dials the primary under bounded admission.
+At most half the remaining time is available to establish that connection.
+The proof and full capture share the original deadline. The fallback is tried
+at most once. A reachable follower, timeout, unverifiable quorum, identity
+error, joint membership, older index or conflicting equal-index roster fails
+closed. Opens without an explicit version still require the primary proof source.
+The startup V0 check uses the same proof rules as other fixed versions. There is no redirect following or background discovery.
 Removing a voter does not invalidate pages already materialized by an open
 session. QueryService, readiness, and write routes retain their static bindings.
 Startup still connects the configured graph endpoints used by QueryService and

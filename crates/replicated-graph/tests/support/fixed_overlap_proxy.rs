@@ -15,6 +15,7 @@ struct Witness {
     upstream: ManagedServiceClient<tonic::transport::Channel>,
     directory: PathBuf,
     claimed: Arc<AtomicBool>,
+    trace_voters: bool,
     hold_budget: Duration,
     coordinator_decision: bool,
     hold_before_prepare: bool,
@@ -145,7 +146,39 @@ impl ManagedService for Witness {
         if self.hold_before_prepare {
             self.hold(proposed_prepare(&req)).await?;
         }
+        let trace = self.trace_voters
+            && matches!(
+                req.operation.as_ref().and_then(|op| op.kind.as_ref()),
+                Some(Op::ReadVoters(_))
+            );
+        if trace {
+            atomic_json(
+                &self.directory.join(format!("attempt-{}.json", req.nonce)),
+                &req.nonce,
+            )
+            .map_err(|e| Status::internal(e.to_string()))?;
+        }
         let response = self.upstream.clone().call(request).await?;
+        if trace {
+            let r = response.get_ref();
+            if let Some(wire::reply::Result::Value(wire::Value {
+                kind: Some(Val::ReadVoters(voters)),
+            })) = &r.result
+            {
+                if r.nonce == req.nonce
+                    && r.operation == 19
+                    && r.identity == req.identity
+                    && r.version == req.version
+                {
+                    let event = serde_json::json!({"node":req.identity.as_ref().map(|id| id.node), "nonce":r.nonce, "index":voters.membership_index, "voters":voters.voters});
+                    atomic_json(
+                        &self.directory.join(format!("proof-{}.json", r.nonce)),
+                        &event,
+                    )
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                }
+            }
+        }
         if !self.hold_before_prepare {
             let observation = if self.coordinator_decision {
                 coordinator_commit
@@ -170,7 +203,14 @@ async fn serve() -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!((4_000..=10_000).contains(&hold_ms));
-    let upstream = ManagedServiceClient::connect(format!("http://{endpoint}")).await?;
+    let trace_voters = directory.join("trace-voters").is_file();
+    let upstream = if trace_voters {
+        let channel =
+            tonic::transport::Endpoint::from_shared(format!("http://{endpoint}"))?.connect_lazy();
+        ManagedServiceClient::new(channel)
+    } else {
+        ManagedServiceClient::connect(format!("http://{endpoint}")).await?
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     atomic_json(&directory.join("ready.json"), &listener.local_addr()?)?;
     let directory_for_prepare_gate = directory.join("hold-before-prepare").is_file();
@@ -178,6 +218,7 @@ async fn serve() -> anyhow::Result<()> {
         upstream,
         directory,
         claimed: Arc::default(),
+        trace_voters,
         hold_budget: Duration::from_millis(hold_ms),
         coordinator_decision: std::env::var_os("OVERLAP_COORDINATOR_DECISION").is_some(),
         hold_before_prepare: directory_for_prepare_gate,

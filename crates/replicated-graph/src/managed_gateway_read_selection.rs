@@ -13,6 +13,7 @@ pub(super) struct Alternate {
 /// Explicitly pinned authority for one configured pair of fixed-read endpoints.
 struct FixedMembership {
     source: Client,
+    fallback: Option<Client>,
     primary: u64,
     accepted: Mutex<AcceptedVoters>,
 }
@@ -76,7 +77,7 @@ impl OwnedConfig {
     pub(super) fn install_read_alternate(
         &mut self,
         alternate: Client,
-        source: Option<Client>,
+        sources: Option<(Client, Option<Client>)>,
     ) -> Result<()> {
         self.binding
             .cohort
@@ -115,25 +116,32 @@ impl OwnedConfig {
         {
             return Err(Error::Identity);
         }
-        let membership = if let Some(source) = source {
-            let mut expected = primary.clone();
-            expected.node = source.identity().node;
-            let conflicts =
-                |c: &Client| c.address() == source.address() && c.identity() != source.identity();
-            let overlaps = self
-                .members
-                .iter()
-                .chain([&self.coordinator])
-                .any(|node| matches!(node, OwnedNode::Remote(client) if conflicts(client)));
-            if source.identity() != &expected
-                || expected.node == 0
-                || overlaps
-                || conflicts(&alternate)
-            {
+        let membership = if let Some((source, fallback)) = sources {
+            for proof in std::iter::once(&source).chain(fallback.as_ref()) {
+                let mut expected = primary.clone();
+                expected.node = proof.identity().node;
+                let conflicts =
+                    |c: &Client| c.address() == proof.address() && c.identity() != proof.identity();
+                if proof.identity() != &expected
+                    || expected.node == 0
+                    || conflicts(&alternate)
+                    || self
+                        .members
+                        .iter()
+                        .chain([&self.coordinator])
+                        .any(|node| matches!(node, OwnedNode::Remote(c) if conflicts(c)))
+                {
+                    return Err(Error::Identity);
+                }
+            }
+            if fallback.as_ref().is_some_and(|f| {
+                f.identity().node == source.identity().node || f.address() == source.address()
+            }) {
                 return Err(Error::Identity);
             }
             Some(FixedMembership {
                 source: source.with_bounded_admission(),
+                fallback: fallback.map(|f| f.with_bounded_admission()),
                 primary: primary.node,
                 accepted: Mutex::default(),
             })
@@ -196,10 +204,24 @@ impl OwnedConfig {
             .min(expires)
             .min(Instant::now() + cohort_reads::MAX_ACQUIRE_TIME);
         let membership = alt.membership.as_ref();
-        if let Some(m) = membership {
+        let proof = if let Some(m) = membership {
             // A cached configuration only rejects stale responses. Each open needs
             // a fresh quorum-backed response from the configured source.
-            let reply = tokio::time::timeout_at(end.into(), m.source.certified_read_voters()).await;
+            let reply = tokio::time::timeout_at(end.into(), async {
+                if let (Some(fallback), Some(_)) = (&m.fallback, version) {
+                    match m
+                        .source
+                        .read_voters_unless_connection_refused(end.into())
+                        .await?
+                    {
+                        Some(proof) => Ok(proof),
+                        None => fallback.certified_read_voters_at(end.into()).await,
+                    }
+                } else {
+                    m.source.certified_read_voters().await
+                }
+            })
+            .await;
             let now = Instant::now();
             if now >= expires {
                 return Err(cohort_reads::Error::Expired);
@@ -210,8 +232,15 @@ impl OwnedConfig {
             let (index, voters) = reply
                 .map_err(|_| cohort_reads::Error::Unavailable)?
                 .map_err(|_| cohort_reads::Error::Unavailable)?;
+            // Keep only the configured data nodes certified by this open.
+            // A later proof can revoke eligibility, but cannot grant it here.
+            let approved =
+                [m.primary, alt.client.identity().node].map(|node| voters.get(&node).copied());
             m.accepted.lock().unwrap().accept(index, voters)?;
-        }
+            Some((m, approved))
+        } else {
+            None
+        };
         let candidates = &[None, Some(alt)][..];
         #[cfg(test)]
         let candidates = if let (None, Some(v)) = (membership, version) {
@@ -230,11 +259,9 @@ impl OwnedConfig {
                 break;
             }
             let permitted = || {
-                membership.is_none_or(|m| {
-                    m.accepted
-                        .lock()
-                        .unwrap()
-                        .contains(candidate.map_or(m.primary, |a| a.client.identity().node))
+                proof.is_none_or(|(m, approved)| {
+                    let node = candidate.map_or(m.primary, |a| a.client.identity().node);
+                    approved.contains(&Some(node)) && m.accepted.lock().unwrap().contains(node)
                 })
             };
             if !permitted() {

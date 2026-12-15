@@ -31,19 +31,53 @@ pub(super) struct Transport {
     channel: Channel,
 }
 impl Transport {
-    pub(super) fn new(address: SocketAddr, timeout: Duration) -> Result<Self, Error> {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::Unavailable)?;
-        let channel = Channel::from_shared(format!("http://{address}"))
+    fn endpoint(
+        address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<tonic::transport::Endpoint, Error> {
+        Ok(Channel::from_shared(format!("http://{address}"))
             .map_err(|_| Error::Protocol)?
             .connect_timeout(timeout)
             .concurrency_limit(CONCURRENCY)
-            .buffer_size(CONCURRENCY)
-            .connect_lazy();
-        Ok(Self {
+            .buffer_size(CONCURRENCY))
+    }
+
+    pub(super) async fn connect_proof_source(
+        address: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Option<Self>, Error> {
+        use std::error::Error as _;
+        let channel = match Self::endpoint(address, timeout)?.connect().await {
+            Ok(channel) => channel,
+            Err(error) => {
+                let mut cause = error.source();
+                while let Some(e) = cause {
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+                    {
+                        return Ok(None);
+                    }
+                    cause = e.source();
+                }
+                return Err(Error::Unavailable);
+            }
+        };
+        Ok(Some(Self::from_channel(channel)))
+    }
+
+    pub(super) fn new(address: SocketAddr, timeout: Duration) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current().map_err(|_| Error::Unavailable)?;
+        Ok(Self::from_channel(
+            Self::endpoint(address, timeout)?.connect_lazy(),
+        ))
+    }
+
+    fn from_channel(channel: Channel) -> Self {
+        Self {
             channel,
             #[cfg(feature = "test-hooks")]
             dispatched: Arc::new(AtomicU64::new(0)),
-        })
+        }
     }
     pub(super) fn call(
         &self,

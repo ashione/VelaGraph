@@ -146,11 +146,14 @@ def marker(path, proc, active=None):
     return f.until(probe, str(path), time.monotonic() + 3)
 
 
-def witness(stack, root, binary, name, endpoint, hold_ms=4000, *, before_prepare=False, coordinator_decision=False):
+def witness(stack, root, binary, name, endpoint, hold_ms=4000, *, before_prepare=False,
+            coordinator_decision=False, trace_voters=False):
     directory = root / name
     directory.mkdir()
     if before_prepare:
         (directory / "hold-before-prepare").touch()
+    if trace_voters:
+        (directory / "trace-voters").touch()
     log = stack.enter_context((directory / "witness.log").open("w"))
     env = dict(os.environ, OVERLAP_DIRECTORY=str(directory), OVERLAP_UPSTREAM=endpoint)
     env["OVERLAP_HOLD_MS"] = str(hold_ms)

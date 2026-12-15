@@ -202,6 +202,7 @@ struct ServiceConfig {
 #[serde(deny_unknown_fields)]
 struct FixedReadMembership {
     source: Endpoint,
+    fallback_source: Option<Endpoint>,
     alternate: Endpoint,
 }
 fn read_config(path: &Path) -> anyhow::Result<ServiceConfig> {
@@ -216,9 +217,15 @@ fn read_config(path: &Path) -> anyhow::Result<ServiceConfig> {
     let config: ServiceConfig =
         serde_json::from_slice(&bytes).context("invalid service configuration")?;
     anyhow::ensure!(
-        config.fixed_read_membership.as_ref().is_none_or(
-            |m| m.source.endpoint.ip().is_loopback() && m.alternate.endpoint.ip().is_loopback()
-        ) && config.coordinator.endpoint.ip().is_loopback()
+        config
+            .fixed_read_membership
+            .as_ref()
+            .is_none_or(|m| m.source.endpoint.ip().is_loopback()
+                && m.alternate.endpoint.ip().is_loopback()
+                && m.fallback_source
+                    .as_ref()
+                    .is_none_or(|f| f.endpoint.ip().is_loopback()))
+            && config.coordinator.endpoint.ip().is_loopback()
             && config
                 .members
                 .iter()
@@ -306,11 +313,14 @@ async fn main() -> anyhow::Result<()> {
     let membership = config.fixed_read_membership.take();
     let (config, routes) = config.routes(deadline)?;
     let gateway = if let Some(m) = membership {
-        Service::remote_local_queries_grpc_with_fixed_membership(
+        Service::remote_local_queries_grpc_with_proof_sources(
             config,
             routes,
             deadline,
             Client::new_grpc(m.source.endpoint, m.source.identity, deadline)?,
+            m.fallback_source
+                .map(|f| Client::new_grpc(f.endpoint, f.identity, deadline))
+                .transpose()?,
             Client::new_grpc(m.alternate.endpoint, m.alternate.identity, deadline)?,
         )
         .await

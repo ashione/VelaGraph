@@ -1416,8 +1416,23 @@ impl Service {
         source: Client,
         alternate: Client,
     ) -> Result<Self> {
+        Self::remote_local_queries_grpc_with_proof_sources(
+            config, routes, deadline, source, None, alternate,
+        )
+        .await
+    }
+
+    /// Optionally pin a distinct fallback proof source for explicitly versioned sessions.
+    pub async fn remote_local_queries_grpc_with_proof_sources(
+        config: RemoteConfig,
+        routes: Vec<LocalGraphRoute>,
+        deadline: Duration,
+        source: Client,
+        fallback: Option<Client>,
+        alternate: Client,
+    ) -> Result<Self> {
         let mut config = grpc_local_config(config, routes, deadline, 3, 1).await?;
-        config.install_read_alternate(alternate, Some(source))?;
+        config.install_read_alternate(alternate, Some((source, fallback)))?;
         Self::start(config, deadline, None).await
     }
     async fn start(

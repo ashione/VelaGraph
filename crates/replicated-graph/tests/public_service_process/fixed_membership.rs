@@ -155,9 +155,13 @@ fn unavailable(status: tonic::Status) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_gateway_refreshes_fixed_read_voters() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(90), scenario()).await?
+    tokio::time::timeout(Duration::from_secs(90), scenario(false)).await?
 }
-async fn scenario() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_does_not_override_membership_or_unverifiable_responses() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(90), scenario(true)).await?
+}
+async fn scenario(with_fallback: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let (coord, b) = tokio::try_join!(NodeProcess::start(9, true), NodeProcess::start(8, true))?;
     let group = Cluster::new().in_group(7);
@@ -244,6 +248,11 @@ async fn scenario() -> anyhow::Result<()> {
         "source":{"endpoint":source.address,"identity":id2},
         "alternate":{"endpoint":alt.local_addr(),"identity":id2}
     });
+    let fallback = Proxy::start(old.local_addr()).await?;
+    if with_fallback {
+        config["fixed_read_membership"]["fallback_source"] =
+            json!({"endpoint":fallback.address,"identity":identity(7)});
+    }
     fs::write(&path, serde_json::to_vec(&config)?)?;
     let gateway = ServiceProcess::start(&path, dir.path().join("guarded.stdout")).await?;
     let mut reader = Fixed::new(grpc_channel(gateway.grpc).await?);
@@ -322,9 +331,10 @@ async fn scenario() -> anyhow::Result<()> {
     // Keep a separately configured writer on the current leader. The same
     // read-membership outage must not affect ordinary write admission.
     let graph2 = GraphService::start_managed(&two, bind, 7, 7, BUDGET).await?;
+    let writer_data = Proxy::start(alt.local_addr()).await?;
     let mut write_config = config.clone();
     write_config["members"][0] = json!({
-        "endpoint":alt.local_addr(),"identity":id2,"graph_endpoint":graph2.local_addr()
+        "endpoint":writer_data.address,"identity":id2,"graph_endpoint":graph2.local_addr()
     });
     write_config["fixed_read_membership"]["alternate"] =
         json!({"endpoint":old_data.address,"identity":identity(7)});
@@ -344,6 +354,80 @@ async fn scenario() -> anyhow::Result<()> {
     exact_read(&mut restarted_reader, &session).await?;
     assert_eq!(old_data.count(), attempts);
     drop(restarted);
+    if with_fallback {
+        // A healthy fallback could certify the current roster. Neither a live,
+        // removed former leader nor a mismatched primary identity authorizes it.
+        let good_backup = Proxy::start(authority.local_addr()).await?;
+        for (label, upstream) in [
+            ("former-leader", old.local_addr()),
+            ("wrong-identity", authority.local_addr()),
+        ] {
+            let first = Proxy::start(upstream).await?;
+            let mut rejected = config.clone();
+            rejected["fixed_read_membership"]["source"] =
+                json!({"endpoint":first.address,"identity":identity(7)});
+            rejected["fixed_read_membership"]["fallback_source"] =
+                json!({"endpoint":good_backup.address,"identity":id2});
+            let file = dir.path().join(format!("{label}.json"));
+            fs::write(&file, serde_json::to_vec(&rejected)?)?;
+            let output = dir.path().join(format!("{label}.out"));
+            assert!(ServiceProcess::start(&file, output.clone()).await.is_err());
+            assert!(fs::read(output)?.is_empty());
+            assert!(
+                first.count() > 0,
+                "{label} must reach the actual pinned primary"
+            );
+            assert_eq!(
+                good_backup.count(),
+                0,
+                "{label} must not route around a rejection"
+            );
+            eprintln!(
+                "case={label} primary_calls={} fallback_calls=0",
+                first.count()
+            );
+        }
+    }
+    if with_fallback {
+        // Open A has already proved {2,3} when it reaches voter 2 for data.
+        // Hold that response while open B observes the promotion of voter 1.
+        let mut second = Fixed::new(grpc_channel(writer.grpc).await?);
+        let mut first = second.clone();
+        let (entered, reply) = writer_data.hold_next();
+        let pending = tokio::spawn(async move { first.open(open(Some(1))).await });
+        tokio::time::timeout(BUDGET, entered).await??;
+        two.raft
+            .add_learner(1, openraft::BasicNode::default(), true)
+            .await?;
+        let promoted = two
+            .raft
+            .change_membership(BTreeSet::from([1, 2, 3]), false)
+            .await?;
+        let proofs = source.count();
+        let current = second
+            .open(open(Some(1)))
+            .await?
+            .into_inner()
+            .session
+            .context("open after promotion")?;
+        assert!(source.count() > proofs);
+        exact_read(&mut second, &current).await?;
+        assert_eq!(old_data.count(), attempts);
+        // Cancel only A's held data RPC. B's proof cannot expand A's choices.
+        drop(reply);
+        unavailable(tokio::time::timeout(BUDGET, pending).await??.unwrap_err());
+        eprintln!(
+            "promotion_index={} voter1_calls_before={} voter1_calls_after={}",
+            promoted.log_id.index,
+            attempts,
+            old_data.count()
+        );
+        assert_eq!(old_data.count(), attempts, "open used another open's proof");
+        exact_read(&mut second, &current).await?;
+        two.raft
+            .change_membership(BTreeSet::from([2, 3]), false)
+            .await?;
+    }
     authority.shutdown().await;
     for version in [Some(1), None] {
         unavailable(reader.open(open(version)).await.unwrap_err());
@@ -378,6 +462,11 @@ async fn scenario() -> anyhow::Result<()> {
         "gateway_pid={} removed_voter=1 membership_index={} old_endpoint_calls={before_open}/{attempts}/{} local_v1_entries={} fixed_version={} latest_version={} write_receipt={}",
         gateway.child.id(), removal.log_id.index, old_data.count(), old_rows.len(),
         fresh.version, latest.version, receipt["result"]["status"]
+    );
+    assert_eq!(
+        fallback.count(),
+        0,
+        "fallback used after admission, stale proof or RPC failure"
     );
     drop(writer);
     drop(gateway);

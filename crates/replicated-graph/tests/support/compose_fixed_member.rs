@@ -230,3 +230,93 @@ async fn placement() -> anyhow::Result<()> {
         &participants,
     )
 }
+
+/// Client of the independent graph-service in the fixed proof-source drill.
+#[tokio::test]
+#[ignore = "started by fixed_proof_source.py with an isolated loopback gateway"]
+async fn proof_source_read() -> anyhow::Result<()> {
+    use replicated_graph::managed_gateway::GatewayClient;
+    let addr: SocketAddr = std::env::var("PROOF_GATEWAY")?.parse()?;
+    anyhow::ensure!(addr.ip().is_loopback());
+    let client = GatewayClient::new(addr, binding());
+    let path = PathBuf::from(std::env::var("PROOF_SESSION")?);
+    let mode = std::env::var("PROOF_READ")?;
+    let start = std::time::Instant::now();
+    let session: Session = if mode == "held" {
+        serde_json::from_slice(&fs::read(&path)?)?
+    } else {
+        let result = client
+            .request(
+                Operation::OpenSession {
+                    version: Some(5),
+                    ttl_millis: 60_000,
+                },
+                BUDGET,
+            )
+            .await;
+        if mode == "refused" {
+            assert!(matches!(result, Err(gateway::Error::Unknown)), "{result:?}");
+            println!("fixed V5 Open: Unknown (no session or rows)");
+            return Ok(());
+        }
+        let Reply::OpenSession(session) = result? else {
+            anyhow::bail!("expected fixed session")
+        };
+        anyhow::ensure!(mode == "open" && session.version == 5);
+        fs::write(&path, serde_json::to_vec(&session)?)?;
+        session
+    };
+    assert_eq!(session.version, 5);
+    for (part, text) in [
+        (7, "g.V(1).out('knows').path()"),
+        (8, "g.V(1).in('knows').path()"),
+    ] {
+        let query = Query {
+            partition: part,
+            text: text.to_owned(),
+        };
+        let Reply::Traverse {
+            session: returned,
+            query: echo,
+            data,
+        } = client
+            .request(
+                Operation::Traverse {
+                    session: session.clone(),
+                    query: query.clone(),
+                },
+                BUDGET,
+            )
+            .await?
+        else {
+            anyhow::bail!("expected traversal")
+        };
+        let expected: Vec<_> = [10, 12]
+            .map(|id| {
+                let mut path = vec![
+                    QualifiedElement::Vertex {
+                        partition: 7,
+                        id: 1,
+                    },
+                    QualifiedElement::Edge { partition: 7, id },
+                    QualifiedElement::Vertex {
+                        partition: 8,
+                        id: 1,
+                    },
+                ];
+                if part == 8 {
+                    path.reverse();
+                }
+                QueryRow::Path(path)
+            })
+            .into();
+        assert_eq!((&returned, echo), (&session, query));
+        assert_eq!(data.rows, expected);
+        println!("V5 {text} {:?}", data.rows);
+    }
+    println!(
+        "verified {mode}, complete_ms={}",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
