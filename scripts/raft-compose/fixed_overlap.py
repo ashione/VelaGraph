@@ -116,7 +116,7 @@ class Native:
 
 
 @contextmanager
-def topology(args, root, evidence):
+def topology(args, root, evidence, *, compose_type=f.ManagedCompose):
     if not args.image:
         with ExitStack() as stack:
             native = Native(stack, root, args.member)
@@ -125,7 +125,7 @@ def topology(args, root, evidence):
     image = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", args.image],
                                     text=True, timeout=10).strip()
     evidence["image_id"] = image
-    cluster = f.ManagedCompose(image, None)
+    cluster = compose_type(image, None)
     cluster.configure(root, args.member)
     try:
         cluster.compose("up", "-d", timeout=60)
