@@ -243,11 +243,10 @@ async fn exercise_leased_cutover(batch_mode: bool) -> anyhow::Result<()> {
     let old_target = old.clone();
     let pending = tokio::spawn(async move {
         if batch_mode {
-            let r = prior
-                .observe_batch(batch(&old_target, 41, &[0, 1, 99, 2, 0]))
-                .await?
-                .into_inner();
-            let rows = ready_rows(r, &old_target, 41, 1);
+            let req = batch(&old_target, 41, &[0, 1, 99, 2, 0]);
+            let r = prior.observe_batch(req.clone()).await?;
+            assert_eq!(published_batch_graph_version(&req, &r), Some(3));
+            let rows = ready_rows(r.into_inner(), &old_target, 41, 1);
             assert_eq!(
                 rows,
                 [
@@ -258,7 +257,7 @@ async fn exercise_leased_cutover(batch_mode: bool) -> anyhow::Result<()> {
                     Some(vec![101])
                 ]
             );
-            eprintln!("old pinned batch G3 offset=41/V1 rows={rows:?}");
+            eprintln!("old pinned batch graph V3 G3 offset=41/V1 rows={rows:?}");
         } else {
             check(
                 prior
@@ -288,11 +287,10 @@ async fn exercise_leased_cutover(batch_mode: bool) -> anyhow::Result<()> {
         202,
     );
     if batch_mode {
-        let r = client
-            .observe_batch(batch(&new, 44, &[0, 2, 99, 1, 0]))
-            .await?
-            .into_inner();
-        let rows = ready_rows(r, &new, 44, 1);
+        let req = batch(&new, 44, &[0, 2, 99, 1, 0]);
+        let r = client.observe_batch(req.clone()).await?;
+        assert_eq!(published_batch_graph_version(&req, &r), Some(4));
+        let rows = ready_rows(r.into_inner(), &new, 44, 1);
         assert_eq!(
             rows,
             [
@@ -303,7 +301,7 @@ async fn exercise_leased_cutover(batch_mode: bool) -> anyhow::Result<()> {
                 Some(vec![202])
             ]
         );
-        eprintln!("new batch G4 offset=44/V1 rows={rows:?}, old RPC still pinned");
+        eprintln!("new batch graph V4 G4 offset=44/V1 rows={rows:?}, old RPC still pinned");
         assert!(!pending.is_finished());
         reason(
             client

@@ -101,6 +101,43 @@ actual observed offset and version. Once the release is certified, an unmet
 caller floor yields a single pending response with no rows.
 Separate calls may observe different cuts. Each response covers one physical partition.
 
+#### Checking a published batch in one response
+
+Start with the target and inclusive source offset supplied by a trusted
+ingestion or publication record for this partition. Send that exact target
+and set `minimum_offset` to the batch end. On a trusted published listener,
+inspect the successful gRPC response before discarding its metadata.
+
+```rust
+use replicated_graph::managed_gateway::published_batch_graph_version;
+
+let reply = client.observe_batch(request.clone()).await?;
+let graph_version = published_batch_graph_version(&request, &reply);
+let observation = reply.into_inner();
+```
+
+`Some(v)` identifies the fixed managed graph snapshot that selected the
+release for these rows. Keep it with this response's target, applied offset
+and native partition version. The server sends one canonical decimal u64 in
+`velagraph-published-graph-version` only for a ready batch whose observed
+offset **and** partition version exactly equal the selected release cut.
+The version comes from the same captured session that read the release.
+An unrelated graph write can advance it while the projection stays unchanged.
+An in-flight call can finish with the previous release after a switch.
+
+Other clients should check the same target (graph, generation, lineage, source,
+pair and view), a covered floor, a ready row per requested ID, and exactly one
+valid version header on that call. A missing or ambiguous version leaves the
+association unknown. Older servers, fixed-only bindings, pending batches and
+local replay ahead of a witnessed publication do not supply this evidence.
+An ordinary ready result can still be used under its existing local contract.
+Never substitute a write ordinal or a read from another call.
+
+The caller must establish the batch's membership and mapping independently.
+This observation describes one configured release record in one managed cohort.
+It does not attest to every source change, retain a graph session for future
+reads, or authenticate an untrusted peer. The protobuf bodies are unchanged.
+
 ## Shared behavior, distinct wire formats
 
 Both public adapters and the typed library Gateway use the same
