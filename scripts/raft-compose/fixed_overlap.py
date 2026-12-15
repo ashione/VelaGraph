@@ -14,6 +14,7 @@ import time
 from urllib.error import HTTPError
 
 import fixed_read as f
+import fixed_writes
 from fixed_traffic import ReadTraffic
 
 
@@ -277,11 +278,15 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
     def record(stage, **details):
         events.append(dict(stage=stage, monotonic_ns=time.monotonic_ns(), **details))
 
+    load = fixed_writes.Schedule(evidence, http_outcome) if args.write_load else None
+    retry_version = 10 if load else 9
     old, status, config = f.routes(cluster, None, 0)
     record("original_leader", name=old, term=status["term"], routes=config)
     with f.gateway(args.gateway, config, root, "seed", "127.0.0.1:0") as address:
         check(f.seed_label_fixture(address) == 8, "unexpected seed")
-        f.read_cut(address, 8, [10])
+        baseline = f.read_cut(address, 8, [10])
+        if load:
+            load.before(address, baseline)
 
         if args.read_traffic:
             cases = f.read_label_paths(address, 8)["matching"]
@@ -301,7 +306,7 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
     # Insert before the old edge in the paged variant, so merely preserving
     # the old page number against V9 would return different contents.
     new_edge = 9 if args.retained_page else 21
-    ids = sorted((10, new_edge))
+    ids = [10, 20, 21] if load else sorted((10, new_edge))
     retained = None
     if args.retained_page:
         owner = keep_owner.enter_context(f.gateway(args.gateway, config, root, "page-owner", "127.0.0.1:0"))
@@ -331,7 +336,10 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             full_read = pool.submit(timed, f.read_cut, addr, 8, [10])
-            retry = pool.submit(timed, f.post, addr, "writes:submit", body)
+            if load:
+                retry = pool.submit(timed, load.commit, addr, 21)
+            else:
+                retry = pool.submit(timed, f.post, addr, "writes:submit", body)
             _, read_at, evidence["recovered_v8"] = full_read.result(timeout=15)
             retry_start, ack_at, receipt = retry.result(timeout=7)
         check(receipt == expected and receipt["status"]["visible"] is True, (receipt, expected))
@@ -364,12 +372,15 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
               and terminal['shard'] == 9 and terminal['node'] == config["coordinator"]["identity"]["node"], terminal)
         record("read_proof_held", endpoint=address, witness=terminal)
         check(not (wd / "held.json").exists(), "read alone satisfied the prepare witness")
-        write = pool.submit(http_outcome, f.post, address, "writes:submit", body, socket_timeout=socket_timeout)
+        if load:
+            write = pool.submit(load.attempt, address, 21)
+        else:
+            write = pool.submit(http_outcome, f.post, address, "writes:submit", body, socket_timeout=socket_timeout)
         prepared = marker(wd / "held.json", wp, write)
         check(prepared['stage'] == 'prepared' and prepared['node'] == status['leader'] and prepared['shard'] == 7, prepared)
         record("target_prepared_reply_held", endpoint=address, witness=prepared)
         expected = dict(type="write", external_id=body["external_id"], transaction_id=bytes(prepared["transaction"]).hex(),
-                        status=dict(type="committed", ordinal="9", visible=True))
+                        status=dict(type="committed", ordinal=str(retry_version), visible=True))
         sample = cluster.ready(old)
         check(sample and sample["term"] == status["term"] and sample["identity"] == status["identity"], sample)
         live = f.until(lambda: f.find_live(cluster, old, sample), "quorum before kill", time.monotonic() + 2)
@@ -425,19 +436,24 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
                 for http, code in ((503, "outcome_unknown"), (503, "query_unavailable"), (504, "query_deadline"))
             ], old_read)
         check_submit_outcome(old_write, expected)
+        if load:
+            load.outage(address)
         stack.close()
         if not args.late_replies:
             new, addr, receipt, traffic_times = recover(recovery, fault, expected)
-        evidence["duplicate_receipt"] = f.post(addr, "writes:submit", body)
+        evidence["duplicate_receipt"] = load.commit(addr, 21) if load else f.post(addr, "writes:submit", body)
         check(evidence["duplicate_receipt"] == receipt, "duplicate changed receipt")
-        evidence["v9"] = f.read_cut(addr, 9, ids)
+        retry_cut = f.read_cut(addr, retry_version, ids)
+        evidence[f"v{retry_version}"] = retry_cut
         if args.late_replies:
             check(evidence["v9"] == evidence["before_release_v9"], "late replies changed the verified V9 cut")
         evidence["reread_v8"] = f.read_cut(addr, 8, [10])
         latest = f.post(addr, "queries:open", dict(read=dict(type="latest"), ttl_millis=60000,
                                                   query=f.OUTGOING, page_size=64))
-        check(latest["session"]["version"] == "9" and latest["page"] == evidence["v9"]["outgoing"]["actual"], latest)
+        check(latest["session"]["version"] == str(retry_version) and latest["page"] == retry_cut["outgoing"]["actual"], latest)
         f.post(addr, "queries:close", dict(session=latest["session"]))
+        if load:
+            load.after(addr)
         if retained:
             fresh = PinnedPages(addr, 9, ids)
             check(fresh.incarnation != retained.incarnation, "fixture did not select a separate gateway")
@@ -467,6 +483,8 @@ def run_scenario(args, root, cluster, evidence, keep_owner):
             record("quorum_loss_check_started")
         evidence["minority"] = f.verify_quorum_loss(addr, cluster, old, new)
         record("minority_rejected")
+        if load:
+            fixed_writes.verify(evidence)
         if traffic:
             traffic.route("minority", read_addr)
             traffic.wait("minority", {503, 504})
@@ -486,6 +504,7 @@ def main():
     mode.add_argument("--native", action="store_true")
     mode.add_argument("--image", help="local, compatible Linux image for the existing Compose topology")
     variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--write-load", action="store_true", help="check five distinct writes across a handoff")
     variant.add_argument("--read-traffic", action="store_true", help="check concurrent bidirectional V8 reads")
     variant.add_argument("--retained-page", action="store_true", help="retain V8 cursors on the original owner")
     variant.add_argument("--late-replies", action="store_true",

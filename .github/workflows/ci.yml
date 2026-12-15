@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      bounded_writes:
+        description: Check five write identities across a five-container election on main
+        type: boolean
+        default: false
       overlap_variants:
         description: Run both optional five-container fixed-read scenarios on main
         type: boolean
@@ -15,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.bounded_writes && '-bounded-writes' || '' }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}
   cancel-in-progress: true
 
 env:
@@ -252,6 +256,49 @@ jobs:
             ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/driver.log
             ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/fixed-overlap-*/overlap.json
             ${{ runner.temp }}/fixed-variants-${{ github.run_id }}-${{ github.run_attempt }}/*/fixed-overlap-*/*-witness/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check five write identities across a fixed-read election
+        id: bounded_writes
+        if: >-
+          !cancelled() && steps.fixed.outputs.member != '' && steps.fixed.outputs.image != '' &&
+          github.repository == 'ashione/VelaGraph' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.bounded_writes && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'v003/442-bounded-writes'))
+        timeout-minutes: 5
+        env:
+          TMPDIR: ${{ runner.temp }}/fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}
+          MEMBER: ${{ steps.fixed.outputs.member }}
+          IMAGE: ${{ steps.fixed.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --quiet HEAD --
+          test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+          [[ "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" == unix://* ]]
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          echo "IMAGE_ID=$image_id"
+          mkdir "$TMPDIR"
+          python3 scripts/raft-compose/fixed_overlap.py --write-load --member "$MEMBER" \
+            --gateway target/debug/graph-service --image "$IMAGE" 2>&1 | tee "$TMPDIR/driver.log"
+          python3 scripts/raft-compose/fixed_writes.py "$TMPDIR" --revision "$GITHUB_SHA" \
+            --tree "$(git rev-parse "${GITHUB_SHA}^{tree}")" --actions-run "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA" \
+            --image-id "$image_id" | tee "$TMPDIR/verified.json"
+
+      - name: Retain bounded write evidence
+        if: always() && (steps.bounded_writes.outcome == 'success' || steps.bounded_writes.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}/driver.log
+            ${{ runner.temp }}/fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}/verified.json
+            ${{ runner.temp }}/fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/overlap.json
+            ${{ runner.temp }}/fixed-writes-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.json
           if-no-files-found: error
           retention-days: 7
 

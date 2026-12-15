@@ -83,8 +83,9 @@ The evidence directory contains the environment and image identity, catalog
 and input files, per-call client results, container logs and a successful
 run's expected and actual rows, terms and elapsed time. These probes run
 against independent observed shard snapshots without concurrent writes.
-Certified fixed-V reads and recovery under sustained write load
-remain in [#442](https://github.com/ashione/VelaGraph/issues/442).
+The separate [bounded write drill](#five-write-identities-across-one-election)
+checks fixed-V recovery for [#442](https://github.com/ashione/VelaGraph/issues/442).
+Sustained write throughput remains unmeasured.
 The physical-host drill is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
 
 ### Two gateways while a shard elects a new leader
@@ -372,6 +373,54 @@ returning partial rows. This is not rollback, deletion or a proof of data loss.
 The unaffected coordinator and shard 8 must each advance a quorum observation
 sampled after the rejected requests. The options do not change service routing,
 membership or readiness behavior.
+
+### Five write identities across one election
+
+The baseline writer checks interrupted progress. Use this separate bounded
+schedule to check every transaction and its exact replay. With the same
+member and gateway builds as above, run
+
+```sh
+python3 scripts/raft-compose/fixed_overlap.py --write-load \
+  --member "$MEMBER" --gateway "$GATEWAY" --image "$IMAGE"
+```
+
+Replace `--image "$IMAGE"` with `--native` for five local Linux processes.
+Each run uses fresh data. The printed directory contains `overlap.json` and
+the held and released RPC witnesses. In `write_load.attempts`, start and end
+are monotonic nanoseconds around HTTP Submit, including response decoding.
+
+* Request 20 adds a cross-shard edge at V9. Request 21 spans the kill with
+  the actual shard 7 Prepared and V8 Terminal replies held.
+* After exit and before observing the replacement, request 22 through the
+  old gateway must return only 503 outcome_unknown. This leaves the result
+  unresolved. The fixture makes no claim about the instant voting completed.
+* Explicitly rebind to the higher-term leader. The same 21 must return the
+  prepared transaction at V10. Its visible reply and the paired V8 read
+  must both arrive within 30 seconds of kill dispatch. Retry 22 and submit
+  23 and 24 to reach V11 through V13. Each ID repeats its decimal byte
+  16 times and matches the edge number.
+* Replay all five. Check five distinct transaction IDs, stable ordinals,
+  exact incoming and outgoing paths at every cut and latest still at V13.
+  V8 retains the original matching and distractor paths. Three more fixture
+  writes set up the V16 mixed query, which must fail without rows after
+  quorum loss.
+
+The five writes share endpoints and run in a bounded sequence. This checks
+correctness with explicit routing on one host. It measures neither sustained
+throughput nor automatic discovery or multi-host failover.
+
+The Linux Test job reuses the existing build and pinned image only for
+the same-repository PR from `v003/442-bounded-writes` to `main` or manual
+`bounded_writes` on main. Verify the extracted `fixed-writes-RUN-ATTEMPT-SHA`
+artifact with the checkout, run, attempt and independent Test log digests.
+
+```bash
+python3 scripts/raft-compose/fixed_writes.py "$DIR" --revision "$SHA" \
+  --tree "$(git rev-parse "${SHA}^{tree}")" --actions-run "$RUN" "$ATTEMPT" \
+  --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA" \
+  --image-id "$IMAGE_ID"
+```
 
 ### Run both optional overlap checks in Actions
 
