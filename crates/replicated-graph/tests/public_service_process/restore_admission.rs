@@ -27,13 +27,7 @@ async fn write(address: SocketAddr, ordinal: u64, mutation: Value) -> anyhow::Re
     );
     Ok(())
 }
-async fn read_complete(
-    address: SocketAddr,
-    fixed: &mut Fixed,
-    local_target: u64,
-) -> anyhow::Result<pb::FixedSession> {
-    let (code, body) = post(address, "/preview1/queries:open", http_query()).await?;
-    assert_eq!(code, 200, "{body}");
+fn assert_http_paths(body: &Value, local_target: u64) {
     let result = &body["result"];
     assert_eq!(result["session"]["version"], VERSION.to_string());
     let paths = [(10u64, 7u32, local_target), (11, 8, 3)];
@@ -46,6 +40,16 @@ async fn read_complete(
     });
     assert_eq!(result["page"]["rows"], json!(http_paths));
     assert!(result["page"]["next"].is_null());
+}
+async fn read_complete(
+    address: SocketAddr,
+    fixed: &mut Fixed,
+    local_target: u64,
+) -> anyhow::Result<pb::FixedSession> {
+    let (code, body) = post(address, "/preview1/queries:open", http_query()).await?;
+    assert_eq!(code, 200, "{body}");
+    assert_http_paths(&body, local_target);
+    let paths = [(10u64, 7u32, local_target), (11, 8, 3)];
     let session = fixed
         .open(grpc_open())
         .await?
@@ -243,3 +247,6 @@ async fn scenario() -> anyhow::Result<()> {
 
 #[path = "reachable_restore.rs"]
 mod reachable;
+
+#[path = "observation_expiry.rs"]
+mod expiry;

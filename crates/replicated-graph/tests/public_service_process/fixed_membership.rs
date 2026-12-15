@@ -12,7 +12,12 @@ use std::sync::{
 };
 use tokio::sync::oneshot;
 
-type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+type SnapshotGate = (oneshot::Sender<(u64, u64)>, bool);
+type Gate = (
+    oneshot::Sender<()>,
+    oneshot::Receiver<()>,
+    Option<(d2_raft::managed_rpc::LeaderGeneration, u64)>,
+);
 type Fixed = pb::fixed_session_service_client::FixedSessionServiceClient<tonic::transport::Channel>;
 
 #[derive(Clone)]
@@ -21,6 +26,7 @@ struct Forward {
     calls: Arc<AtomicUsize>,
     request_lookups: Arc<Mutex<Vec<Vec<u8>>>>,
     next_reply: Arc<Mutex<Option<Gate>>>,
+    next_snapshot: Arc<Mutex<Option<SnapshotGate>>>,
     pause_advances: Arc<AtomicBool>,
     withheld: Arc<AtomicUsize>,
 }
@@ -58,13 +64,45 @@ impl ManagedService for Forward {
         let gate = self.next_reply.lock().unwrap().take();
         // Forward the original request and retain the real upstream response.
         let reply = self.upstream.clone().call(request).await?;
-        if let Some((ready, resume)) = gate {
+        if let Some((ready, resume, expected)) = gate {
+            if let Some((generation, prefix)) = expected {
+                let Some(wire::reply::Result::Value(wire::Value {
+                    kind: Some(wire::value::Kind::Visibility(info)),
+                })) = &reply.get_ref().result
+                else {
+                    return Err(tonic::Status::internal("expected Visibility"));
+                };
+                if info.applied_prefix != prefix
+                    || info.leader_term != Some(generation.term)
+                    || info.leader_incarnation.as_deref() != Some(generation.incarnation.as_slice())
+                {
+                    return Err(tonic::Status::internal(
+                        "unexpected Visibility generation or prefix",
+                    ));
+                }
+            }
             ready
                 .send(())
                 .map_err(|_| tonic::Status::cancelled("observer gone"))?;
             resume
                 .await
                 .map_err(|_| tonic::Status::cancelled("gate closed"))?;
+        }
+        if let Some(wire::reply::Result::Value(wire::Value {
+            kind: Some(wire::value::Kind::Snapshot(capture)),
+        })) = &reply.get_ref().result
+        {
+            if let Some((seen, discard)) = self.next_snapshot.lock().unwrap().take() {
+                let snapshot = capture.snapshot.as_ref().expect("captured rows");
+                let proof = capture.proof.as_ref().expect("terminal proof");
+                assert_eq!(proof.through, snapshot.version);
+                assert!(!snapshot.entries.is_empty());
+                seen.send((snapshot.shard, snapshot.version))
+                    .expect("capture observer");
+                if discard {
+                    return Err(tonic::Status::unavailable("fixture withheld snapshot"));
+                }
+            }
         }
         Ok(reply)
     }
@@ -84,6 +122,7 @@ impl Proxy {
             calls: Arc::default(),
             request_lookups: Arc::default(),
             next_reply: Arc::default(),
+            next_snapshot: Arc::default(),
             pause_advances: Arc::default(),
             withheld: Arc::default(),
         };
@@ -105,10 +144,27 @@ impl Proxy {
     pub(super) fn withheld(&self) -> usize {
         self.forward.withheld.load(Ordering::SeqCst)
     }
+    pub(super) fn next_snapshot(&self, discard: bool) -> oneshot::Receiver<(u64, u64)> {
+        let (tx, rx) = oneshot::channel();
+        let previous = self
+            .forward
+            .next_snapshot
+            .lock()
+            .unwrap()
+            .replace((tx, discard));
+        assert!(previous.is_none());
+        rx
+    }
     fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold_reply(None)
+    }
+    pub(super) fn hold_reply(
+        &self,
+        expected: Option<(d2_raft::managed_rpc::LeaderGeneration, u64)>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (ready, entered) = oneshot::channel();
         let (resume, gate) = oneshot::channel();
-        *self.forward.next_reply.lock().unwrap() = Some((ready, gate));
+        *self.forward.next_reply.lock().unwrap() = Some((ready, gate, expected));
         (entered, resume)
     }
     fn count(&self) -> usize {
