@@ -865,6 +865,18 @@ pub(super) fn encode_write(
                 })
                 .collect::<Result<_>>()?,
         }),
+        Mutation::PatchEdgesIf { rows } => Kind::PatchEdgesIf(pb::ConditionalEdgeBatch {
+            rows: rows
+                .iter()
+                .map(|row| {
+                    Ok(pb::ConditionalPatch {
+                        entity: Some(entity(&row.edge)),
+                        conditions: conditions(&row.conditions)?,
+                        patch: Some(patch(&row.patch)?),
+                    })
+                })
+                .collect::<Result<_>>()?,
+        }),
         Mutation::DeleteEdge { edge } => Kind::DeleteEdge(entity(edge)),
         Mutation::ReplaceEdge {
             edge: value,

@@ -273,6 +273,15 @@ pub struct ConditionalVertexPatch {
     pub patch: Patch,
 }
 
+/// One guarded row in a same-partition property batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalEdgePatch {
+    pub edge: Entity,
+    pub conditions: PropertyConditions,
+    pub patch: Patch,
+}
+
 /// No raw Plan, keys, routing list, or participant list is accepted remotely.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,6 +313,9 @@ pub enum Mutation {
     },
     PatchVerticesIf {
         rows: Vec<ConditionalVertexPatch>,
+    },
+    PatchEdgesIf {
+        rows: Vec<ConditionalEdgePatch>,
     },
     DeleteEdge {
         edge: Entity,
@@ -352,6 +364,18 @@ impl Mutation {
                     )
                 }))
             }
+            Self::PatchEdgesIf { rows } => {
+                snapshot.prepare_edge_patches_if(rows.iter().map(|row| {
+                    (
+                        row.edge.edge(),
+                        &row.conditions,
+                        EdgePropertyPatch {
+                            set: row.patch.set.clone(),
+                            remove: row.patch.remove.clone(),
+                        },
+                    )
+                }))
+            }
             Self::DeleteEdge { edge } => snapshot.prepare_edge_delete(edge.edge()),
             Self::ReplaceEdge { edge, replacement } => {
                 snapshot.prepare_edge_replace(edge.edge(), &replacement.graph())
@@ -392,21 +416,14 @@ impl Mutation {
             | Self::PatchVertexIf { patch, .. }
             | Self::PatchEdgeIf { patch, .. } => Some(&patch.set),
             Self::PatchVerticesIf { rows } => {
-                if rows.is_empty() || rows.len() > managed_graph::MAX_VERTEX_PATCH_ROWS {
-                    return Err(Error::Capacity);
-                }
-                for (i, row) in rows.iter().enumerate() {
-                    if row.vertex.partition != rows[0].vertex.partition
-                        || rows[..i]
-                            .iter()
-                            .any(|prior| prior.vertex.id == row.vertex.id)
-                    {
-                        return Err(Error::Protocol);
-                    }
-                    validate_values(&row.patch.set)?;
-                    managed_graph::validate_property_conditions(&row.conditions)?;
-                }
-                None
+                return validate_patch_rows(
+                    rows.iter().map(|r| (&r.vertex, &r.conditions, &r.patch)),
+                );
+            }
+            Self::PatchEdgesIf { rows } => {
+                return validate_patch_rows(
+                    rows.iter().map(|r| (&r.edge, &r.conditions, &r.patch)),
+                );
             }
             Self::DeleteEdge { .. } => None,
         };
@@ -419,6 +436,27 @@ impl Mutation {
         }
         Ok(())
     }
+}
+fn validate_patch_rows<'a>(
+    rows: impl ExactSizeIterator<Item = (&'a Entity, &'a PropertyConditions, &'a Patch)>,
+) -> Result<()> {
+    if rows.len() == 0 || rows.len() > managed_graph::MAX_PROPERTY_PATCH_ROWS {
+        return Err(Error::Capacity);
+    }
+    let mut partition = None;
+    let mut ids = BTreeSet::new();
+    for (entity, conditions, patch) in rows {
+        if partition
+            .replace(entity.partition)
+            .is_some_and(|p| p != entity.partition)
+            || !ids.insert(entity.id)
+        {
+            return Err(Error::Protocol);
+        }
+        validate_values(&patch.set)?;
+        managed_graph::validate_property_conditions(conditions)?;
+    }
+    Ok(())
 }
 fn validate_values(values: &BTreeMap<String, Value>) -> Result<()> {
     if values

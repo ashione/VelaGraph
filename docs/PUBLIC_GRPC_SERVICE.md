@@ -144,7 +144,12 @@ still uses the existing domain rules. In particular, an empty conditional patch
 is invalid rather than an unconditional write. The canonical durable command is
 computed from the domain mutation, never from protobuf field order/bytes.
 `Mutation.patch_vertices_if` accepts one to four ordered `ConditionalPatch` rows
-on distinct vertices in one partition. Submit, Status and Abort share the same
+on distinct vertices in one partition. `Mutation.patch_edges_if` (field 10)
+uses `ConditionalEdgeBatch.rows` with the same limits. Each row's entity
+identifies a distinct edge by source partition and edge ID. All source and
+target endpoints must share one partition. The server checks every row at
+one certified version and admits a single property-only transaction.
+Submit, Status and Abort share the same
 batch identity with the [HTTP preview](PUBLIC_HTTP_PREVIEW.md).
 
 ## GraphService.Execute

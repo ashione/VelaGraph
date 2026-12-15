@@ -55,6 +55,7 @@ message Mutation {
     Entity delete_edge = 7;
     ReplaceEdge replace_edge = 8;
     ConditionalVertexBatch patch_vertices_if = 9;
+    ConditionalEdgeBatch patch_edges_if = 10;
   }
 }
 // Reuse the same nonzero 16-byte external_id AND exact domain mutation after
@@ -218,3 +219,4 @@ message DirectoryVertexResponse {
 }
 
 message ConditionalVertexBatch { repeated ConditionalPatch rows = 1; }
+message ConditionalEdgeBatch { repeated ConditionalPatch rows = 1; }

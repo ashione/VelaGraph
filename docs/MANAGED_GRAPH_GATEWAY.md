@@ -42,7 +42,7 @@ retry. The TraversePage operation retains its immutable-result cursor contract.
 Submit accepts a nonzero external 128-bit request ID and one of:
 
 - CreateVertex, CreateEdge, PatchVertex, PatchEdge, DeleteEdge, and the additive
-  conditional PatchVertexIf / PatchEdgeIf and batched PatchVerticesIf described below.
+  conditional PatchVertexIf / PatchEdgeIf and batched PatchVerticesIf / PatchEdgesIf described below.
 - [ReplaceEdge](MANAGED_EDGE_REPLACEMENT.md) atomically deletes one live edge and
   creates a distinct qualified edge identity, validating all endpoints at one V.
 - Property values are tagged Null/Integer/Real/Text/Boolean. Integer 1 and real
@@ -100,6 +100,15 @@ certified view and combined under one shard sequence CAS. The existing Plan
 admission assigns one transaction and one graph ordinal to the batch. The row
 order is part of the durable command. The existing encoded request, operation
 and byte limits also apply to the complete batch.
+
+PatchEdgesIf uses the same ordered batch contract for one to four distinct
+live edges. Every source record and target reverse guard must belong to
+the same partition. The planner checks the existing reverse index and
+combines each property update with its guard under the original shard
+sequence. A cross-partition target fails before plan admission even when
+all qualified IDs name the same source partition. Single-edge PatchEdgeIf
+retains its existing cross-partition support. Neither batch mixes entity
+types, changes topology or establishes a global source position.
 
 Comparison is exact stored-value identity: Missing differs from Null; Integer
 and Real differ; finite Real values compare by IEEE bits, so -0.0 differs from
