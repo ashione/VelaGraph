@@ -126,8 +126,41 @@ async fn after_switch(
     Ok(())
 }
 
+async fn reject_unpublished(
+    fixed: &mut Fixed,
+    point: &mut Point,
+    g3: &Value,
+    g4: &Value,
+) -> anyhow::Result<()> {
+    let unavailable = fixed.open(exact(3)).await.unwrap_err();
+    assert_eq!(unavailable.code(), tonic::Code::Unavailable);
+    assert_reason(
+        &unavailable,
+        pb::error_detail::Reason::RejectedOutcomeUncertain,
+    );
+    for (target, floor) in [(g3, 0), (g4, 0), (g4, 41)] {
+        let error = point
+            .observe_batch(batch(target, floor)?)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+        assert!(!error.metadata().contains_key(GRAPH_VERSION));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<()> {
+    exercise_release(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_restart_while_release_is_committed_but_not_visible() -> anyhow::Result<()> {
+    exercise_release(true).await
+}
+
+async fn exercise_release(restart_during_lag: bool) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let old = tempfile::tempdir_in(dir)?;
@@ -209,18 +242,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         right.observe_read_visibility().await?.applied_prefix(),
         Some(2)
     );
-    let unavailable = fixed.open(exact(3)).await.unwrap_err();
-    assert_eq!(unavailable.code(), tonic::Code::Unavailable);
-    assert_reason(
-        &unavailable,
-        pb::error_detail::Reason::RejectedOutcomeUncertain,
-    );
-    for target in [&g3, &g4] {
-        let error = point.observe_batch(batch(target, 0)?).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unavailable);
-        assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
-        assert!(!error.metadata().contains_key(GRAPH_VERSION));
-    }
+    reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
     assert_eq!(
         property(&mut fixed, &pinned, 1, "release").await?,
         g3.to_string()
@@ -230,7 +252,75 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         gate.withheld()
     );
 
+    drop(point);
+    // Keep the three durable nodes and the AdvanceRetained barrier alive.
+    // A replacement must make its own observations before any Submit retry.
+    let (channel, mut fixed, pinned) = if restart_during_lag {
+        let old_pid = service.child.id();
+        service.child.kill()?;
+        let exit = service.child.wait()?;
+        assert!(!exit.success());
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&exit),
+            Some(9)
+        );
+        drop((channel, fixed));
+        service = ServiceProcess::start(&config, dir.join("lagging.stdout")).await?;
+        assert_ne!(old_pid, service.child.id());
+        assert_eq!(
+            post(service.address, STATUS, write.clone()).await?,
+            (200, ack.clone())
+        );
+        let channel = grpc_channel(service.grpc).await?;
+        let mut fixed = Fixed::new(channel.clone());
+        let mut point = Point::new(channel.clone());
+        reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
+        let session = fixed
+            .open(exact(2))
+            .await?
+            .into_inner()
+            .session
+            .context("cold V2")?;
+        assert_eq!(session.version, 2);
+        assert_ne!(session.incarnation, pinned.incarnation);
+        assert_eq!(
+            property(&mut fixed, &session, 1, "release").await?,
+            g3.to_string()
+        );
+        assert_eq!(
+            left.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        assert_eq!(
+            right.observe_read_visibility().await?.applied_prefix(),
+            Some(2)
+        );
+        eprintln!(
+            "before retry gateway={old_pid}->{} new_session=true prefixes=3/2 \
+             fixed2_release_record=G3@90 fixed3=unavailable both_batches=unavailable status={ack}",
+            service.child.id()
+        );
+
+        // Even the original Submit cannot make the release visible while the gate holds.
+        let withheld = gate.withheld();
+        assert_eq!(
+            post(service.address, SUBMIT, write.clone()).await?,
+            (200, ack.clone())
+        );
+        assert!(gate.withheld() > withheld);
+        reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
+        eprintln!(
+            "blocked retry withheld={withheld}->{} still_not_visible=true",
+            gate.withheld()
+        );
+        (channel, fixed, session)
+    } else {
+        (channel, fixed, pinned)
+    };
+
     gate.pause_advances(false);
+    let addr = service.address;
     let mut expected = ack;
     expected["result"]["status"]["visible"] = json!(true);
     let (code, ack) = post(addr, SUBMIT, write.clone()).await?;
@@ -250,8 +340,11 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         "gateway={} pinned_graph=2 latest_graph=3 visible={ack}",
         service.child.id()
     );
-    drop((fixed, point));
+    drop(fixed);
     service.graceful_stop().await?;
+    if restart_during_lag {
+        return Ok(());
+    }
 
     // Cold gateway, same sealed files and live cohort. No old session is reused.
     let mut cold = ServiceProcess::start(&config, dir.join("cold.stdout")).await?;
