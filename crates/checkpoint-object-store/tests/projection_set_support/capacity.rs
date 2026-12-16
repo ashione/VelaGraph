@@ -1,5 +1,109 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn aggregate_inventory_preflight_leaves_the_target_free_for_exact_retry() {
+    use publisher_exit::{check_ready, plan, seal};
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let backend = Arc::new(Meter::default());
+    let store = writer(backend.clone());
+    let old = root.join("old");
+    let next = root.join("next");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&next).unwrap();
+    seal(&old, 0);
+    seal(&next, 10);
+    let previous = store.upload_set(&old, "old", &plan(0)).await.unwrap();
+    let roster = plan(10);
+    let receipt = store.upload_set(&next, "next", &roster).await.unwrap();
+
+    // Count every listed file occurrence, independently of blob deduplication
+    // and of the space probe's additional allowance for local manifests.
+    let get = async |key: Key| backend.get(&key).await.unwrap().bytes().await.unwrap();
+    let set: Value = serde_json::from_slice(&get(object("next")).await).unwrap();
+    let mut members = Vec::new();
+    let (mut files, mut bytes) = (0, 0);
+    for name in roster.keys() {
+        let member: Receipt = serde_json::from_value(set["members"][name].clone()).unwrap();
+        let key = Key::from(format!(
+            "fixture/projections/{}/checkpoint.json",
+            member.checkpoint_id
+        ));
+        let manifest: Value = serde_json::from_slice(&get(key).await).unwrap();
+        for file in manifest["files"].as_array().unwrap() {
+            files += 1;
+            bytes += file["size"].as_u64().unwrap();
+        }
+        members.push((name, member));
+    }
+    let exact = Limits {
+        files,
+        total_bytes: bytes,
+        ..Limits::default()
+    };
+    let preflight = |limits| reader(backend.clone(), limits).with_space_probe(0, |_| Ok(u64::MAX));
+    for (case, limits) in [
+        (
+            "files",
+            Limits {
+                files: files - 1,
+                ..exact.clone()
+            },
+        ),
+        (
+            "bytes",
+            Limits {
+                total_bytes: bytes - 1,
+                ..exact.clone()
+            },
+        ),
+    ] {
+        let limited = preflight(limits);
+        for (name, member) in &members {
+            let single = root.join(format!("{case}-{name}"));
+            limited.download(member, &single).await.unwrap();
+            verify_baseline(&single.join("ready/db"), &roster[*name]).unwrap();
+        }
+
+        let dst = root.join(case);
+        let gets = backend.counts()[1];
+        let blobs = backend.blob_gets.load(Ordering::Relaxed);
+        assert!(matches!(
+            limited.download_set(&receipt, &roster, &dst).await,
+            Err(Error::Limit)
+        ));
+        let manifests = backend.counts()[1] - gets;
+        let blob_gets = backend.blob_gets.load(Ordering::Relaxed) - blobs;
+        assert_eq!(manifests, 1 + members.len() as u64);
+        assert_eq!(blob_gets, 0);
+        assert!(!dst.try_exists().unwrap());
+
+        let prior = root.join(format!("{case}-previous"));
+        reader(backend.clone(), Limits::default())
+            .download_set(&previous, &plan(0), &prior)
+            .await
+            .unwrap();
+        check_ready(&prior, 0);
+
+        let retry = preflight(exact.clone());
+        retry.download_set(&receipt, &roster, &dst).await.unwrap();
+        let audit = retry
+            .verify_restored_set(&receipt, &roster, &dst)
+            .await
+            .unwrap();
+        assert_eq!((audit.members, audit.files, audit.bytes), (2, files, bytes));
+        check_ready(&dst, 10);
+        println!(
+            "{case} shortfall=1 members_ok=2 set=Limit manifest_gets={manifests} \
+             blob_gets={blob_gets} destination=absent retry_files={files} retry_bytes={bytes} \
+             old=[13,26,39] new=[23,36,49]"
+        );
+    }
+}
+
 #[tokio::test]
 async fn capacity_preflight_charges_all_members_before_any_blob_get() {
     let tmp = tempfile::tempdir().unwrap();

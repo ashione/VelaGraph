@@ -497,6 +497,25 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+#### Aggregate restore limits with preflight on Unix
+
+With a space probe enabled, the reader checks the set's cumulative
+`Limits::files` and `Limits::total_bytes` while reading member manifests.
+If either budget is too small, `Error::Limit` leaves the destination
+uncreated and fetches no data blocks. The caller can retry the same receipt
+at that path if it is still free. Once staging has started, use a fresh path.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets capacity::aggregate_inventory_preflight_leaves_the_target_free_for_exact_retry -- --exact --nocapture
+```
+
+The test supplies ample space and restores each member separately under
+each reduced budget. It reduces the set allowance by one file or one byte,
+then retries with the exact manifest totals. It verifies both restored
+databases and checks the previous receipt separately, including the empty
+partition. These budgets count logical file occurrences. The disk space
+estimate also includes local manifests.
+
 #### Process exit during suffix replay on Unix
 
 Run the two-database regression from the repository root.
