@@ -81,49 +81,7 @@ async fn scenario_lag() -> anyhow::Result<()> {
     assert_ne!(original.incarnation, generation.incarnation);
     assert_eq!(sample.applied_prefix(), Some(3));
 
-    // Only the consumer RPC is interrupted. V4 mutates shard 8, V5 mutates
-    // shard 7, so neither plan relies on a stale sequence in its write shard.
-    gate.pause_advances(true);
-    let last = edge(5, 10, 7, 1);
-    for (v, cmd) in [(4, vertex(4, 8, "99")), (5, last.clone())] {
-        let (code, body) = post(gateway.address, "/preview1/writes:submit", cmd).await?;
-        assert_eq!(code, 200, "{body}");
-        assert_eq!(
-            body["result"]["status"],
-            json!({"type":"committed","ordinal":v.to_string(),"visible":false}),
-            "{body}"
-        );
-    }
-    assert!(gate.withheld() >= 2);
-    let a = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
-    let c = Client::new_grpc(coord.ready.control, identity(9), BUDGET)?;
-    let proof = NodeRef::Remote(&c).terminal(&authority(), 1, 5).await?;
-    let rows = NodeRef::Remote(&a)
-        .read_terminal(
-            &target(7),
-            ReadLimit {
-                rows: 1000,
-                bytes: 1000000,
-                operations: 10000,
-            },
-            &proof,
-        )
-        .await?;
-    // This local-only path could look like a plausible query result on its own.
-    for (kind, id) in [(b"/vertex/".as_slice(), 1u64), (b"/edge/", 10)] {
-        let key = [
-            b"graph/v2/p/",
-            7u32.to_be_bytes().as_slice(),
-            kind,
-            &id.to_be_bytes(),
-        ]
-        .concat();
-        assert!(
-            rows.entries.contains_key(&key),
-            "missing certified V5 key {key:?}"
-        );
-    }
-    assert_eq!(a.observe_read_visibility().await?.applied_prefix(), Some(5));
+    let (last, healthy_keys) = commit_while_behind(&gateway, &gate, &a, &coord).await?;
 
     let mut older = http_query();
     older["read"]["version"] = json!("3");
@@ -178,11 +136,83 @@ async fn scenario_lag() -> anyhow::Result<()> {
         (Some(generation), Some(5))
     );
     let current = read_complete(gateway.address, &mut fixed, 1).await?;
+    check_added_vertex(&mut fixed, &current).await?;
+    assert_eq!(
+        fixed
+            .traverse(fixed_request(&v3, QUERY))
+            .await?
+            .into_inner(),
+        old_rows
+    );
+    eprintln!("snapshot={cut} gateway={} restored_group=8 node=1 term={} certified_shard7_keys={} prefixes=5/3 fixed5=HTTP503/gRPCUnavailable withheld={} after_same_id=5/5 V5_paths=[7:1/7:10/7:1,7:1/7:11/8:3] retained_V3_paths=1",gateway.child.id(),generation.term,healthy_keys,gate.withheld());
+    gateway.graceful_stop().await?;
+    graph.shutdown().await;
+    ctrl.shutdown().await;
+    cluster.shutdown(&restored).await;
+    Ok(())
+}
+
+pub(super) async fn commit_while_behind(
+    gateway: &ServiceProcess,
+    gate: &Proxy,
+    a: &NodeProcess,
+    coord: &NodeProcess,
+) -> anyhow::Result<(Value, usize)> {
+    // Only the consumer RPC is interrupted. V4 mutates shard 8, V5 mutates
+    // shard 7, so neither plan relies on a stale sequence in its write shard.
+    gate.pause_advances(true);
+    let last = edge(5, 10, 7, 1);
+    for (v, cmd) in [(4, vertex(4, 8, "99")), (5, last.clone())] {
+        let (code, body) = post(gateway.address, "/preview1/writes:submit", cmd).await?;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            body["result"]["status"],
+            json!({"type":"committed","ordinal":v.to_string(),"visible":false}),
+            "{body}"
+        );
+    }
+    assert!(gate.withheld() >= 2);
+    let a = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+    let c = Client::new_grpc(coord.ready.control, identity(9), BUDGET)?;
+    let proof = NodeRef::Remote(&c).terminal(&authority(), 1, 5).await?;
+    let rows = NodeRef::Remote(&a)
+        .read_terminal(
+            &target(7),
+            ReadLimit {
+                rows: 1000,
+                bytes: 1000000,
+                operations: 10000,
+            },
+            &proof,
+        )
+        .await?;
+    // This local-only path could look like a plausible query result on its own.
+    for (kind, id) in [(b"/vertex/".as_slice(), 1u64), (b"/edge/", 10)] {
+        let key = [
+            b"graph/v2/p/",
+            7u32.to_be_bytes().as_slice(),
+            kind,
+            &id.to_be_bytes(),
+        ]
+        .concat();
+        assert!(
+            rows.entries.contains_key(&key),
+            "missing certified V5 key {key:?}"
+        );
+    }
+    assert_eq!(a.observe_read_visibility().await?.applied_prefix(), Some(5));
+    Ok((last, rows.entries.len()))
+}
+
+pub(super) async fn check_added_vertex(
+    fixed: &mut Fixed,
+    current: &pb::FixedSession,
+) -> anyhow::Result<()> {
     // Reuse the verified V5 session to check the actual V4 change on shard 8.
-    let mut added = fixed_request(&current, "g.V(99).path()");
+    let mut added = fixed_request(current, "g.V(99).path()");
     added.query.as_mut().context("fixed query")?.partition = 8;
     let extra = fixed.traverse(added).await?.into_inner();
-    assert_eq!(extra.session.as_ref(), Some(&current));
+    assert_eq!(extra.session.as_ref(), Some(current));
     assert_eq!(
         extra.data.context("restored vertex")?.rows,
         [pb::Row {
@@ -196,17 +226,5 @@ async fn scenario_lag() -> anyhow::Result<()> {
             })),
         }]
     );
-    assert_eq!(
-        fixed
-            .traverse(fixed_request(&v3, QUERY))
-            .await?
-            .into_inner(),
-        old_rows
-    );
-    eprintln!("snapshot={cut} gateway={} restored_group=8 node=1 term={} certified_shard7_keys={} prefixes=5/3 fixed5=HTTP503/gRPCUnavailable withheld={} after_same_id=5/5 V5_paths=[7:1/7:10/7:1,7:1/7:11/8:3] retained_V3_paths=1",gateway.child.id(),generation.term,rows.entries.len(),gate.withheld());
-    gateway.graceful_stop().await?;
-    graph.shutdown().await;
-    ctrl.shutdown().await;
-    cluster.shutdown(&restored).await;
     Ok(())
 }

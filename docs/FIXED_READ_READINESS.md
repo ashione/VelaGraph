@@ -131,6 +131,35 @@ replies restores complete V5 results on the same gateway. The original
 session retains its local and cross-shard paths throughout the test.
 This regression changes neither polling nor routing.
 
+### Same-address participant restart while replay is behind
+
+On Linux, run the single-host process regression with
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  restore_admission::restart::fresh_advice_is_scoped_to_the_original_process \
+  -- --exact --nocapture
+```
+
+The gateway holds a complete V3 session. A test proxy blocks shard 8's
+retained advances while V4 and V5 commit. The test kills that participant,
+opens its original RocksDB directory at the same control and graph addresses,
+and obtains a new leader observation. Each group has one voter.
+
+Only the operator's classification clock is frozen after the first poll.
+The old V3 observation still qualifies against its original generation.
+Supplying the newly observed term and incarnation disqualifies that same
+sample. The replacement qualifies for V3 but lacks V5. Callers must supply
+the current generation to detect the mismatch. The gateway receives no
+operator sample and uses its own live checks.
+
+The proxy verifies the replacement's actual V3 Visibility reply to the
+gateway. New HTTP and gRPC V5 opens fail even though shard 7 already has a
+local path. Releasing replay and resubmitting the original V5 command with
+its original ID makes both paths and shard 8's new vertex readable. The
+gateway retains its original V3 session throughout. The test leaves real
+RPC deadlines, polling policy and route ownership unchanged.
+
 ## Explicit-version session failover
 
 `Gateway::bind_remote_with_read_alternate` accepts one additional approved

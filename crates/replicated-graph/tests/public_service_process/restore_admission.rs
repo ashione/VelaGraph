@@ -250,3 +250,7 @@ mod reachable;
 
 #[path = "observation_expiry.rs"]
 mod expiry;
+
+#[cfg(target_os = "linux")]
+#[path = "participant_restart.rs"]
+mod restart;
