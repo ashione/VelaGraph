@@ -186,6 +186,7 @@ impl StateMachine {
             })
             .map_err(|e| fail(anyhow::anyhow!("member archive: {e:?}")))?
             .ok_or_else(|| fail(anyhow::anyhow!("active member lacks publication cut")))?;
+        let verified_at = apply_begin.map(|begin| (begin, std::time::Instant::now()));
         let old_a = sm.d1.as_ref().unwrap().visibility.as_ref().unwrap().applied;
         let domain = &verified.descriptor().domain;
         let identity = crate::decision_segments::CheckpointIdentity {
@@ -231,6 +232,8 @@ impl StateMachine {
         let mut suffix = verified.member_overlay();
         let mut out = Vec::new();
         let mut batch = WriteBatch::default();
+        let loop_start =
+            verified_at.map(|(begin, verified)| (begin, verified, std::time::Instant::now()));
         for entry in entries {
             if apply_begin.is_some() {
                 crate::durable_write_timing::LogBatch::note(&mut span, entry.log_id);
@@ -268,6 +271,14 @@ impl StateMachine {
             }
             out.push(result);
         }
+        let trace = loop_start.map(|(begin, archive_verified, entries_begin)| {
+            crate::durable_write_timing::ApplyTrace {
+                begin,
+                archive_verified,
+                entries_begin,
+                entries_end: std::time::Instant::now(),
+            }
+        });
         let d1 = next
             .d1
             .as_ref()
@@ -325,7 +336,7 @@ impl StateMachine {
             MEMBERSHIP_KEY,
             serde_json::to_vec(&next.last_membership).map_err(write_error)?,
         );
-        storage.write_sync_at(batch, span.zip(apply_begin))?;
+        storage.write_sync_at(batch, span.zip(trace))?;
         next.archive_cut = Some(cut);
         *storage.metadata.lock().unwrap() = Some(metadata);
         *storage.decision_manifest.lock().unwrap() = Some(manifest);
