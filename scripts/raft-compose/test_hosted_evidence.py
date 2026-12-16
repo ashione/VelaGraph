@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import fixed_read as f
 import verify_hosted_evidence as audit
@@ -15,6 +16,69 @@ class HostedEvidenceTests(unittest.TestCase):
         ids["other"] = ids["voter1"]
         with self.assertRaisesRegex(ValueError, "distinct"):
             audit.containers(ids)
+
+    def test_overlap_fixture_needs_its_own_routes_keys_and_sessions(self):
+        ids = {name: f"{i:064x}" for i, (name, _, _) in enumerate(f.MEMBERS, 1)}
+        receipt = dict(status=dict(visible=True))
+        run = dict(members=ids, duplicate_receipt=receipt, placement={}, label_paths={}, labels_recovered_ms=30,
+                   minority=dict(version=12, baseline=dict(incarnation="after")),
+                   events=[dict(stage="v8_complete", elapsed_ms=10),
+                           dict(stage="original_id_visible", elapsed_ms=20, receipt=receipt),
+                           dict(stage="kill_begin", monotonic_ns=10),
+                           dict(stage="minority_rejected", monotonic_ns=40_000_010)])
+        vertices = [(7, 1), (7, 2), (8, 1)]
+        edges = [(7, 1, "knows", 10, 8, 1), (7, 1, "ignores", 11, 8, 1),
+                 (8, 1, "mentors", 10, 7, 2), (8, 1, "mentors", 14, 7, 2), (8, 1, "ignores", 15, 7, 2)]
+
+        def query(session, version, request, rows):
+            return dict(incarnation=session, version=version, query=request, actual=audit.page(rows))
+
+        with TemporaryDirectory() as temp, patch.object(f, "read_query", query):
+            root = Path(temp)
+            run["before"] = f.read_cut("before", 8, [10])
+            run["recovered_v8"] = f.read_cut("after", 8, [10])
+            for phase, node, key, stage in (("before", 1, "old_leader", "original_leader"),
+                                           ("after", 2, "new_leader", "replacement_leader")):
+                name = f"voter{node}"
+                routes, rows = dict(members=[], binding={}, coordinator={}), []
+                for shard, voter in ((7, node), (8, 1)):
+                    identity = dict(group=shard, node=voter, target=dict(shard=shard, epoch=1))
+                    endpoint = f"127.0.0.1:80{shard}{voter}"
+                    routes["members"].append(dict(identity=identity, endpoint=endpoint))
+                    rows.append(dict(shard=shard, identity=identity, endpoint=endpoint, version=8,
+                                     epoch=1, applied_prefix=8, keys=[list(bytes.fromhex(k))
+                                         for k in f.graph_keys(shard, vertices, edges)]))
+                run[key] = [name, dict(term=node, leader=node, voters=[1, 2, 3], identity=rows[0]["identity"])]
+                run["events"].append(dict(stage=stage, name=name, term=node, routes=routes))
+                run["label_paths"][phase] = f.read_label_paths(phase, 8)
+                (root / f"{phase}-placement.json").write_text(json.dumps(rows))
+                with patch.object(f.subprocess, "run"):
+                    run["placement"][phase] = f.collect_placement("probe", root, phase, routes, ids, 8)
+
+            self.assertEqual(audit.verify_fixture(run, root, ("seed", "rebound")), 0.03)
+            with self.assertRaisesRegex(ValueError, "borrowed placement session"):
+                audit.verify_fixture(run, root, ("before", "rebound"))
+            for change in (
+                lambda r: r["events"][-1]["routes"].update(binding={"other": 1}),
+                lambda r: r.update(labels_recovered_ms=41),
+                lambda r: r["placement"]["after"][0].update(container=ids["voter1"]),
+                lambda r: r["events"][-1]["routes"]["members"][0].update(endpoint="another-run"),
+                lambda r: r["new_leader"][1].update(term=1),
+                lambda r: r["label_paths"]["after"]["matching"]["incoming"]["actual"]["rows"].reverse(),
+                lambda r: r["label_paths"]["before"]["distractor"]["outgoing"].update(incarnation="after"),
+                lambda r: r.update(labels_recovered_ms=19),
+            ):
+                wrong = copy.deepcopy(run)
+                change(wrong)
+                with self.assertRaises(ValueError):
+                    audit.verify_fixture(wrong, root, ("seed", "rebound"))
+            raw = root / "after-placement.json"
+            raw.unlink()
+            with self.assertRaises(FileNotFoundError):
+                audit.verify_fixture(run, root, ("seed", "rebound"))
+            raw.write_bytes((root / "before-placement.json").read_bytes())
+            with self.assertRaises(ValueError):
+                audit.verify_fixture(run, root, ("seed", "rebound"))
 
     def test_exact_rows_in_both_directions(self):
         out_path = f.paths([10, 21], f.SOURCE, f.TARGET)

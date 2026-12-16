@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      verify_fixture:
+        description: Verify V8 inventories and labeled paths in the held-reply election on main
+        type: boolean
+        default: false
       bounded_writes:
         description: Check five write identities across a five-container election on main
         type: boolean
@@ -19,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.bounded_writes && '-bounded-writes' || '' }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.bounded_writes && '-bounded-writes' || '' }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}${{ inputs.verify_fixture && '-verify-fixture' || '' }}
   cancel-in-progress: true
 
 env:
@@ -93,6 +97,13 @@ jobs:
   # the split buys faster feedback.
   test:
     name: Test
+    env:
+      VERIFY_FIXTURE: >-
+        ${{ github.repository == 'ashione/VelaGraph' &&
+        ((github.event_name == 'workflow_dispatch' && inputs.verify_fixture && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'v003/442-compose-verified-fixture')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -166,13 +177,19 @@ jobs:
           # Independent references from the Cargo-selected binaries before either fixture runs.
           echo "FIXED_MEMBER_SHA=$(sha256sum "$member" | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
           echo "FIXED_GATEWAY_SHA=$(sha256sum target/debug/graph-service | cut -d' ' -f1)" | tee -a "$GITHUB_ENV"
+          overlap_args=()
+          if [[ "$VERIFY_FIXTURE" == true ]]; then
+            test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+            [[ "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" == unix://* ]]
+            overlap_args+=(--verify-fixture)
+          fi
           docker pull "$RUNTIME_IMAGE"
           echo "member=$member" >> "$GITHUB_OUTPUT"
           echo "image=$RUNTIME_IMAGE" >> "$GITHUB_OUTPUT"
           python3 scripts/raft-compose/fixed_read.py --placement-probe "$member" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
-          python3 scripts/raft-compose/fixed_overlap.py --member "$member" \
+          python3 scripts/raft-compose/fixed_overlap.py "${overlap_args[@]}" --member "$member" \
             --gateway target/debug/graph-service --image "$RUNTIME_IMAGE"
 
           python3 scripts/raft-compose/fixed_network_cut.py --record-provenance --member "$member" \
@@ -181,7 +198,11 @@ jobs:
       - name: Verify recorded Compose and native network cut evidence
         run: |
           git diff --quiet HEAD --
-          python3 scripts/raft-compose/verify_hosted_evidence.py --require-network-cut \
+          audit_args=()
+          if [[ "$VERIFY_FIXTURE" == true ]]; then
+            audit_args+=(--require-fixture)
+          fi
+          python3 scripts/raft-compose/verify_hosted_evidence.py --require-network-cut "${audit_args[@]}" \
             "${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}" --revision "$GITHUB_SHA" \
             --tree "$(git rev-parse "${GITHUB_SHA}^{tree}")" --actions-run "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
             --member-sha256 "$FIXED_MEMBER_SHA" --gateway-sha256 "$FIXED_GATEWAY_SHA"
@@ -196,6 +217,7 @@ jobs:
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/velagraph-fixed-compose-*/*-placement.json
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/velagraph-fixed-compose-*/*.log
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/overlap.json
+            ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-placement.json
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.json
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*-witness/*.log
             ${{ runner.temp }}/velagraph-fixed-compose-${{ github.run_id }}-${{ github.run_attempt }}/fixed-overlap-*/*.log
