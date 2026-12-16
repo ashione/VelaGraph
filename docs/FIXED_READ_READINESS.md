@@ -131,6 +131,31 @@ replies restores complete V5 results on the same gateway. The original
 session retains its local and cross-shard paths throughout the test.
 This regression changes neither polling nor routing.
 
+### A write between the two participant replies
+
+Run this opt-in process test on one host. A cross-shard write must fit
+inside the existing one-second observation budget. An expired or incomplete
+poll fails this test.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  restore_admission::expiry::a_later_barrier_cannot_upgrade_the_local_sample \
+  -- --ignored --exact --nocapture
+```
+
+A dedicated observer proxy holds shard 8's local V4 reply while a public
+HTTP write commits the cross-shard edge at V5. The same poll then receives
+a real V5 Visibility reply from the same leader term and incarnation.
+The local sample still limits eligibility to V4. Before the next poll,
+an independent HTTP query already returns both V5 paths. A fresh poll
+then qualifies for V5.
+
+The gateway gets no operator sample. Withholding the shard 8 snapshot
+still fails a new gRPC V5 open. Once captures are available, HTTP and
+gRPC return both V5 paths in order. The original V4 session still returns
+only the local path. This uses a coordinator and two single-voter data
+groups on loopback and makes no change to routing or polling.
+
 ### Same-address participant restart while replay is behind
 
 On Linux, run the single-host process regression with
