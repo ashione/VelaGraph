@@ -149,6 +149,21 @@ does not establish source batch coverage or a global ingestion status.
 cargo test --locked -p replicated-graph --test public_service_process   publication_guard::visibility::release_status_cannot_lend_a_retired_source_floor   -- --exact --nocapture
 ```
 
+A second test terminates the gateway **during** the V3/V2 gap. The three
+storage processes stay up. Before retrying, the replacement gateway returns
+the same committed, non-visible receipt. A new fixed V2 session reads the G3
+release record. Opening V3 and observing either projection still fail, with
+no published graph version on either batch error. Retrying while shard 8 is
+blocked still cannot publish the batch. Once unblocked, the same ID returns
+the original transaction at ordinal 3 with visibility confirmed. G4 serves
+offset 41 at graph V3, and the new V2 session keeps the G3 record.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  publication_guard::visibility::gateway_restart_while_release_is_committed_but_not_visible \
+  -- --exact --nocapture
+```
+
 ## Process acceptance scope
 
 `public_service_process` starts three independent durable managed node processes
