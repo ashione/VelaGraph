@@ -419,6 +419,14 @@ newly seeded copy. The source cursor still identifies the first binlog
 commit. Retries of an already-applied shard must return its original
 transaction and ordinal, not add another write.
 
+On the first cold reopen, a negative control supplies a separate cursor
+containing the uninterrupted run's end position for the same dataset and
+transaction. Only shard 7 has committed. The retained delivery check must
+identify its original receipt and the absent shard 8 request, then stop.
+Both cursor files, the partial graph and the old public release stay unchanged.
+The supervisor resumes from the original predecessor cursor. This tests
+an intentionally mismatched recovery input, not a cursor produced by the crash.
+
 The third storage process dies after the consumer has synced the new cursor
 and its parent directory, before the caller publishes. The fourth process
 opens the old release and checks the recovered data against the uninterrupted

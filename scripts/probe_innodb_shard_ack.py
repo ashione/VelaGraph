@@ -70,6 +70,9 @@ def deliver(args):
             require(code == 200, f"status HTTP {code}: {body}")
             receipt = body["result"]
             if receipt["status"] == {"type": "absent"}:
+                if observed:
+                    # Keep the partial status evidence separate from successful Submit output.
+                    raise SystemExit(json.dumps({"confirmed": observed, "absent": receipt}))
                 raise SystemExit("retained delivery has no original receipt")
             require(receipt["external_id"] == request["external_id"] and receipt["transaction_id"]
                     and receipt["status"]["type"] == "committed" and receipt["status"]["visible"],
