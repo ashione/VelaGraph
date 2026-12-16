@@ -362,6 +362,13 @@ and receipts, terms, and both elapsed times. Elapsed time from the initial
 cut includes the intentional fault hold; the acceptance timer starts at
 partial heal. See `network-cut.json` in the printed evidence directory.
 
+If an HTTP error stops fixture loading before the cut, the failed report
+records `seed_failure` with the one-based write position, operation, external
+ID, previously visible ordinals, HTTP status and an allowlisted gateway
+error code (null if unrecognized or unreadable). The loader stops without
+retrying. The failing write's commit status remains unknown. The report adds
+`request` for edge 21 only once the witness holds its Prepare.
+
 This is a separate **single-host loopback** drill, not another Compose run,
 automatic routing, a multi-host network fault, or a production availability
 guarantee. It requires Python 3.11+ and curl with HTTP/2 support.

@@ -140,7 +140,6 @@ def run(args, root, cluster, ingress, evidence):
     original, before, config = f.routes(cluster, None, 0)
     sources = {n: cluster.ready(n) for n, s, _ in f.MEMBERS if s != 7}
     body = dict(external_id="15"*16, mutation=f.edge(21))
-    evidence["request"] = body
     with ExitStack() as services:
         through_gate = deepcopy(config)
         gate, process, through_gate["members"][0]["endpoint"] = overlap.witness(
@@ -148,7 +147,7 @@ def run(args, root, cluster, ingress, evidence):
             before_prepare=True)
         old_addr = services.enter_context(
             f.gateway(args.gateway, through_gate, root, "before", "127.0.0.1:0"))
-        overlap.check(f.seed_label_fixture(old_addr) == 8, "unexpected seed version")
+        overlap.check(f.seed_label_fixture(old_addr, evidence=evidence) == 8, "unexpected seed version")
         evidence["v8_before"] = f.read_cut(old_addr, 8, [10])
         evidence["labels_before"] = f.read_label_paths(old_addr, 8)
         control = f.until(lambda: f.find_live(cluster, original, before), "original quorum",
@@ -160,6 +159,7 @@ def run(args, root, cluster, ingress, evidence):
             prepared = overlap.marker(gate / "held.json", process, submitted)
             overlap.check(prepared["stage"] == "before_prepare" and
                           prepared["node"] == control["identity"]["node"], prepared)
+            evidence["request"] = body
             evidence["held_prepare"] = prepared
             clock = evidence["clock"] = dict(held=time.monotonic())
             evidence["held_sha256"] = f.sha256(gate / "held.json")
