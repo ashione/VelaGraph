@@ -164,6 +164,22 @@ cargo test --locked -p velagraph --test incremental_checkpoint_release \
   verified_release_cannot_resurrect_a_delete_with_unchanged_metadata -- --exact --nocapture
 ```
 
+An incomplete private build cannot borrow an endpoint from the live graph.
+The test below pauses a full import on a large allocation inside
+`from_records`. A normal transaction adds vertex 4 to the live graph and
+advances its marker to cut43. The candidate's last edge targets 4, but its
+own input lacks that vertex. The importer rejects the candidate and the
+previous disk selector stays in place. The host explicitly supplies vertex 4
+and its property in a corrected cut43 build, publishes and restores the
+checkpoint, then activates it separately. Full reads check both adjacency
+indexes and the versions pinned before and during import. These synthetic
+markers do not establish upstream completeness.
+
+```sh
+cargo test --locked -p velagraph --test incremental_publication \
+  incremental_import::live_endpoint_cannot_complete_an_incomplete_import -- --exact --nocapture
+```
+
 A new view gets the staged graph's identity, progress metadata and complete
 records at the next live sequence, not the staged graph's private sequence.
 A different identity is required; it does not certify the dataset or the
