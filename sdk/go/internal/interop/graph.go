@@ -148,6 +148,7 @@ func (c *client) graphChecks(conn grpc.ClientConnInterface, partition uint32, fi
 	if os.Getenv("VELAGRAPH_MULTI_ID_BENCH") == "1" {
 		c.benchmarkDistinctIDs(g, partition, first)
 	}
+	c.edgeBatchChecks(partition, first)
 }
 
 // All starts refer to the same vertex. Each hop crosses one of two parallel
