@@ -201,3 +201,30 @@ in a higher term. The same explicit continuation and graph checks above run
 before inspecting both disks, including the older voter's V2 rows. This is a
 loopback test of two source revisions. It does not qualify other protocol
 versions, unattended upgrades or recovery across hosts.
+
+## Stop the same peer before and after promotion
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::voter_gap::same_peer_offline_before_and_after_promotion \
+  -- --exact --nocapture
+```
+
+Two local `graph-node` processes use separate RocksDB directories. Once learner
+2 has applied its membership entry, the test stops it. Voter 1 commits V2
+while the learner's disk still holds V1. The learner reopens its original
+directory and applies the missing entry before promotion.
+
+After both voters install the stable configuration, the test stops 2 again.
+The prepared write times out with its request ID. Node 1 has an extra log
+entry, still reports V2 locally and rejects a fresh snapshot. Its existing
+V2 page remains readable. The stopped voter's log ends at the stable entry,
+so the new write lacks the second vote required to commit. Live control
+status exposes the log tip and applied index. Only the offline checks read
+the persisted commit markers.
+
+On restart, the original write reaches V3 before the client retries it.
+Both disks must agree on the original and retry entries, with identical
+commands and a single graph version advance. A fresh read still shows V3
+and the initial V1 handle still returns its original row. This exercises
+one build on loopback with explicit membership changes.
