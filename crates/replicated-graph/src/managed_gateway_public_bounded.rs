@@ -120,6 +120,7 @@ pub enum Schema {
     PatchEntity,
     ConditionalPatch,
     ConditionalPatchBatch,
+    ConditionalMixedBatch,
     ReplaceEdge,
     Mutation,
     WriteRequest,
@@ -332,7 +333,9 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         }
         (S::PatchEntity, 2) | (S::ConditionalPatch, 2) => (K::Message(S::Patch), false, false),
         (S::ConditionalPatch, 3) => (K::Message(S::PropertyCondition), true, false),
-        (S::ConditionalPatchBatch, 1) => (K::Message(S::ConditionalPatch), true, false),
+        (S::ConditionalPatchBatch, 1) | (S::ConditionalMixedBatch, 1 | 2) => {
+            (K::Message(S::ConditionalPatch), true, false)
+        }
         (S::ReplaceEdge, 2) => (K::Message(S::Edge), false, false),
         (S::Mutation, 1) => (K::Message(S::CreateVertex), false, true),
         (S::Mutation, 2) => (K::Message(S::CreateEdge), false, true),
@@ -340,6 +343,7 @@ fn field(s: Schema, t: u32) -> Option<Field> {
         (S::Mutation, 5 | 6) => (K::Message(S::ConditionalPatch), false, true),
         (S::Mutation, 7) => (K::Message(S::Entity), false, true),
         (S::Mutation, 8) => (K::Message(S::ReplaceEdge), false, true),
+        (S::Mutation, 11) => (K::Message(S::ConditionalMixedBatch), false, true),
         (S::Mutation, 9 | 10) => (K::Message(S::ConditionalPatchBatch), false, true),
         (S::WriteRequest, 1)
         | (S::OpenRequest, 1)
@@ -488,7 +492,10 @@ fn scan(schema: Schema, bytes: &[u8], depth: usize, budget: &mut Budget) -> Resu
                 return Err(limit());
             }
         }
-        if matches!(schema, Schema::ConditionalPatchBatch) && tag == 1 {
+        if matches!(
+            schema,
+            Schema::ConditionalPatchBatch | Schema::ConditionalMixedBatch
+        ) {
             batch_rows += 1;
             if batch_rows > crate::managed_graph::MAX_PROPERTY_PATCH_ROWS {
                 return Err(limit());
@@ -1207,6 +1214,10 @@ mod tests {
         let rows = vec![pb::ConditionalPatch::default(); 5];
         for kind in [
             Kind::PatchVerticesIf(pb::ConditionalVertexBatch { rows: rows.clone() }),
+            Kind::PatchMixedIf(pb::ConditionalMixedBatch {
+                vertices: rows[..2].to_vec(),
+                edges: rows[2..].to_vec(),
+            }),
             Kind::PatchEdgesIf(pb::ConditionalEdgeBatch { rows }),
         ] {
             let request = pb::WriteRequest {

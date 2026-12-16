@@ -318,6 +318,11 @@ pub enum Mutation {
     PatchEdgesIf {
         rows: Vec<ConditionalEdgePatch>,
     },
+    /// One guarded update of existing vertices and edges on one partition.
+    PatchMixedIf {
+        vertices: Vec<ConditionalVertexPatch>,
+        edges: Vec<ConditionalEdgePatch>,
+    },
     DeleteEdge {
         edge: Entity,
     },
@@ -353,30 +358,9 @@ impl Mutation {
                     remove: patch.remove.clone(),
                 },
             ),
-            Self::PatchVerticesIf { rows } => {
-                snapshot.prepare_vertex_patches_if(rows.iter().map(|row| {
-                    (
-                        row.vertex.vertex(),
-                        &row.conditions,
-                        VertexPropertyPatch {
-                            set: row.patch.set.clone(),
-                            remove: row.patch.remove.clone(),
-                        },
-                    )
-                }))
-            }
-            Self::PatchEdgesIf { rows } => {
-                snapshot.prepare_edge_patches_if(rows.iter().map(|row| {
-                    (
-                        row.edge.edge(),
-                        &row.conditions,
-                        EdgePropertyPatch {
-                            set: row.patch.set.clone(),
-                            remove: row.patch.remove.clone(),
-                        },
-                    )
-                }))
-            }
+            Self::PatchVerticesIf { rows } => prepare_patches(snapshot, rows, &[]),
+            Self::PatchEdgesIf { rows } => prepare_patches(snapshot, &[], rows),
+            Self::PatchMixedIf { vertices, edges } => prepare_patches(snapshot, vertices, edges),
             Self::DeleteEdge { edge } => snapshot.prepare_edge_delete(edge.edge()),
             Self::ReplaceEdge { edge, replacement } => {
                 snapshot.prepare_edge_replace(edge.edge(), &replacement.graph())
@@ -426,6 +410,24 @@ impl Mutation {
                     rows.iter().map(|r| (&r.edge, &r.conditions, &r.patch)),
                 );
             }
+            Self::PatchMixedIf { vertices, edges } => {
+                if vertices.len().saturating_add(edges.len())
+                    > managed_graph::MAX_PROPERTY_PATCH_ROWS
+                {
+                    return Err(Error::Capacity);
+                }
+                // IDs are unique within each kind. Both groups must be nonempty.
+                validate_patch_rows(
+                    vertices
+                        .iter()
+                        .map(|r| (&r.vertex, &r.conditions, &r.patch)),
+                )?;
+                validate_patch_rows(edges.iter().map(|r| (&r.edge, &r.conditions, &r.patch)))?;
+                if vertices[0].vertex.partition != edges[0].edge.partition {
+                    return Err(Error::Protocol);
+                }
+                return Ok(());
+            }
             Self::DeleteEdge { .. } => None,
         };
         if let Some(values) = values {
@@ -437,6 +439,34 @@ impl Mutation {
         }
         Ok(())
     }
+}
+fn prepare_patches(
+    snapshot: &GraphSnapshot,
+    vertices: &[ConditionalVertexPatch],
+    edges: &[ConditionalEdgePatch],
+) -> managed_graph::Result<Plan> {
+    snapshot.prepare_property_patches_if(
+        vertices.iter().map(|row| {
+            (
+                row.vertex.vertex(),
+                &row.conditions,
+                VertexPropertyPatch {
+                    set: row.patch.set.clone(),
+                    remove: row.patch.remove.clone(),
+                },
+            )
+        }),
+        edges.iter().map(|row| {
+            (
+                row.edge.edge(),
+                &row.conditions,
+                EdgePropertyPatch {
+                    set: row.patch.set.clone(),
+                    remove: row.patch.remove.clone(),
+                },
+            )
+        }),
+    )
 }
 fn validate_patch_rows<'a>(
     rows: impl ExactSizeIterator<Item = (&'a Entity, &'a PropertyConditions, &'a Patch)>,
