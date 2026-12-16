@@ -49,8 +49,12 @@ def post(address, action, body, *, socket_timeout=6):
         return json.load(response)["result"]
 
 
+def write_id(external):
+    return bytes([external] * 16).hex()
+
+
 def write_once(address, external, mutation):
-    external_id = bytes([external] * 16).hex()
+    external_id = write_id(external)
     reply = post(address, "writes:submit", dict(external_id=external_id, mutation=mutation))
     status = reply["status"]
     if (reply["external_id"] != external_id or status["type"] != "committed"
@@ -101,13 +105,45 @@ def read_cut(address, version, ids):
     return dict(version=version, incarnation=outgoing["incarnation"], outgoing=outgoing, incoming=incoming)
 
 
-def seed_label_fixture(address):
+def _seed_error_code(error):
+    # Retain only known preview1 write codes, never headers, reason or raw body.
+    try:
+        with error:
+            body = error.read(4097)
+        if len(body) > 4096:
+            return None
+        reply = json.loads(body)
+        code = reply["error"]["code"]
+        if reply["api"] == "velagraph.http.preview1" and code in (
+                "unknown_graph", "invalid_argument", "identity_mismatch", "resource_exhausted",
+                "rejected_outcome_uncertain", "precondition_failed", "outcome_unknown"):
+            return code
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def seed_label_fixture(address, *, evidence=None):
     versions = []
+
+    def seed(request_id, mutation):
+        try:
+            versions.append(submit(address, request_id, mutation))
+        except HTTPError as error:
+            if evidence is None:
+                raise
+            external_id = write_id(request_id)
+            evidence["seed_failure"] = dict(
+                stage="seed", operation=mutation["type"], position=len(versions) + 1,
+                visible_ordinals=versions.copy(), external_id=external_id,
+                http=error.code, error_code=_seed_error_code(error))
+            raise RuntimeError(f"seed write {external_id} returned HTTP {error.code}") from None
+
     for request_id, vertex, labels in LABEL_VERTICES:
-        versions.append(submit(address, request_id, dict(type="create_vertex", partition=vertex["partition"],
-                        vertex=dict(id=vertex["id"], labels=labels, properties={}))))
+        seed(request_id, dict(type="create_vertex", partition=vertex["partition"],
+                              vertex=dict(id=vertex["id"], labels=labels, properties={})))
     for request_id, local_id, source, target, label in LABEL_EDGES:
-        versions.append(submit(address, request_id, edge(local_id, source, target, label)))
+        seed(request_id, edge(local_id, source, target, label))
     if versions != list(range(1, 9)):
         raise RuntimeError(f"expected fixture commit versions 1 through 8, got {versions}")
     return versions[-1]
