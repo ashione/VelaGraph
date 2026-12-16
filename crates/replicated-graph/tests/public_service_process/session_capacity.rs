@@ -193,6 +193,7 @@ async fn current(client: &mut QueryServiceClient<Channel>) -> anyhow::Result<pb:
 
 async fn seeded_pair(
     dir: &Path,
+    owner_bind: Option<[SocketAddr; 2]>,
 ) -> anyhow::Result<(ServiceProcess, ServiceProcess, [NodeProcess; 3])> {
     let (coordinator, left, right) = tokio::try_join!(
         NodeProcess::start(9, true),
@@ -208,7 +209,11 @@ async fn seeded_pair(
                        {"endpoint":right.ready.control,"identity":identity(8),"graph_endpoint":right.ready.graph}]
         }))?,
     )?;
-    let owner = ServiceProcess::start(&config, dir.join("owner.stdout")).await?;
+    let output = dir.join("owner.stdout");
+    let owner = match owner_bind {
+        Some([http, grpc]) => ServiceProcess::start_on(&config, output, 5000, http, grpc).await?,
+        None => ServiceProcess::start(&config, output).await?,
+    };
     let peer = ServiceProcess::start(&config, dir.join("peer.stdout")).await?;
     assert_ne!(owner.child.id(), peer.child.id());
     for (index, command) in [
@@ -233,7 +238,7 @@ async fn seeded_pair(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_capacity_stays_owner_local_across_http_grpc_and_drain() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path()).await?;
+    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path(), None).await?;
     let owner_channel = grpc_channel(owner.grpc).await?;
     let mut owner_rpc = QueryServiceClient::new(owner_channel.clone());
     let mut owner_ready = ReadinessServiceClient::new(owner_channel);
@@ -417,11 +422,30 @@ async fn reject_foreign(
     Ok(())
 }
 
+// Like the voter fixture, reserve the numbers on shared loopback without
+// listening. Only A and its replacement bind the actual service addresses.
+// Keep both guards across the interval when neither process is listening.
+#[cfg(target_os = "linux")]
+fn replacement_port() -> anyhow::Result<(SocketAddr, tokio::net::TcpSocket)> {
+    let guard = tokio::net::TcpSocket::new_v4()?;
+    guard.set_reuseaddr(false)?;
+    guard.bind(([127, 0, 0, 1], 0).into())?;
+    Ok((([127, 0, 0, 3], guard.local_addr()?.port()).into(), guard))
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path()).await?;
+    #[cfg(target_os = "linux")]
+    let (bind, guards) = {
+        let (http, h) = replacement_port()?;
+        let (grpc, g) = replacement_port()?;
+        (Some([http, grpc]), [h, g])
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bind = None;
+    let (mut owner, mut peer, _nodes) = seeded_pair(dir.path(), bind).await?;
     let (http, grpc) = (owner.address, owner.grpc);
     let old_pid = owner.child.id();
     let mut peer_rpc = QueryServiceClient::new(grpc_channel(peer.grpc).await?);
@@ -476,6 +500,26 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
         .context("A still running")?
         .success());
 
+    // Exercise both kinds of contender in the actual restart gap.
+    #[cfg(target_os = "linux")]
+    for (endpoint, guard) in [http, grpc].into_iter().zip(&guards) {
+        let shared = guard.local_addr()?;
+        assert_eq!(shared, ([127, 0, 0, 1], endpoint.port()).into());
+        assert_eq!(endpoint, ([127, 0, 0, 3], shared.port()).into());
+        assert_eq!(
+            tokio::net::TcpListener::bind(shared)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        let client = tokio::net::TcpSocket::new_v4()?;
+        assert_eq!(
+            client.bind(shared).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        eprintln!("A exited, guarded={shared} listener/client=AddrInUse restart={endpoint}");
+    }
     let mut replacement = ServiceProcess::start_on(
         &dir.path().join("service.json"),
         dir.path().join("replacement.stdout"),
