@@ -7,6 +7,9 @@ use replicated_graph::{run_blocking, RemoteStorageNode};
 use std::collections::BTreeSet;
 use velagraph::{GraphEngine, Vertex};
 
+#[path = "voter_gap.rs"]
+mod voter_gap;
+
 async fn change_once(address: SocketAddr, request: ControlRequest) -> anyhow::Result<u64> {
     match send_control(&address.to_string(), request).await? {
         ControlResponse::Index(index) => Ok(index),
