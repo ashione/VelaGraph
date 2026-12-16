@@ -75,6 +75,33 @@ a pointer to the vertex ID (including zero), and a timeout in milliseconds from
 vertex was absent at the returned shard sequence. See the [wire contract](../../docs/PUBLIC_GRPC_SERVICE.md#graph-qualified-d3-point-reads)
 and [Go interoperability example](internal/interop/README.md#graph-qualified-point-reads).
 
+## Published projection batches
+
+Import `github.com/ashione/VelaGraph/sdk/go/gen/projectionv1` as `projection`.
+Use a trusted listener and supply the exact target and inclusive source floor
+from your ingestion or publication record for **one** partition.
+
+```go
+client := projection.NewProjectionServiceClient(conn)
+req := &projection.ObserveBatchRequest{
+    Target: target, MinimumOffset: &floor, Time: &lookupTime,
+    RowIds: []uint64{0, 0, 99}, TimeoutMillis: 3000,
+}
+reply, graphVersion, err := velagraph.ObservePublishedBatch(ctx, client, req)
+```
+
+The helper issues one `ObserveBatch` call with no polling or fallback. Check
+`err` first. A pending response has no rows. For a ready response the rows
+follow request order, including duplicates. Missing and present-empty differ.
+A non-nil `graphVersion` identifies the managed graph snapshot that selected
+this release. Keep it with this reply. Neither the applied source offset nor
+the local partition version determines the graph version.
+
+A nil version leaves publication unknown even for ready rows, including
+fixed bindings, local replay ahead of publication and absent or ambiguous
+response metadata. The caller remains responsible for the batch mapping.
+See the [single-response contract](../../docs/PUBLIC_GRPC_SERVICE.md#checking-a-published-batch-in-one-response).
+
 ## Development
 
 Run `go test -race ./...` from this directory. After changing the public

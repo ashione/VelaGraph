@@ -95,6 +95,19 @@ jobs:
             managed_gateway::tests::local_tests::http_directory::go_client_against_directory_service \
             -- --ignored --exact --nocapture 2>&1 | tee go-interop-evidence/directory.log
           grep -q 'test result: ok. 1 passed;' go-interop-evidence/directory.log
+      - name: Verify published projection batches against the Rust listener
+        env:
+          VELAGRAPH_GO_INTEROP_BIN: ${{ runner.temp }}/velagraph-go-interop
+        run: |
+          set -o pipefail
+          log=go-interop-evidence/projection.log
+          cargo test --locked -p replicated-graph --test public_service_process \
+            publication_guard::visibility::release_status_cannot_lend_a_retired_source_floor \
+            -- --exact --nocapture 2>&1 | tee "$log"
+          grep -Fq 'test result: ok. 1 passed;' "$log"
+          grep -Fq 'Go projection G4 floor=41 offset=41 native=2 graph=3 rows=[200,200,missing]' "$log"
+          grep -Fq 'Go projection G4 floor=41 offset=41 native=2 graph=4 rows=[200,200,missing]' "$log"
+          test "$(grep -Fc 'Go projection G4 floor=90 offset=41 native=2 pending graph=unknown' "$log")" -eq 2
       - name: Verify Go source formatting
         if: ${{ !cancelled() }}
         run: |

@@ -11,3 +11,11 @@ protoc -I crates/replicated-graph/proto \
   --go-grpc_out=sdk/go/gen/managedv1 --go-grpc_opt=paths=source_relative \
   --go-grpc_opt=Mpublic_managed.proto=github.com/ashione/VelaGraph/sdk/go/gen/managedv1 \
   public_managed.proto
+
+mkdir -p sdk/go/gen/projectionv1
+protoc -I crates/replicated-graph/proto \
+  --go_out=sdk/go/gen/projectionv1 --go_opt=paths=source_relative \
+  --go_opt=Mprojection.proto=github.com/ashione/VelaGraph/sdk/go/gen/projectionv1 \
+  --go-grpc_out=sdk/go/gen/projectionv1 --go-grpc_opt=paths=source_relative \
+  --go-grpc_opt=Mprojection.proto=github.com/ashione/VelaGraph/sdk/go/gen/projectionv1 \
+  projection.proto
