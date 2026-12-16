@@ -620,6 +620,15 @@ uploaded. Fresh uploads keep the ordinary path. The periodic
 sealed member, before the same durable catalog acknowledgement. These are local
 file ObjectStore measurements, not remote throughput or a retention guarantee.
 
+The Unix regression `publisher_exit::killed_after_first_member_resumes_only_missing_chunks`
+stops the local publisher with SIGKILL after alpha's manifest is stored and
+before a missing beta chunk reaches the file backend. A fresh client checks
+that the chunk, beta receipt and set manifest are absent and restores the
+previous set. It resumes from the sealed files, checks the original alpha
+digest and both member references, and compares chunk PUT attempts
+with the exact set of newly created chunks. It restores both sets and checks all three partitions. This covers
+process exit on one host. Power loss and remote S3 failures are separate cases.
+
 **Possible provider digest contract.** A backend could return a provider-verified
 whole-object SHA-256, length and immutable version for the exact store, namespace
 and chunk key. The version must remain readable under the published reference
