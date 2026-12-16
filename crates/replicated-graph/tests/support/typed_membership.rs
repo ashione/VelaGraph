@@ -288,7 +288,7 @@ async fn replacement(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
         let exit = process.process.0.wait()?;
         process.success = true;
         let dir = cluster._dirs[3].path();
-        check_legacy_disk(dir, changed, &new_voters).await?;
+        check_voter_disk(dir, changed, &new_voters).await?;
         // Reuse this member's original TempDir, addresses and node ID; no bootstrap.
         let upgraded = ObservedProcess::spawn(4, &cluster.addresses[12..16], dir, None)?;
         eprintln!(
@@ -376,11 +376,11 @@ async fn replacement(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn check_legacy_disk(
+async fn check_voter_disk(
     dir: &std::path::Path,
     changed: u64,
     voters: &BTreeSet<u64>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut disk = Arc::new(StateMachine::open(dir.join("state.db"))?);
     let (pos, roster) = disk.applied_state().await?;
     assert_eq!(
@@ -397,10 +397,213 @@ async fn check_legacy_disk(
             Some(Vertex::new(id))
         );
     }
-    eprintln!("legacy voter disk applied={pos:?} voters={voters:?} V2=[11,12]");
-    Ok(())
+    eprintln!("voter disk applied={pos:?} voters={voters:?} V2=[11,12]");
+    Ok(pos.context("missing voter application index")?.index)
 }
 
 #[cfg(unix)]
 #[path = "joint_interruption.rs"]
 mod joint_interruption;
+
+// Keep the leader and its original session throughout a pure expansion.
+// Two voters make the promoted learner necessary for the next graph commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_required_voter_keeps_leader_and_pinned_graph() -> anyhow::Result<()> {
+    timeout(Duration::from_secs(90), expansion()).await?
+}
+
+// Control samples the applied position and the Raft metrics separately.
+async fn wait_for_peer_role(
+    peer: SocketAddr,
+    index: u64,
+    term: u64,
+    role: openraft::ServerState,
+) -> anyhow::Result<()> {
+    timeout(BUDGET, async {
+        loop {
+            let status = control_status(peer).await?;
+            ensure!(status.id == 2 && status.applied <= index, "{status:?}");
+            let observed = status.raft.context("peer observation")?;
+            if status.applied == index
+                && observed.role == role
+                && status.leader == Some(1)
+                && observed.term == term
+            {
+                eprintln!("caught up: {status:?}");
+                return anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("waiting for expansion peer role and applied index")?
+}
+
+async fn expansion() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    let (addresses, _guards) = voter_ports()?;
+    #[cfg(not(target_os = "linux"))]
+    let addresses = reserve_addresses(8).await?;
+    let primary = tempfile::tempdir()?;
+    let replica = tempfile::tempdir()?;
+    let bootstrap = format!("1={}", addresses[0]);
+    let mut one = ObservedProcess::spawn(1, &addresses[..4], primary.path(), Some(&bootstrap))?;
+    Cluster::ready_leader(&addresses, &[0]).await?;
+    let control = addresses[1];
+    let initial = control_status(control)
+        .await?
+        .raft
+        .context("initial leader")?;
+    assert_eq!(initial.role, openraft::ServerState::Leader);
+    let node = RemoteStorageNode::new_identified(addresses[3], GROUP, 1, SHARD, BUDGET)?;
+    let (graph, request) = run_blocking(move || -> velagraph::Result<_> {
+        let graph = GraphEngine::from_storage_node(node, SHARD, 4);
+        let request = graph.records().prepare_create_vertex(&Vertex::new(11))?;
+        graph.records().commit_prepared(&request)?;
+        Ok((graph, request))
+    })
+    .await??;
+    let reader = SnapshotClient::connect(
+        addresses[3],
+        RemoteIdentity {
+            group: GROUP,
+            node: 1,
+        },
+        BUDGET,
+    )
+    .await?;
+    let held = reader.open(SHARD, BUDGET).await?;
+    assert_eq!(held.sequence, 1);
+    let before = reader.page(held.clone(), None, BUDGET).await?;
+    assert!(before.next.is_none());
+    assert_eq!(before.entries.len(), 1);
+    assert_eq!(
+        velagraph::read_vertex_record(4, 11, |key| Ok(before
+            .entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())))?,
+        Some(Vertex::new(11))
+    );
+
+    let mut two = ObservedProcess::spawn(2, &addresses[4..8], replica.path(), None)?;
+    let peer = addresses[5];
+    wait_applied(peer, 2, 0).await?;
+    let empty = control_status(peer).await?;
+    assert_eq!((empty.id, empty.applied, empty.last_log), (2, 0, 0));
+    let add = change_once(
+        control,
+        ControlRequest::AddLearner {
+            id: 2,
+            addr: addresses[4].to_string(),
+            blocking: true,
+        },
+    )
+    .await?;
+    wait_for_peer_role(peer, add, initial.term, openraft::ServerState::Learner).await?;
+    // The graph listener starts after local shard activation.
+    let identity = RemoteIdentity {
+        group: GROUP,
+        node: 2,
+    };
+    let mut local = timeout(BUDGET, async {
+        loop {
+            match Client::connect(addresses[7], identity, BUDGET).await {
+                Ok(client) => return Ok(client),
+                Err(RemoteError::Unavailable) => sleep(Duration::from_millis(20)).await,
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(local.metadata(SHARD).await?, (SHARD, 3, 1));
+    let voters = BTreeSet::from([1, 2]);
+    let stable = change_once(
+        control,
+        ControlRequest::ChangeMembership {
+            ids: voters.clone(),
+        },
+    )
+    .await?;
+    wait_for_peer_role(peer, stable, initial.term, openraft::ServerState::Follower).await?;
+    let retry = request.request_id();
+    run_blocking(move || -> velagraph::Result<()> {
+        graph.records().commit_prepared(&request)?;
+        assert_eq!(graph.read_view()?.sequence(), 1);
+        graph.create_vertex(&Vertex::new(12))?;
+        let view = graph.read_view()?;
+        assert_eq!(view.sequence(), 2);
+        for id in [11, 12] {
+            assert_eq!(view.get_vertex(id)?, Some(Vertex::new(id)));
+        }
+        Ok(())
+    })
+    .await??;
+    let current = control_status(control).await?;
+    let leader = current.raft.context("final leader")?;
+    assert_eq!(leader.role, openraft::ServerState::Leader);
+    assert_eq!(
+        (current.id, current.leader, leader.term),
+        (1, Some(1), initial.term)
+    );
+    assert_eq!(
+        leader.incarnation.context("leader incarnation")?,
+        initial.incarnation.context("initial incarnation")?
+    );
+    assert!(current.applied > stable);
+    wait_applied(peer, 2, current.applied).await?;
+    assert_eq!(local.metadata(SHARD).await?, (SHARD, 3, 2));
+    // Local metadata is not authority to open a fresh graph snapshot.
+    let follower = SnapshotClient::connect(addresses[7], identity, BUDGET).await?;
+    let denied = follower.open(SHARD, BUDGET).await.unwrap_err();
+    assert!(
+        matches!(denied, RemoteError::NotLeader { .. }),
+        "{denied:?}"
+    );
+    let retained = reader.page(held.clone(), None, BUDGET).await?;
+    assert!(retained.next.is_none());
+    assert_eq!(retained.entries, before.entries);
+    reader.close(held, BUDGET).await?;
+
+    for child in [&mut one, &mut two] {
+        child.process.0.kill()?;
+        child.process.0.wait()?;
+        child.success = true;
+    }
+    let applied = check_voter_disk(replica.path(), stable, &voters).await?;
+    assert!(applied >= current.applied);
+    let mut log = DurableLogStore::open(replica.path().join("raft.db"))?;
+    let committed = log
+        .read_committed()
+        .await?
+        .context("commit on voter 2")?
+        .index;
+    assert!(committed >= applied);
+    let entries = log.try_get_log_entries(add..=stable).await?;
+    let configurations: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.payload {
+            openraft::EntryPayload::Membership(m) => Some((entry.log_id.index, m)),
+            _ => None,
+        })
+        .collect();
+    let [(start, old), (joint, both), (end, new)] = configurations.as_slice() else {
+        anyhow::bail!("unexpected expansion log: {configurations:?}");
+    };
+    assert_eq!((*start, *end), (add, stable));
+    assert!(add < *joint && *joint < stable);
+    assert!(old.get_node(&2).is_some());
+    assert_eq!(old.get_joint_config(), &[BTreeSet::from([1])]);
+    assert_eq!(
+        both.get_joint_config(),
+        &[BTreeSet::from([1]), voters.clone()]
+    );
+    assert_eq!(new.get_joint_config(), std::slice::from_ref(&voters));
+    eprintln!(
+        "leader=1 term={} node2=empty:0,learner:{add}/V1,joint:{joint},voter:{stable} \
+         committed={committed} applied={applied} retry={retry:?} held=V1[11] \
+         fresh=V2[11,12] follower={denied:?}",
+        leader.term
+    );
+    Ok(())
+}

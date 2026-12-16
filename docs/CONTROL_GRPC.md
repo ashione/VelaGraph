@@ -110,6 +110,23 @@ exposes the next vertex at V2. Managed gateway voter filtering has a separate
 regression, `fixed_membership::independent_gateway_refreshes_fixed_read_voters`
 in `public_service_process`. The four-node run uses one source version.
 
+**Expand a live graph from one voter to two**
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::adding_required_voter_keeps_leader_and_pinned_graph -- --exact --nocapture
+```
+
+Two loopback `graph-node` processes use separate RocksDB directories. The
+original leader keeps its term, process identity and open V1 snapshot while
+an empty node catches up as a learner and becomes a required voter. Replaying
+the prepared write keeps graph sequence 1. A new write advances it to 2.
+The client reads both vertices through the leader and rereads the original
+V1 page. The follower reports local V2 metadata but rejects a fresh snapshot
+with `NotLeader`. After shutdown the test checks the new voter's learner,
+joint and stable entries, commit and application indexes, roster and rows.
+Both votes are necessary after expansion. This test assumes both stay online.
+
 **Cold restart of a retired managed voter**
 
 ```sh

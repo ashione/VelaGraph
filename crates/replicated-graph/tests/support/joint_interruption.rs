@@ -362,7 +362,7 @@ async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
         .await?;
         if legacy.is_some() && i == LEGACY {
             ensure!(sc >= tip && sa >= tip);
-            check_legacy_disk(dirs[i].path(), stable, &desired).await?;
+            check_voter_disk(dirs[i].path(), stable, &desired).await?;
         }
         eprintln!(
             "survivor={} stable={stable} committed={sc} applied={sa} voters={desired:?}",
