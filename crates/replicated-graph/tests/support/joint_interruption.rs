@@ -156,25 +156,38 @@ async fn pre423_voter_survives_joint_leader_exit() -> anyhow::Result<()> {
 mod joint_quorum;
 
 struct Routes {
-    heartbeat: Arc<OnceLock<HeartbeatProbe>>,
+    heartbeats: Vec<Arc<OnceLock<HeartbeatProbe>>>,
     cut: Arc<OnceLock<Cut>>,
     seen: watch::Receiver<Option<(raft::LogId, raft::LogId)>>,
-    bootstrap: String,
+    peers: Vec<SocketAddr>,
     _servers: JoinSet<Result<(), tonic::transport::Error>>,
+}
+
+impl Routes {
+    fn bootstrap(&self, count: usize) -> String {
+        self.peers[..count]
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| format!("{}={addr}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 async fn routes(nodes: &[[SocketAddr; 4]]) -> anyhow::Result<Routes> {
     let cut = Arc::new(OnceLock::new());
     let (held, seen) = watch::channel(None);
-    let heartbeat = Arc::new(OnceLock::new());
+    let mut heartbeats = Vec::new();
     let mut relays = JoinSet::new();
     let mut peers = Vec::new();
-    for (i, endpoints) in nodes.iter().enumerate() {
+    for endpoints in nodes {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        peers.push(format!("{}={}", i + 1, listener.local_addr()?));
+        peers.push(listener.local_addr()?);
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", endpoints[0]))?;
+        let heartbeat = Arc::new(OnceLock::new());
+        heartbeats.push(heartbeat.clone());
         let relay = Relay {
-            heartbeat: heartbeat.clone(),
+            heartbeat,
             upstream: RaftServiceClient::new(endpoint.connect_lazy()),
             cut: cut.clone(),
             held: held.clone(),
@@ -185,12 +198,12 @@ async fn routes(nodes: &[[SocketAddr; 4]]) -> anyhow::Result<Routes> {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
     }
-    let bootstrap = peers.join(",");
+
     Ok(Routes {
-        heartbeat,
+        heartbeats,
         cut,
         seen,
-        bootstrap,
+        peers,
         _servers: relays,
     })
 }
@@ -199,13 +212,14 @@ async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
     let addresses = reserve_addresses(12).await?;
     let (nodes, remainder) = addresses.as_chunks::<4>();
     ensure!(nodes.len() == 3 && remainder.is_empty());
+    let routes = routes(nodes).await?;
+    let bootstrap = routes.bootstrap(nodes.len());
     let Routes {
         cut,
         mut seen,
-        bootstrap,
         _servers,
         ..
-    } = routes(nodes).await?;
+    } = routes;
     let mut dirs = Vec::new();
     let mut processes = Vec::new();
     for (i, endpoints) in nodes.iter().enumerate() {
