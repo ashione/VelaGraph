@@ -170,6 +170,38 @@ same client to attempt a fresh open after both surviving nodes apply the
 final membership. The old address is down and this open is unavailable.
 The verified V1 view on the successor is newly captured there.
 
+### Only the new side has a majority on the successor (Unix)
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::joint_interruption::joint_quorum::new_majority_alone_cannot_commit_joint_writes \
+  -- --exact --nocapture
+```
+
+Four local voters remove their leader. The same relays isolate its stable
+proposal. After that process exits, three survivors elect a leader under
+the joint configuration. Before explicitly finishing the change, stop a
+follower. Two voters now form a majority of the proposed three but lack
+the third vote required by the original four. A new V1 snapshot opens
+before this loss. Its pages still work during the gap, while a fresh open
+fails. The storage adapter reports `Timeout` with the original write ID.
+That result leaves the outcome unresolved.
+
+While the write is outstanding, the surviving follower answers a heartbeat
+that references the proposed entry and still advertises the preceding
+commit index. Both live logs advance. The test then stops the witness
+to inspect its closed RocksDB stores. The write is present beyond the
+commit and application markers and the applied membership is still joint.
+Reopening the two followers on their own disks restores both majorities.
+V2 must be complete **before** replaying the write. The retry adds a log
+entry with the same payload and leaves V2 unchanged. Explicit typed v1
+completion installs the three voters. All three disks and the retained
+V1 page are checked.
+
+This isolates the interval before the successor proposes stable membership.
+It does not cover a leader already replicating the final configuration,
+the opposite majority split, mixed binaries or separate hosts.
+
 ### Mixed-build joint interruption on Unix
 
 Use a separate clean worktree for the pre-#423 voter. Save its binary before
