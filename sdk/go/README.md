@@ -122,6 +122,10 @@ text comparison; Close the view explicitly. `Text`, `Metadata` and `Materialize`
 copy only when Go-owned output is requested. Input JSON and native kernel result
 construction remain; this is zero-copy access across the result boundary.
 
+For repeated point reads, [`native.PrepareIDBatch`](../../docs/NATIVE_FFI.md#reusing-queries-across-ids-in-go)
+reuses Gremlin plans across IDs. Each call executes one bounded batch and keeps
+a result slot per ID and query, including duplicate IDs and empty results.
+
 ### Native dependency distribution
 
 The `native` package includes `velagraph.h`; normal module-cache and vendor builds
