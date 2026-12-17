@@ -135,6 +135,11 @@ An unsupported ABI returns `UNSUPPORTED` without touching the output layout.
 | `CHECKPOINT=5` | Memory store | `{"path":"..."}` | No result buffer |
 | `PREPARE=6` | 0 | `text`; optional `bind_start_ids`, `value_steps` | `value`: plan handle |
 | `QUERY_PACKED=7` | Store | Same request as query batch | `value`: read version; `buffer`: packed result |
+| `VERTEX_PROPERTIES=13` | Temporal store | `ids`, `keys`, `valid_time_micros`, optional `version` and `limits` | Read version and [packed result with presence masks](NATIVE_FFI_PACKED.md#vertex-property-projection) |
+
+See [temporal vertex properties](TEMPORAL_VERTEX_PROPERTIES.md) for the
+`vertex_properties` capability, 128 KiB input cap and per-cell accounting.
+Operations 8–12 use [ordered projection handles](#ordered-projection-handles).
 
 Input objects reject unknown fields. JSON numbers preserve `uint64` IDs and `int64`
 properties; clients must not route integers through floating-point decoders.

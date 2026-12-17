@@ -116,6 +116,11 @@ pure-Go builds retain the existing gRPC SDK and get `ErrUnavailable` from native
 operations. See [native build, ownership and limits](../../docs/NATIVE_FFI.md)
 and [executable example](native/example/main.go).
 
+For temporal stores, [`Store.ProjectVertexProperties`](../../docs/TEMPORAL_VERTEX_PROPERTIES.md)
+returns owned rows for up to 64 IDs and 64 keys in one call. Set `ValidTimeMicros`
+and supply `Version` to pin a particular commit. The result distinguishes a
+missing vertex, an absent property and an explicit null.
+
 `native.Store.Query` returns owned Go rows through the packed result path.
 `QueryView` retains immutable native bytes for direct ID/scalar/path access and
 text comparison; Close the view explicitly. `Text`, `Metadata` and `Materialize`

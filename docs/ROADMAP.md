@@ -13,6 +13,10 @@ encoding/copy costs, explicit lifecycle and shared-process native failure remain
 part of this experimental boundary. See [validation](NATIVE_FFI_VALIDATION.md)
 and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
+Local temporal [vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md)
+supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
+Managed reads and traversal queries retain their existing contracts.
+
 
 > 当前阶段：已有单机图内核、Raft 存储节点、静态路由、有界 observed 跨分片查询及 restricted managed 事务/同版本读取。继续以真实写入、查询和恢复路径补齐功能与容量证据，以 CoreHR 持续验收；容错、在线迁移与生产安全分别推进，实验切片可用不代表 D3、D4、D5 已全部完成。
 
