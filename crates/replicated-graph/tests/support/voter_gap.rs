@@ -3,7 +3,7 @@ use super::*;
 use d2_raft::{D1Command, LogCommand};
 use std::collections::BTreeMap;
 
-fn stop(mut node: ObservedProcess) -> anyhow::Result<()> {
+pub(super) fn stop(mut node: ObservedProcess) -> anyhow::Result<()> {
     ensure!(
         node.process.0.try_wait()?.is_none(),
         "node exited before stop"
@@ -36,7 +36,7 @@ fn rows(actual: &BTreeMap<Vec<u8>, Vec<u8>>, expected: &[u64]) -> anyhow::Result
     Ok(())
 }
 
-async fn check_page(
+pub(super) async fn check_page(
     reader: &SnapshotClient,
     view: &remote::SnapshotDescriptor,
     expected: &[u64],
