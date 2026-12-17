@@ -544,8 +544,17 @@ alpha alone. Beta remains unavailable at 40 and 41.
 The test checks both copies against exact row IDs, ordered duplicate entries,
 a stored empty row and a missing row. The uninterrupted copy uses three
 events per partition per round. Final offsets and local versions must be
-16/V4, 29/V3 and 42/V4, including after duplicate delivery. The fixture uses
-a local in-memory object store and real RocksDB directories on one host.
+16/V4, 29/V3 and 42/V4, including after duplicate delivery.
+
+After replay completes, the parent closes the candidate and starts a new
+reader process on its original directories. The reader checks each durable
+cursor before admission and repeats the row and version checks. It must
+sample the final watermarks. Any request for a replay event fails the test.
+The same watermarks deny admission to each untouched database before the
+reference replay. The parent checks the reader's exit and matching process
+ID after verification.
+
+The fixture uses a local in-memory object store and real RocksDB directories on one host.
 It covers process death. Power loss, remote storage and atomic admission
 across databases remain outside this test.
 
