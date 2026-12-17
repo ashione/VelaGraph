@@ -406,8 +406,25 @@ No automatic retention cleanup is performed; unreachable blobs and private
 staging files can remain after interruption. Do not remove files or edit the
 selector while writers or readers may use them.
 
-The tests stop a real local worker immediately before and immediately after
-the selector rename. Recovery reads the old or new full checkpoint respectively,
+An export can finish after the live graph has changed generations.
+Its receipt describes the view captured during export. If there is no
+`CURRENT` yet, even an older capture can become the first release.
+To persist the newer view, publish it explicitly against that predecessor.
+If the newer view already took the first slot, the delayed export gets
+`TransactionConflict`. Keep the original expected selector on retries.
+
+The following regression pauses encoding, activates a new generation
+and commits a property update and an edge redirect before letting the
+export finish. It checks both publication orders and the pinned readers.
+
+```sh
+cargo test --locked -p velagraph --test incremental_publication \
+  release_capture::checkpoint_capture_spans_activation_and_a_new_write -- --exact --nocapture
+```
+
+A separate test, `checkpoint_release_survives_real_process_kill_on_both_sides_of_rename`,
+stops a local worker immediately before and immediately after the selector
+rename. Recovery reads the old or new full checkpoint respectively,
 and an exact retry advances at most once. This is neither power-loss evidence
 nor transactionally coupled to `activate_snapshot`. The caller still owns
 source-cut reconciliation, pending delta recovery, in-memory reader handoff,
