@@ -15,6 +15,10 @@ encoding/copy costs, explicit lifecycle and shared-process native failure remain
 part of this experimental boundary. See [validation](NATIVE_FFI_VALIDATION.md)
 and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
+Local temporal [vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md)
+supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
+Managed reads and traversal queries retain their existing contracts.
+
 
 The communication-retirement baseline was reviewed on **2026-11-14** against main
 [`40e2b9a`](https://github.com/ashione/VelaGraph/commit/40e2b9a419ff941a58761f784c9c7fd500a6bf08).

@@ -22,6 +22,10 @@ func (*Store) QueryView(context.Context, []Query, QueryOptions) (*BatchView, err
 	return nil, ErrUnavailable
 }
 
+func (*Store) ProjectVertexProperties(context.Context, []uint64, []string, QueryOptions) (VertexPropertyBatch, error) {
+	return VertexPropertyBatch{}, ErrUnavailable
+}
+
 func OpenOrderedProjections(context.Context, string, bool) (*ProjectionStore, error) {
 	return nil, ErrUnavailable
 }
