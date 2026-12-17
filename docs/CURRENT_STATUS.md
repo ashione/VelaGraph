@@ -6,6 +6,8 @@ The [ABI1 C library and optional Go cgo package](NATIVE_FFI.md) provide bounded
 in-process access to ordinary incremental memory and temporal RocksDB stores.
 They share existing Gremlin, mutation, V/T and checkpoint contracts. Packed
 results support owned Go materialization and explicitly closed native-memory views.
+The Go [prepared ID batch](NATIVE_FFI.md#reusing-queries-across-ids-in-go)
+binds one ID per query and preserves a result slot for each input pair.
 The Go native package bundles its ABI header; isolated module/vendor consumers
 are covered by native CI. Cancellation
 is cooperative; no distributed capability or storage format is added. JSON
