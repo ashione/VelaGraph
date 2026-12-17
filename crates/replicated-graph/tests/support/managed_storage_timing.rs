@@ -239,7 +239,18 @@ async fn matches_prepare_append_and_apply_to_public_receipt() -> anyhow::Result<
                 let append = single(Kind::LogAppend)?;
                 let apply = single(Kind::StateApply)?;
                 let apply_begin = apply.apply_begin_ns.context("missing member apply entry")?;
-                assert!(append.apply_begin_ns.is_none());
+                assert!(append.apply_begin_ns.is_none() && append.apply_marks.is_none());
+                let marks = apply
+                    .apply_marks
+                    .context("missing member apply boundaries")?;
+                assert!([
+                    apply_begin,
+                    marks.archive_verified_ns,
+                    marks.entries_begin_ns,
+                    marks.entries_end_ns,
+                    apply.write_start_ns,
+                ]
+                .is_sorted());
                 let append_end = append.write_start_ns + append.elapsed_ns;
                 assert!(append_end <= apply_begin && apply_begin <= apply.write_start_ns);
                 eprintln!(
@@ -247,7 +258,11 @@ async fn matches_prepare_append_and_apply_to_public_receipt() -> anyhow::Result<
                     serde_json::json!({"group":node.shard,"ordinal":if node.shard==7 {1} else {2},
                     "pid":node.child.id(),"disk_log_id":id,"live_leader":leader,"dropped":dropped,"append":append,"apply":apply,
                     "intervening_unknown_ns":apply_begin-append_end,
-                    "apply_prewrite_ns":apply.write_start_ns-apply_begin})
+                    "apply_prewrite_ns":apply.write_start_ns-apply_begin,
+                    "archive_ns":marks.archive_verified_ns-apply_begin,
+                    "tail_setup_ns":marks.entries_begin_ns-marks.archive_verified_ns,
+                    "entries_ns":marks.entries_end_ns-marks.entries_begin_ns,
+                    "stage_ns":apply.write_start_ns-marks.entries_end_ns})
                 );
             } else {
                 assert!(reports.is_empty());

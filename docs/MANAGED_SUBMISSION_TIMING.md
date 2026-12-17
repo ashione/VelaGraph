@@ -117,6 +117,35 @@ batches at that same log ID, from the independently observed leader instance,
 with no dropped reports. A shared write batch must be reported as a whole;
 it cannot supply a per-command duration. The fixture uses single voters.
 
+### Inside the member apply batch
+
+With the same opt-in sink, successful and failed state database calls carry
+three additional monotonic marks. They split the existing `apply_prewrite_ns`
+interval into four consecutive parts. They exclude the synchronous state
+database write itself. The process test prints these durations per matched
+singleton PrepareRetained entry.
+
+| Duration | Work included |
+| --- | --- |
+| `archive_ns` | Apply entry, first-command inspection and member archive verification |
+| `tail_setup_ns` | Tail projection and checks, overlay and batch setup |
+| `entries_ns` | Entire entry loop including reduction and result collection |
+| `stage_ns` | Candidate validation, ledger and metadata staging, batch finalization and write setup |
+
+Use the original total or its breakdown once. These are elapsed times including
+scheduling and any local reads, with three extra diagnostic clock reads per
+completed batch. They do not isolate CPU, queueing, fsync or publication.
+A failure before the database call produces no write report. Appends and
+older JSON samples have no `apply_marks` and cannot supply this breakdown.
+The optional field extends the in-process Rust report, so literal constructors
+must supply it. The protocol and stored records are unchanged.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  managed_storage_timing::matches_prepare_append_and_apply_to_public_receipt \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
 ## Lifecycle attribution
 
 The existing release lifecycle runner explicitly sets
