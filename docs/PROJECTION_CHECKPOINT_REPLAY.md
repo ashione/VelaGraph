@@ -427,6 +427,17 @@ Both cursor files, the partial graph and the old public release stay unchanged.
 The supervisor resumes from the original predecessor cursor. This tests
 an intentionally mismatched recovery input, not a cursor produced by the crash.
 
+On the second cold reopen both shard commits are durable. The cursor
+still points to the predecessor. A negative control changes only the
+destination marker vertex for shard 8 (`--second-marker`), keeping the
+archive, dataset and external IDs fixed. The first HTTP submission must
+return the original shard 7 receipt. The second must return HTTP 409
+`identity_mismatch`. The consumer stops without acknowledging the
+transaction. The supervisor checks the cursor bytes, full recovered
+contents and old release before retrying with the original mapping.
+The gateway checks command identity. The supervisor decides when to
+publish, and the gateway does not certify a source mapping.
+
 The third storage process dies after the consumer has synced the new cursor
 and its parent directory, before the caller publishes. The fourth process
 opens the old release and checks the recovered data against the uninterrupted
