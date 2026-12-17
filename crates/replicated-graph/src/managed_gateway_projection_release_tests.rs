@@ -215,6 +215,7 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
         Arc::new(new.admit(&ctl)?.unwrap()),
     ];
     let old_binding = admitted[0].clone();
+    let new_binding = admitted[1].clone();
     let fixture = Fixture::new().await;
     let gateway = fixture.gateway().await;
     let bind = "127.0.0.1:0".parse()?;
@@ -526,6 +527,89 @@ async fn point_follows_committed_release_and_local_replay_on_one_connection() ->
     );
     assert_eq!(release_in(&mut fixed, &pinned).await?, first.to_string());
     eprintln!("inflight: native G3@41/V1 sampled; HTTP release ordinal=7; fresh G4@46/V4=[210]; fresh G3=IdentityMismatch; resumed G3@41/V1=[100]");
+    // A later publication must not retroactively certify an in-flight batch,
+    // even when its entire native response matches the newly published cut.
+    let at_seven = open_latest(&mut fixed).await?;
+    assert_eq!(at_seven.version, 7);
+    let request = batch(&g4.target, 58, &[0, 99, 0]);
+    let pending = point.observe_batch(request.clone()).await?;
+    assert!(!pending
+        .metadata()
+        .contains_key("velagraph-published-graph-version"));
+    assert_eq!(published_batch_graph_version(&request, &pending), None);
+    let pending = pending.into_inner();
+    assert_eq!(pending.target, request.target);
+    assert_eq!((pending.applied_offset, pending.partition_version), (46, 4));
+    assert_eq!(
+        pending.outcome,
+        Some(projection_proto::observe_batch_response::Outcome::Pending(
+            Empty {}
+        ))
+    );
+
+    *log.event.lock().unwrap() = Some(Event {
+        previous: 46,
+        position: Position { offset: 58, ..cut },
+        changes: vec![super::row(211)],
+    });
+    assert!(new.poll(&ctl)?);
+    let (entered, sampled) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *new_binding.after_native_read.lock().unwrap() = Some(Box::new(move |position| {
+        entered
+            .send(position)
+            .expect("waiting for the batch sample");
+        resume
+            .recv_timeout(budget)
+            .expect("release after publication");
+    }));
+    let mut client = point.clone();
+    let held = request.clone();
+    let rpc = tokio::spawn(async move { client.observe_batch(held).await });
+    let sample = tokio::time::timeout(budget, sampled).await??;
+    assert_eq!(sample.applied, Position { offset: 58, ..cut });
+    assert_eq!(sample.version, 5);
+
+    let caught_up = record(&g4.target, 58, 5);
+    publish(http.local_addr(), 8, Some(&latest), &caught_up).await;
+    let at_eight = open_latest(&mut fixed).await?;
+    assert_eq!(at_eight.version, 8);
+    assert_eq!(
+        release_in(&mut fixed, &at_eight).await?,
+        caught_up.to_string()
+    );
+    assert!(!rpc.is_finished());
+    release.send(())?;
+    let earlier = rpc.await??;
+    assert!(!earlier
+        .metadata()
+        .contains_key("velagraph-published-graph-version"));
+    assert_eq!(published_batch_graph_version(&request, &earlier), None);
+    let fresh = point.observe_batch(request.clone()).await?;
+    assert_eq!(published_batch_graph_version(&request, &fresh), Some(8));
+    assert_eq!(earlier.get_ref(), fresh.get_ref());
+    eprintln!(
+        "G4 floor=58 sampled={sample:?} held={:?} fresh={:?} body={:?}",
+        published_batch_graph_version(&request, &earlier),
+        published_batch_graph_version(&request, &fresh),
+        fresh.get_ref()
+    );
+    assert_eq!(
+        ready_rows(fresh.into_inner(), &g4.target, 58, 5),
+        [Some(vec![211]), None, Some(vec![211])]
+    );
+    publish(http.local_addr(), 8, Some(&latest), &caught_up).await;
+    let retried = open_latest(&mut fixed).await?;
+    assert_eq!(retried.version, 8);
+    assert_eq!(
+        release_in(&mut fixed, &retried).await?,
+        caught_up.to_string()
+    );
+    eprintln!(
+        "fixed graph before={} published={} after retry={}",
+        at_seven.version, at_eight.version, retried.version
+    );
+    assert_eq!(release_in(&mut fixed, &at_seven).await?, latest.to_string());
     assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
     eprintln!("connections=1 old=G3:41/V1/[100] wrong_lineage=unavailable G4@41/required44=unavailable G4@44/V2=[200] caller_floor45=pending invalid_cut44/V3_at46/V4=unavailable valid_cut44/V2_at46/V4=[210] coordinator6/common5=unavailable caught_up6=G3/[100] pinned_graph_versions=1,3");
     drop((fixed, point));
