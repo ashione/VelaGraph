@@ -279,3 +279,24 @@ Both policies had 440 failed opens across ten recoveries. Primary-first saved
 450 probe RPCs during recovery. The two recovery medians were within 0.4 ms
 of each other in these loopback runs. Cached background observations and
 multi-host recovery timing remain separate experiments.
+
+## Reproduce a missing admission reply
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  session_capacity::read_capture::readiness_loss_is_local_to_new_captures \
+  -- --exact --show-output
+```
+
+Two local gateways share three storage processes. A test proxy holds a real
+shard 8 visibility response to gateway A at V5. While A's gRPC probe waits,
+A reports live, serves its retained V4 page and rejects a second HTTP probe
+with 429. Gateway B independently captures V5.
+
+The proxy then drops selected replies to A after checking leader term,
+incarnation and applied prefix. New readiness and exact V5 requests fail
+with HTTP 503 or gRPC `UNAVAILABLE`. After forwarding resumes, A captures
+V5 and returns all three paths. A still owns the original V4 page, and B
+rejects its cursor throughout the ownership checks. This exercises lost
+admission replies on one host. It does not simulate a lagging database,
+automatic traffic routing or session migration.
