@@ -36,6 +36,9 @@ fn client(endpoint: &(Server, Identity)) -> Client {
     .unwrap()
 }
 
+#[path = "managed_gateway_read_selection_process_tests.rs"]
+mod process;
+
 async fn first_complete(
     g: &Gateway,
     rpc: &GatewayClient,
@@ -43,6 +46,18 @@ async fn first_complete(
     phase: &str,
     start: Instant,
 ) -> (u64, u64) {
+    measure(g, rpc, alternate_client, phase, start)
+        .await
+        .expect("no complete V2 read within ten seconds")
+}
+
+async fn measure(
+    g: &Gateway,
+    rpc: &GatewayClient,
+    alternate_client: &Client,
+    phase: &str,
+    start: Instant,
+) -> Option<(u64, u64)> {
     let config = &g.state.config;
     let alt = config.alternate_read.as_ref().unwrap();
     let counts = &alt.counts;
@@ -64,64 +79,89 @@ async fn first_complete(
         ]
     };
     let before = dispatches();
+    // If the outer deadline interrupts an open, report it separately. Only
+    // attribute transport counts through the last completed request.
+    let counters = || (probes(), failures(), dispatches());
+    let mut pending = None;
+    let mut opens = 0;
     let mut failed_opens = 0;
     let mut reads = 0;
     let deadline = Duration::from_secs(15);
-    let (opened, complete, session) =
-        tokio::time::timeout_at((start + Duration::from_secs(10)).into(), async {
-            let session = loop {
-                match rpc
-                    .request(
-                        Operation::OpenSession {
-                            version: Some(2),
-                            ttl_millis: 5000,
-                        },
-                        deadline,
-                    )
-                    .await
-                {
-                    Ok(Reply::OpenSession(s)) => break s,
-                    Err(Error::Unknown) => failed_opens += 1,
-                    other => panic!("unexpected open result {other:?}"),
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
-            let opened = start.elapsed();
-            assert_eq!(session.version, 2);
-            for (partition, id, text) in [(7, 11, "g.V(11)"), (8, 22, "g.V(22)")] {
-                let operation = Operation::Read {
-                    session: session.clone(),
-                    query: query(partition, text),
-                };
-                let Reply::Read { data, .. } = rpc.request(operation, deadline).await.unwrap()
-                else {
-                    panic!("missing V2 read reply");
-                };
-                reads += 1;
-                assert_eq!(data.completeness, QueryCompleteness::Unverified);
-                assert_eq!(data.rows, vec![v(partition, id)]);
+    let outcome = tokio::time::timeout_at((start + Duration::from_secs(10)).into(), async {
+        let session = loop {
+            opens += 1;
+            pending = Some(counters());
+            let reply = rpc
+                .request(
+                    Operation::OpenSession {
+                        version: Some(2),
+                        ttl_millis: 5000,
+                    },
+                    deadline,
+                )
+                .await;
+            pending = None;
+            match reply {
+                Ok(Reply::OpenSession(s)) => break s,
+                Err(Error::Unknown) => failed_opens += 1,
+                other => panic!("unexpected open result {other:?}"),
             }
-            (opened, start.elapsed(), session)
-        })
-        .await
-        .expect("no complete V2 read within ten seconds");
-    let extra = probes() - before_probes;
-    let failed = failures() - before_failures;
-    let after = dispatches();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let opened = start.elapsed();
+        assert_eq!(session.version, 2);
+        for (partition, id, text) in [(7, 11, "g.V(11)"), (8, 22, "g.V(22)")] {
+            let operation = Operation::Read {
+                session: session.clone(),
+                query: query(partition, text),
+            };
+            let Reply::Read { data, .. } = rpc.request(operation, deadline).await.unwrap() else {
+                panic!("missing V2 read reply");
+            };
+            reads += 1;
+            assert_eq!(data.completeness, QueryCompleteness::Unverified);
+            assert_eq!(data.rows, vec![v(partition, id)]);
+        }
+        (opened, start.elapsed(), session)
+    })
+    .await;
+    let in_flight = usize::from(pending.is_some());
+    let (probe_count, failure_count, after) = pending.unwrap_or_else(counters);
+    let extra = probe_count - before_probes;
+    let failed = failure_count - before_failures;
     let [coord, primary, alternate, other] = std::array::from_fn(|i| after[i] - before[i]);
     let alternate = alternate.checked_sub(extra).unwrap();
-    assert!(coord > 0 && other > 0 && primary + alternate > 0);
     let hint = counts.probe_before_open.load(Ordering::Relaxed);
+    let node = alternate_client.identity().node;
+    assert_eq!(extra > 0, hint, "check the actual probe dispatches");
+    let Ok((opened, complete, session)) = outcome else {
+        eprintln!(
+            "read_selection phase={phase} hint={hint} node={node} unrecovered=true in_flight={in_flight} \
+            opens={opens} failed_opens={failed_opens} reads={reads} failed_captures={failed} \
+            probes={extra} coord={coord} primary={primary} alternate={alternate} other={other}"
+        );
+        assert_eq!(
+            opens,
+            failed_opens + in_flight,
+            "unexpected successful open"
+        );
+        assert_eq!(reads, 0, "a partial read cannot count as a refused open");
+        assert!(failed_opens > 0);
+        return None;
+    };
+    assert!(complete < Duration::from_secs(10));
+    assert_eq!(opens, failed_opens + 1);
+    assert!(coord > 0 && other > 0 && primary + alternate > 0);
     eprintln!(
         "read_selection phase={phase} hint={hint} open_us={} complete_us={} \
          opens={} failed_opens={failed_opens} reads={reads} failed_captures={failed} \
-         probes={extra} coord={coord} primary={primary} alternate={alternate} other={other} V2=[7:11,8:22]",
+         probes={extra} coord={coord} primary={primary} alternate={alternate} other={other} V2=[7:11,8:22] node={node}",
         opened.as_micros(), complete.as_micros(), failed_opens + 1
     );
     rpc.request(Operation::Close { session }, deadline)
         .await
         .unwrap();
-    (failed, extra)
+    Some((failed, extra))
 }
 
 // Hold the other required shard past the old half-deadline with a healthy primary.

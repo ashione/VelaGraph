@@ -279,3 +279,46 @@ Both policies had 440 failed opens across ten recoveries. Primary-first saved
 450 probe RPCs during recovery. The two recovery medians were within 0.4 ms
 of each other in these loopback runs. Cached background observations and
 multi-host recovery timing remain separate experiments.
+
+### Paired reads with independent durable processes
+
+This opt-in Linux regression runs the same V2 oracle and request budgets against
+five local RocksDB processes (coordinator, three voters on 7 and one on 8).
+Four test gateways use public gRPC clients. Before the fault, each possible
+successor is the sole alternate for one primary-first and one probe-first arm.
+All four run concurrently. The controller kills the current leader once and
+independently checks advancing quorum records in a higher term. It never
+updates the clients. Only the pair configured for the elected voter should
+recover. The other pair must remain unsuccessful through the ten-second bound.
+A subsequent loss of quorum must reject all fresh opens while the pinned
+session and the independent nonempty shard 8 snapshot remain readable.
+The test checks the failed captures, actual non-probe dispatches to the
+elected alternate, loss of its voter proof and the coordinator's V2 prefix.
+
+Run from the repository root in Bash with Python 3 and the normal Rust test
+prerequisites. Use fresh processes for each invocation.
+
+```bash
+set -eo pipefail
+export CARGO_BUILD_JOBS=1
+member=$(cargo test --locked -p replicated-graph --test managed_process --no-run --message-format=json |
+  python3 -c 'import sys,json
+path, = [x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"] == "managed_process"]
+print(path)')
+for first in 0 1 1 0; do
+  VELAGRAPH_TEST_MEMBER="$member" VELAGRAPH_TEST_HINT_FIRST=$first \
+    cargo test --locked -p replicated-graph --lib managed_gateway::tests::read_selection::process::paired_durable_leader_loss -- --ignored --exact --nocapture --test-threads=1
+done
+```
+
+The shared clock starts just before requesting SIGKILL. `stop_ack_us` includes
+the control pipe and wait for exit. Both reads must match before `complete_us`
+stops. Count every failed invocation and keep `unrecovered=true` samples separate
+from successful latency samples. `failed_opens` counts client-observed
+`Error::Unknown`, which can include transport failures. The alternate's
+managed listener opens only after it has led the group.
+An unfinished open at cutoff is reported as `in_flight=1` and excluded from
+dispatch totals. `probes` counts Visibility dispatches on completed requests,
+including failed transports. No background refresh runs. The opt-in switch
+belongs to the test build's explicit alternate path. This does not evaluate
+the CLI voter-proof fallback, production polling or multi-host performance.
