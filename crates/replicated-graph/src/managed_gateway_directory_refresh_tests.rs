@@ -6,11 +6,41 @@ use tonic::{Request, Response, Status};
 use wire::snapshot_service_client::SnapshotServiceClient;
 use wire::snapshot_service_server::{SnapshotService, SnapshotServiceServer};
 
+type Upstream = SnapshotServiceClient<tonic::transport::Channel>;
 type PageGate = (oneshot::Sender<u64>, oneshot::Receiver<()>);
 
 struct MetadataRelay {
-    upstream: SnapshotServiceClient<tonic::transport::Channel>,
+    upstream: tokio::sync::watch::Receiver<Upstream>,
     next_page: Arc<std::sync::Mutex<Option<PageGate>>>,
+}
+
+impl MetadataRelay {
+    fn current(&self) -> Upstream {
+        self.upstream.borrow().clone()
+    }
+}
+
+async fn serve_metadata(
+    initial: Upstream,
+    next_page: Arc<std::sync::Mutex<Option<PageGate>>>,
+) -> anyhow::Result<(
+    std::net::SocketAddr,
+    tokio::sync::watch::Sender<Upstream>,
+    tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (select, upstream) = tokio::sync::watch::channel(initial);
+    let relay = MetadataRelay {
+        upstream,
+        next_page,
+    };
+    let task = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(SnapshotServiceServer::new(relay))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    Ok((addr, select, task))
 }
 
 #[tonic::async_trait]
@@ -19,14 +49,14 @@ impl SnapshotService for MetadataRelay {
         &self,
         req: Request<wire::OpenRequest>,
     ) -> std::result::Result<Response<wire::Descriptor>, Status> {
-        self.upstream.clone().open(req).await
+        self.current().open(req).await
     }
 
     async fn page(
         &self,
         req: Request<wire::PageRequest>,
     ) -> std::result::Result<Response<wire::PageResponse>, Status> {
-        let page = self.upstream.clone().page(req).await?;
+        let page = self.current().page(req).await?;
         let hold = self.next_page.lock().unwrap().take();
         if let Some((reached, release)) = hold {
             let sequence = page.get_ref().descriptor.as_ref().unwrap().sequence;
@@ -44,7 +74,7 @@ impl SnapshotService for MetadataRelay {
         &self,
         req: Request<wire::CloseRequest>,
     ) -> std::result::Result<Response<wire::Empty>, Status> {
-        self.upstream.clone().close(req).await
+        self.current().close(req).await
     }
 }
 
@@ -66,19 +96,9 @@ async fn late_catalog_page_cannot_replace_a_newer_public_route() -> anyhow::Resu
     let (mb, db, other) = populate_partition(&f.cluster, 2, 1, 202, vec![labeled(1, "b")]).await?;
     let metadata = GraphService::start_managed(&ma, bind, 101, 101, BUDGET).await?;
     let data = GraphService::start_managed(&da, bind, 201, 201, BUDGET).await?;
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
     let gate = Arc::new(std::sync::Mutex::new(None));
-    let relay = MetadataRelay {
-        upstream: SnapshotServiceClient::connect(format!("http://{}", metadata.local_addr()))
-            .await?,
-        next_page: gate.clone(),
-    };
-    let task = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(SnapshotServiceServer::new(relay))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-    );
+    let upstream = Upstream::connect(format!("http://{}", metadata.local_addr())).await?;
+    let (addr, _select, task) = serve_metadata(upstream, gate.clone()).await?;
     let (ga, _, remote) = remote_entry(1, 101, addr, 201, data.local_addr())?;
     let gb = GraphId(2.try_into()?);
     let directory = Arc::new(GraphDirectory::new(vec![
@@ -158,3 +178,6 @@ async fn late_catalog_page_cannot_replace_a_newer_public_route() -> anyhow::Resu
     f.stop().await;
     Ok(())
 }
+
+#[path = "managed_gateway_directory_conflict_tests.rs"]
+mod conflict;
