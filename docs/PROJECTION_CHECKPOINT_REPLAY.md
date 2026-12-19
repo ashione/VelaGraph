@@ -90,6 +90,29 @@ sample cannot lower the position required for admission. Reopening the database
 requires a new authoritative sample. A permanent gap in
 retained history requires a newer complete baseline.
 
+### Reproducing a gap with a retained successor
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib \
+  managed_gateway::tests::projection::gap::retained_successor_cannot_skip_a_missing_middle_event \
+  -- --exact --nocapture
+```
+
+The test restores two copies of one local checkpoint at 41. The candidate
+applies 51, then sees the event at 94 while its declared predecessor 68 is
+missing. The existing fixed gRPC binding can still serve 51. ObserveBatch
+returns Pending without rows at 68 and 94. After the listener and database
+close, a fresh open must still refuse admission at 94. Supplying the original
+missing event allows replay to resume. The test checks the entire row ID
+set and the values at time zero against independent expectations on both
+copies before redelivering the original events to the candidate.
+
+The synthetic log uses immutable partition positions as event identities.
+Sparse offsets alone do not indicate loss. The predecessor link exposes the
+gap. This test covers one projection partition and its native version.
+It does not certify offset reuse with a different payload, a managed Submit
+request ID, a published graph version or a global ingestion position.
+
 ## Checking visibility of a submitted source event
 
 After full-roster admission, `ServingProjection::queryable_position(part, control)`
