@@ -505,6 +505,35 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+#### Waiting for both restored databases before switching the managed route
+
+The host example below uses the same two-stream route convention as the joint
+publication test. A sealed set contains alpha (one mapped stream and one frozen
+empty partition) and beta (the other mapped stream). Both restore under
+`ready/`. The candidate graph at V7 is already directly queryable. Beta even
+has the expected amount at offset 8, but its retained successor at 9 is missing.
+
+After reopening both databases, the caller checks each build identity and
+samples its full roster. Alpha is admitted at [101, 53]. Beta is pending,
+so the caller withholds the route write. Fresh routed reads and a held G3
+session still return the original cross-shard path at V3. The raw latest V11
+has different amounts and neither path.
+
+After replaying beta's same-value event and reopening both databases again,
+the caller compares the admitted amounts to the pinned G4 graph. A single
+conditional route update at V12 selects V7. The held session still reads V3.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::cutover_tests::shared::vector::checkpoint_set::route_waits_for_both_restored_databases -- --exact --show-output
+```
+
+This one-host regression uses a local file object store, private RocksDB
+copies held quiescent during verification, and a loopback gRPC gateway.
+Only the two mapped positions are encoded on the route. The empty partition
+is checked locally. The host decides whether to submit the route change.
+The service does not enforce joint admission or supply a cross-database
+snapshot. Reopen here means closing and reopening the database handles.
+
 #### Aggregate restore limits with preflight on Unix
 
 With a space probe enabled, the reader checks the set's cumulative

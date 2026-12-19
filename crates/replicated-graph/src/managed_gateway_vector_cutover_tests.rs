@@ -403,3 +403,6 @@ mod recovery;
 
 #[path = "managed_gateway_rollback_cutover_tests.rs"]
 mod rollback;
+
+#[path = "managed_gateway_checkpoint_set_cutover_tests.rs"]
+mod checkpoint_set;
