@@ -676,6 +676,22 @@ To reproduce, run the `publisher_exit::` tests in the `projection_sets` target
 with `--features projection-sets -- --nocapture --test-threads=1`. Each
 `io_phase` scopes the following per-key PUT, GET and response records.
 
+### Retrying with a different sealed member
+
+Once both member manifests exist, matching source positions alone cannot
+authorize a different sealed member on retry. The local regression below
+interrupts the set PUT before dispatch. A second beta checkpoint with different
+data at the same offset is valid under a fresh generation, but fails against
+the original beta manifest. Both manifests remain unchanged and the previous
+set restores. Putting back the original sealed member allows the retry to
+publish and restore all three partitions. This check covers members already
+written to the store. Callers must still preserve all sealed inputs.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets \
+  generation_retry::sealed_retry_rejects_a_different_member_at_the_same_cut -- --exact --nocapture
+```
+
 ## Measuring recovery
 
 The following macOS/Linux harness uses real local RocksDB databases, a synthetic
