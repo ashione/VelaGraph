@@ -90,6 +90,29 @@ sample cannot lower the position required for admission. Reopening the database
 requires a new authoritative sample. A permanent gap in
 retained history requires a newer complete baseline.
 
+### Reproducing a gap with a retained successor
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib \
+  managed_gateway::tests::projection::gap::retained_successor_cannot_skip_a_missing_middle_event \
+  -- --exact --nocapture
+```
+
+The test restores two copies of one local checkpoint at 41. The candidate
+applies 51, then sees the event at 94 while its declared predecessor 68 is
+missing. The existing fixed gRPC binding can still serve 51. ObserveBatch
+returns Pending without rows at 68 and 94. After the listener and database
+close, a fresh open must still refuse admission at 94. Supplying the original
+missing event allows replay to resume. The test checks the entire row ID
+set and the values at time zero against independent expectations on both
+copies before redelivering the original events to the candidate.
+
+The synthetic log uses immutable partition positions as event identities.
+Sparse offsets alone do not indicate loss. The predecessor link exposes the
+gap. This test covers one projection partition and its native version.
+It does not certify offset reuse with a different payload, a managed Submit
+request ID, a published graph version or a global ingestion position.
+
 ## Checking visibility of a submitted source event
 
 After full-roster admission, `ServingProjection::queryable_position(part, control)`
@@ -555,8 +578,17 @@ alpha alone. Beta remains unavailable at 40 and 41.
 The test checks both copies against exact row IDs, ordered duplicate entries,
 a stored empty row and a missing row. The uninterrupted copy uses three
 events per partition per round. Final offsets and local versions must be
-16/V4, 29/V3 and 42/V4, including after duplicate delivery. The fixture uses
-a local in-memory object store and real RocksDB directories on one host.
+16/V4, 29/V3 and 42/V4, including after duplicate delivery.
+
+After replay completes, the parent closes the candidate and starts a new
+reader process on its original directories. The reader checks each durable
+cursor before admission and repeats the row and version checks. It must
+sample the final watermarks. Any request for a replay event fails the test.
+The same watermarks deny admission to each untouched database before the
+reference replay. The parent checks the reader's exit and matching process
+ID after verification.
+
+The fixture uses a local in-memory object store and real RocksDB directories on one host.
 It covers process death. Power loss, remote storage and atomic admission
 across databases remain outside this test.
 
@@ -654,6 +686,22 @@ This interface is a proposal and has no provider implementation in this test.
 To reproduce, run the `publisher_exit::` tests in the `projection_sets` target
 with `--features projection-sets -- --nocapture --test-threads=1`. Each
 `io_phase` scopes the following per-key PUT, GET and response records.
+
+### Retrying with a different sealed member
+
+Once both member manifests exist, matching source positions alone cannot
+authorize a different sealed member on retry. The local regression below
+interrupts the set PUT before dispatch. A second beta checkpoint with different
+data at the same offset is valid under a fresh generation, but fails against
+the original beta manifest. Both manifests remain unchanged and the previous
+set restores. Putting back the original sealed member allows the retry to
+publish and restore all three partitions. This check covers members already
+written to the store. Callers must still preserve all sealed inputs.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets \
+  generation_retry::sealed_retry_rejects_a_different_member_at_the_same_cut -- --exact --nocapture
+```
 
 ## Measuring recovery
 

@@ -117,6 +117,70 @@ batches at that same log ID, from the independently observed leader instance,
 with no dropped reports. A shared write batch must be reported as a whole;
 it cannot supply a per-command duration. The fixture uses single voters.
 
+### Inside the member apply batch
+
+With the same opt-in sink, successful and failed state database calls carry
+three additional monotonic marks. They split the existing `apply_prewrite_ns`
+interval into four consecutive parts. They exclude the synchronous state
+database write itself. The process test prints these durations per matched
+singleton PrepareRetained entry.
+
+| Duration | Work included |
+| --- | --- |
+| `archive_ns` | Apply entry, first-command inspection and member archive verification |
+| `tail_setup_ns` | Tail projection and checks, overlay and batch setup |
+| `entries_ns` | Entire entry loop including reduction and result collection |
+| `stage_ns` | Candidate validation, ledger and metadata staging, batch finalization and write setup |
+
+Use the original total or its breakdown once. These are elapsed times including
+scheduling and any local reads, with three extra diagnostic clock reads per
+completed batch. They do not isolate CPU, queueing, fsync or publication.
+A failure before the database call produces no write report. Appends and
+older JSON samples have no `apply_marks` and cannot supply this breakdown.
+The optional field extends the in-process Rust report, so literal constructors
+must supply it. The protocol and stored records are unchanged.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  managed_storage_timing::matches_prepare_append_and_apply_to_public_receipt \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+### Paired cost of the durable observer
+
+Run this optional comparison from a clean checkout on one host. Set
+`TMPDIR` to a writable directory on the filesystem being measured. Record
+its filesystem type, build profile and the SHA-256 of the test executable
+shown by Cargo. The same executable runs the parent and all three children.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  managed_storage_timing::paired_durable_observer_overhead \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+A disables durable timing and B enables it on the coordinator and both
+participants. Gateway phase reporting stays off. Exclude the two marked
+warmups (A, B), then pair adjacent fresh cohorts in ABBA and BAAB order.
+Each cohort uses three single-voter RocksDB processes, checks V0 and drains
+startup reports before sending four sequential public gRPC calls. In each
+`cohort` record compare the two positions in `submit_ns` separately, then
+`retry_ns` and `reject_ns`. Compute B minus A within each pair. Keep the
+signs and spread. Four pairs per run characterize local variability only.
+
+Each interval runs from the client request through the decoded reply or
+error. The first two writes must be visible at ordinals 1 and 2. Retrying
+the first ID must reproduce its full receipt. Changing the vertex under
+that ID must return Identity. Status must still match, latest must be V2,
+and both the retained V0 and fixed V2 must read correctly on both shards.
+The disk and singleton checks above apply to each cohort. Only use a
+complete passing run. Process counters bracket the four calls together
+and include concurrent work. Missing counters are unknown. Report counts
+cover the interval between drains, including readback. This comparison
+measures enabling the whole durable observer, including the apply marks.
+It cannot isolate the cost of a single clock read or predict production
+throughput.
+
 ## Lifecycle attribution
 
 The existing release lifecycle runner explicitly sets

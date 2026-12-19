@@ -179,17 +179,28 @@ async fn public_service_node_child() -> anyhow::Result<()> {
     let pinned = directory.join("bindings.json");
     if pinned.try_exists()? {
         assert!(shard == 8 && internal_grpc && !quorum);
-        [control_bind, graph_bind] = serde_json::from_slice(&fs::read(pinned)?)?;
+        [control_bind, graph_bind] = serde_json::from_slice(&fs::read(&pinned)?)?;
         assert!(control_bind.ip().is_loopback() && graph_bind.ip().is_loopback());
     }
     let previous = directory.join("previous.json");
-    if previous.try_exists()? {
-        let previous: NodeReady = serde_json::from_slice(&fs::read(previous)?)?;
-        assert_eq!(
-            (previous.control, previous.graph),
-            (control_bind, Some(graph_bind))
-        );
-        assert!(shard == 8 && internal_grpc && !quorum);
+    // A full cold cohort uses new ephemeral listeners. Keep the original
+    // same-address restart contract separate and require an explicit role.
+    let cold = directory.join("cold-shard.json");
+    let same_address = previous.try_exists()?;
+    let cold_start = cold.try_exists()?;
+    if same_address || cold_start {
+        assert!(internal_grpc && !quorum);
+        if same_address {
+            assert!(shard == 8 && !cold_start);
+            let previous: NodeReady = serde_json::from_slice(&fs::read(previous)?)?;
+            assert_eq!(
+                (previous.control, previous.graph),
+                (control_bind, Some(graph_bind))
+            );
+        } else {
+            assert!(!pinned.try_exists()? && matches!(shard, 7..=9));
+            assert_eq!(serde_json::from_slice::<u64>(&fs::read(cold)?)?, shard);
+        }
         assert!(node.raft.is_initialized().await?);
         node.raft
             .wait(Some(BUDGET))

@@ -1,5 +1,4 @@
-//! Nine independent OS processes: one metadata group and two data groups.
-//! Exercises static routing, identity, data leader loss and loss of data quorum on loopback.
+//! Independent loopback Raft groups exercising metadata and data leader loss.
 use d2_raft::{send_control, ControlRequest, ControlResponse};
 use replicated_graph::{
     catalog::{Catalog, CatalogError, Placement},
@@ -25,6 +24,8 @@ use velagraph::{
 
 #[path = "remote_routing/cascade_replay.rs"]
 mod cascade_replay;
+#[path = "remote_routing/metadata_failover.rs"]
+mod metadata_failover;
 
 const BUDGET: Duration = Duration::from_secs(30);
 struct Process(Child);
@@ -367,37 +368,79 @@ async fn scenario() -> anyhow::Result<()> {
     verify_data_leader_loss(failover_resolver, &mut a).await
 }
 
-async fn verify_data_leader_loss(resolver: RouteResolver, data: &mut Group) -> anyhow::Result<()> {
-    // Read succeeds only on a leader that can establish a quorum barrier.
-    async fn leader(group: &Group, exclude: Option<usize>) -> anyhow::Result<usize> {
-        Ok(timeout(Duration::from_secs(15), async {
-            loop {
-                for (i, addr) in group.controls.iter().enumerate() {
-                    if Some(i) != exclude
-                        && matches!(
-                            send_control(
-                                &addr.to_string(),
-                                ControlRequest::Read {
-                                    key: "leader-probe".into()
-                                }
-                            )
-                            .await,
-                            Ok(ControlResponse::Value(_))
+// Read succeeds only on a leader that can establish a quorum barrier.
+async fn leader(group: &Group, exclude: Option<usize>) -> anyhow::Result<usize> {
+    Ok(timeout(Duration::from_secs(15), async {
+        loop {
+            for (i, addr) in group.controls.iter().enumerate() {
+                if Some(i) != exclude
+                    && matches!(
+                        send_control(
+                            &addr.to_string(),
+                            ControlRequest::Read {
+                                key: "leader-probe".into()
+                            }
                         )
-                    {
-                        return i;
-                    }
+                        .await,
+                        Ok(ControlResponse::Value(_))
+                    )
+                {
+                    return i;
                 }
-                sleep(Duration::from_millis(30)).await;
             }
-        })
-        .await?)
-    }
-    fn stop(process: &mut Process) -> anyhow::Result<()> {
-        process.0.kill()?;
-        process.0.wait()?;
-        Ok(())
-    }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?)
+}
+
+fn stop(process: &mut Process) -> anyhow::Result<()> {
+    process.0.kill()?;
+    process.0.wait()?;
+    Ok(())
+}
+
+async fn verify_minority(
+    group: &mut Group,
+    previous: usize,
+    current: usize,
+    sequence: u64,
+) -> anyhow::Result<()> {
+    // Leave the newly elected leader running but remove its last voting peer.
+    let follower = (0..3).find(|i| *i != current && *i != previous).unwrap();
+    let replica = &group.replicas[current];
+    let shard = group.placement.shard;
+    let mut survivor = Client::connect(
+        replica.endpoint,
+        RemoteIdentity {
+            group: replica.group,
+            node: replica.node,
+        },
+        BUDGET,
+    )
+    .await?;
+    survivor.probe(shard).await?;
+    stop(&mut group.processes[follower])?;
+    let refusal = survivor.probe(shard).await;
+    assert!(
+        matches!(
+            refusal,
+            Err(RemoteError::Unavailable | RemoteError::NotLeader { .. })
+        ),
+        "minority probe: {refusal:?}"
+    );
+    assert_eq!(
+        survivor.metadata(shard).await?,
+        (shard, group.placement.epoch, sequence)
+    );
+    eprintln!(
+        "group {} node {} minority probe {refusal:?}, local sequence {sequence}",
+        group.placement.group, replica.node
+    );
+    Ok(())
+}
+
+async fn verify_data_leader_loss(resolver: RouteResolver, data: &mut Group) -> anyhow::Result<()> {
     let previous = leader(data, None).await?;
     stop(&mut data.processes[previous])?;
     let current = leader(data, Some(previous)).await?;
@@ -413,33 +456,7 @@ async fn verify_data_leader_loss(resolver: RouteResolver, data: &mut Group) -> a
         Ok(())
     })
     .await??;
-    // Leave the newly elected leader running but remove its last voting peer.
-    let follower = (0..3).find(|i| *i != current && *i != previous).unwrap();
-    let replica = &data.replicas[current];
-    let shard = data.placement.shard;
-    let mut survivor = Client::connect(
-        replica.endpoint,
-        RemoteIdentity {
-            group: replica.group,
-            node: replica.node,
-        },
-        BUDGET,
-    )
-    .await?;
-    survivor.probe(shard).await?;
-    stop(&mut data.processes[follower])?;
-    let refusal = survivor.probe(shard).await;
-    assert!(
-        matches!(
-            refusal,
-            Err(RemoteError::Unavailable | RemoteError::NotLeader { .. })
-        ),
-        "minority probe: {refusal:?}"
-    );
-    assert_eq!(
-        survivor.metadata(shard).await?,
-        (shard, data.placement.epoch, 8)
-    );
+    verify_minority(data, previous, current, 8).await?;
     run_blocking(move || -> anyhow::Result<()> {
         let result = resolver.read_view(1, Duration::from_secs(2));
         assert!(
