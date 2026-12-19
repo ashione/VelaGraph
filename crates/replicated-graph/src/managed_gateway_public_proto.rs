@@ -189,7 +189,7 @@ pub struct ReplaceEdge {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Mutation {
-    #[prost(oneof = "mutation::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "mutation::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub kind: ::core::option::Option<mutation::Kind>,
 }
 /// Nested message and enum types in `Mutation`.
@@ -217,6 +217,8 @@ pub mod mutation {
         PatchVerticesIf(super::ConditionalVertexBatch),
         #[prost(message, tag = "10")]
         PatchEdgesIf(super::ConditionalEdgeBatch),
+        #[prost(message, tag = "11")]
+        PatchMixedIf(super::ConditionalMixedBatch),
     }
 }
 /// Reuse the same nonzero 16-byte external_id AND exact domain mutation after
@@ -918,6 +920,16 @@ pub struct ConditionalVertexBatch {
 pub struct ConditionalEdgeBatch {
     #[prost(message, repeated, tag = "1")]
     pub rows: ::prost::alloc::vec::Vec<ConditionalPatch>,
+}
+/// One partition, both lists nonempty, four rows total at most.
+/// Each list's order is part of replay identity.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConditionalMixedBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub vertices: ::prost::alloc::vec::Vec<ConditionalPatch>,
+    #[prost(message, repeated, tag = "2")]
+    pub edges: ::prost::alloc::vec::Vec<ConditionalPatch>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

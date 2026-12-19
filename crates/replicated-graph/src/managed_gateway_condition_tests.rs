@@ -720,3 +720,53 @@ async fn conditional_independently_admitted_competitors_cannot_both_commit() {
     drop(config);
     f.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_batch_requires_both_kinds_and_a_local_reverse_guard() {
+    let _test = TEST_GATE.lock().await;
+    let f = Fixture::new().await;
+    let g = f.gateway().await;
+    seed(&f, &g).await;
+    let conditions = BTreeMap::from([("weight".into(), PropertyCondition::Missing)]);
+    let v = ConditionalVertexPatch {
+        vertex: entity(7, 1),
+        conditions: conditions.clone(),
+        patch: patch(Value::Null),
+    };
+    let e = ConditionalEdgePatch {
+        edge: entity(7, 10),
+        conditions,
+        patch: patch(Value::Integer(1)),
+    };
+    let mixed = |vertices, edges| Mutation::PatchMixedIf { vertices, edges };
+    for (vertices, edges, err) in [
+        (vec![], vec![e.clone()], Error::Capacity),
+        (vec![v.clone()], vec![], Error::Capacity),
+        (vec![v.clone(); 4], vec![e.clone()], Error::Capacity),
+        (vec![v.clone(); 2], vec![e.clone()], Error::Protocol),
+        (vec![v.clone()], vec![e.clone(); 2], Error::Protocol),
+        (
+            vec![v.clone()],
+            vec![ConditionalEdgePatch {
+                edge: entity(8, 10),
+                ..e.clone()
+            }],
+            Error::Protocol,
+        ),
+    ] {
+        assert_eq!(mixed(vertices, edges).validate(), Err(err));
+    }
+    // The source and vertex are on 7 but the edge's target is on 8.
+    let write = Write {
+        external_id: [4; 16],
+        mutation: mixed(vec![v], vec![e]),
+    };
+    assert_eq!(
+        call(&g, Operation::Submit(write.clone())).await,
+        Err(Error::Identity)
+    );
+    assert!(journal(&f).await.request(write.external_id).is_none());
+    assert_eq!(journal(&f).await.resolved_prefix(), 3);
+    g.shutdown().await;
+    f.stop().await;
+}

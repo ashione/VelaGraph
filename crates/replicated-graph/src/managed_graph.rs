@@ -297,22 +297,30 @@ impl GraphSnapshot {
         ])
     }
 
-    pub(crate) fn prepare_vertex_patches_if<'a>(
+    pub(crate) fn prepare_property_patches_if<'a>(
         &self,
-        rows: impl ExactSizeIterator<
+        vertices: impl ExactSizeIterator<
             Item = (
                 VertexRef,
                 &'a PropertyConditions,
                 velagraph::experimental_graph::VertexPropertyPatch,
             ),
         >,
+        edges: impl ExactSizeIterator<
+            Item = (
+                EdgeRef,
+                &'a PropertyConditions,
+                velagraph::experimental_graph::EdgePropertyPatch,
+            ),
+        >,
     ) -> Result<Plan> {
-        if rows.len() == 0 || rows.len() > MAX_PROPERTY_PATCH_ROWS {
+        let count = vertices.len().saturating_add(edges.len());
+        if count == 0 || count > MAX_PROPERTY_PATCH_ROWS {
             return Err(Error::Capacity);
         }
-        let mut batches = Vec::with_capacity(rows.len());
+        let mut batches = Vec::with_capacity(count);
         let mut partition = None;
-        for (vertex, conditions, patch) in rows {
+        for (vertex, conditions, patch) in vertices {
             if partition
                 .replace(vertex.partition)
                 .is_some_and(|p| p != vertex.partition)
@@ -320,6 +328,21 @@ impl GraphSnapshot {
                 return Err(Error::Identity);
             }
             batches.push(self.conditional_vertex_patch(vertex, conditions, &patch)?);
+        }
+        for (edge, conditions, patch) in edges {
+            if partition
+                .replace(edge.partition)
+                .is_some_and(|p| p != edge.partition)
+            {
+                return Err(Error::Identity);
+            }
+            let (source, guard) = self.conditional_edge_patch(edge, conditions, &patch)?;
+            // A qualified edge ID fixes only the source. Its reverse guard must
+            // also belong to this shard and match the same epoch and sequence.
+            if source.shard() != guard.shard() {
+                return Err(Error::Identity);
+            }
+            batches.push(source.combine(guard)?);
         }
         self.plan(batches)
     }
@@ -363,39 +386,6 @@ impl GraphSnapshot {
     ) -> Result<Plan> {
         let (source, guard) = self.conditional_edge_patch(edge, conditions, patch)?;
         self.plan(vec![source, guard])
-    }
-
-    pub(crate) fn prepare_edge_patches_if<'a>(
-        &self,
-        rows: impl ExactSizeIterator<
-            Item = (
-                EdgeRef,
-                &'a PropertyConditions,
-                velagraph::experimental_graph::EdgePropertyPatch,
-            ),
-        >,
-    ) -> Result<Plan> {
-        if rows.len() == 0 || rows.len() > MAX_PROPERTY_PATCH_ROWS {
-            return Err(Error::Capacity);
-        }
-        let mut batches = Vec::with_capacity(rows.len());
-        let mut partition = None;
-        for (edge, conditions, patch) in rows {
-            if partition
-                .replace(edge.partition)
-                .is_some_and(|p| p != edge.partition)
-            {
-                return Err(Error::Identity);
-            }
-            let (source, guard) = self.conditional_edge_patch(edge, conditions, &patch)?;
-            // A qualified edge ID fixes only the source. Its reverse guard must
-            // also belong to this shard and match the same epoch and sequence.
-            if source.shard() != guard.shard() {
-                return Err(Error::Identity);
-            }
-            batches.push(source.combine(guard)?);
-        }
-        self.plan(batches)
     }
 
     fn conditional_edge_patch(
