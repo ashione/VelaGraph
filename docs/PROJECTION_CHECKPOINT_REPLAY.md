@@ -90,6 +90,29 @@ sample cannot lower the position required for admission. Reopening the database
 requires a new authoritative sample. A permanent gap in
 retained history requires a newer complete baseline.
 
+### Reproducing a gap with a retained successor
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib \
+  managed_gateway::tests::projection::gap::retained_successor_cannot_skip_a_missing_middle_event \
+  -- --exact --nocapture
+```
+
+The test restores two copies of one local checkpoint at 41. The candidate
+applies 51, then sees the event at 94 while its declared predecessor 68 is
+missing. The existing fixed gRPC binding can still serve 51. ObserveBatch
+returns Pending without rows at 68 and 94. After the listener and database
+close, a fresh open must still refuse admission at 94. Supplying the original
+missing event allows replay to resume. The test checks the entire row ID
+set and the values at time zero against independent expectations on both
+copies before redelivering the original events to the candidate.
+
+The synthetic log uses immutable partition positions as event identities.
+Sparse offsets alone do not indicate loss. The predecessor link exposes the
+gap. This test covers one projection partition and its native version.
+It does not certify offset reuse with a different payload, a managed Submit
+request ID, a published graph version or a global ingestion position.
+
 ## Checking visibility of a submitted source event
 
 After full-roster admission, `ServingProjection::queryable_position(part, control)`
@@ -427,6 +450,17 @@ Both cursor files, the partial graph and the old public release stay unchanged.
 The supervisor resumes from the original predecessor cursor. This tests
 an intentionally mismatched recovery input, not a cursor produced by the crash.
 
+On the second cold reopen both shard commits are durable. The cursor
+still points to the predecessor. A negative control changes only the
+destination marker vertex for shard 8 (`--second-marker`), keeping the
+archive, dataset and external IDs fixed. The first HTTP submission must
+return the original shard 7 receipt. The second must return HTTP 409
+`identity_mismatch`. The consumer stops without acknowledging the
+transaction. The supervisor checks the cursor bytes, full recovered
+contents and old release before retrying with the original mapping.
+The gateway checks command identity. The supervisor decides when to
+publish, and the gateway does not certify a source mapping.
+
 The third storage process dies after the consumer has synced the new cursor
 and its parent directory, before the caller publishes. The fourth process
 opens the old release and checks the recovered data against the uninterrupted
@@ -652,6 +686,22 @@ This interface is a proposal and has no provider implementation in this test.
 To reproduce, run the `publisher_exit::` tests in the `projection_sets` target
 with `--features projection-sets -- --nocapture --test-threads=1`. Each
 `io_phase` scopes the following per-key PUT, GET and response records.
+
+### Retrying with a different sealed member
+
+Once both member manifests exist, matching source positions alone cannot
+authorize a different sealed member on retry. The local regression below
+interrupts the set PUT before dispatch. A second beta checkpoint with different
+data at the same offset is valid under a fresh generation, but fails against
+the original beta manifest. Both manifests remain unchanged and the previous
+set restores. Putting back the original sealed member allows the retry to
+publish and restore all three partitions. This check covers members already
+written to the store. Callers must still preserve all sealed inputs.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets \
+  generation_retry::sealed_retry_rejects_a_different_member_at_the_same_cut -- --exact --nocapture
+```
 
 ## Measuring recovery
 

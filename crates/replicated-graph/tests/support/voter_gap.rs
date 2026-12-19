@@ -25,7 +25,7 @@ pub(super) fn stop(mut node: ObservedProcess) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn rows(actual: &BTreeMap<Vec<u8>, Vec<u8>>, expected: &[u64]) -> anyhow::Result<()> {
+pub(super) fn rows(actual: &BTreeMap<Vec<u8>, Vec<u8>>, expected: &[u64]) -> anyhow::Result<()> {
     assert_eq!(actual.len(), expected.len());
     for &id in expected {
         assert_eq!(
