@@ -4,6 +4,8 @@ mod ambiguous;
 #[cfg(unix)]
 #[path = "projection_set_support/consumer_exit.rs"]
 mod consumer_exit;
+#[path = "projection_set_support/generation_retry.rs"]
+mod generation_retry;
 #[path = "projection_set_support/manifest_cache.rs"]
 mod manifest_cache;
 #[path = "projection_set_support/partial_reopen.rs"]
@@ -254,6 +256,10 @@ fn reader(s: Arc<dyn ObjectStore>, limits: Limits) -> ProjectionCheckpointReader
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+fn member_manifest_key(generation: &str, name: &str) -> Key {
+    let id = sha(format!("projection-set-v1/{generation}/{name}").as_bytes());
+    Key::from(format!("fixture/projections/{id}/checkpoint.json"))
+}
 fn object(gen: &str) -> Key {
     Key::from(format!("fixture/projection-sets/{gen}/set.json"))
 }
@@ -364,20 +370,19 @@ async fn check_sealed_retry<S: ObjectStore>(backend: Arc<ObservedStore<S>>) {
         fs::remove_dir_all(sealed.join(name).join("work")).unwrap();
     }
     for generation in ["partial", "new"] {
-        let member_key = |name: &str| {
-            let id = sha(format!("projection-set-v1/{generation}/{name}").as_bytes());
-            Key::from(format!("fixture/projections/{id}/checkpoint.json"))
-        };
         let before_set = generation == "new";
         let failure = if before_set {
             object(generation)
         } else {
-            member_key("beta")
+            member_manifest_key(generation, "beta")
         };
         *backend.fail_before.lock().unwrap() = Some(failure);
         assert!(store.upload_set(&sealed, generation, &plan).await.is_err());
-        backend.head(&member_key("alpha")).await.unwrap();
-        let beta = backend.head(&member_key("beta")).await;
+        backend
+            .head(&member_manifest_key(generation, "alpha"))
+            .await
+            .unwrap();
+        let beta = backend.head(&member_manifest_key(generation, "beta")).await;
         if before_set {
             beta.unwrap();
         } else {

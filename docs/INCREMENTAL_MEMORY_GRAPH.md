@@ -398,6 +398,21 @@ the new selector may already be visible; inspect it rather than assuming an
 abort. Do not recapture changed live data and call that an exact retry, or
 refresh the predecessor just to force an already-stale source build through.
 
+Returning to the exact same immutable snapshot can repeat its receipt,
+identity and source metadata. Keep the full release and live token for each
+operation. In the local A → B → A test, selecting the original A again
+advances the directory serial to 3 and the live sequence to 2. The first A
+can still be read, but its pending transaction, activation token and old
+publication request all conflict. An explicit new selection of B uses the
+third release as predecessor. Only that retry returns release 4. The host
+selects already verified images at the same synthetic source cut. The disk
+and memory changes are separate operations.
+
+```sh
+cargo test --locked -p velagraph --test incremental_checkpoint_release -- \
+  --exact returning_to_the_same_snapshot_does_not_revive_stale_writers --nocapture
+```
+
 A pinned release can be opened after CURRENT changes. Corrupt selected
 metadata or content fails instead of falling back to an older graph. The
 selector serial orders local publications, not graph sequence or source

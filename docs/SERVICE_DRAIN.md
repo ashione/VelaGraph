@@ -66,24 +66,29 @@ cargo test --locked -p replicated-graph --test public_service_process \
   -- --exact --nocapture
 ```
 
-Two real gateways share a coordinator and two data processes. Each gateway
-owns a separate V4 session over the same labeled cross-shard paths. A TCP
-connection to A is established and left idle. On a second connection, HTTP
-100 Continue for a V4 fetch confirms admission before SIGTERM. The client
-holds the fetch body until both A listeners refuse new connections and B
-has served the checks below.
+Two gateways share a coordinator and two data processes. A opens two V4
+sessions over the same labeled cross-shard paths, with 2 s and 60 s leases.
+B holds its own V4 session. Each cursor returns edge 11 on page two before
+drain. A also has an idle connection and two separate page fetches. Both
+fetches receive HTTP 100 Continue before SIGTERM. Their bodies stay gated.
 
-- The idle socket sends its first HTTP request only after listener closure.
-  A valid V4 open must return HTTP 503 `rejected_outcome_uncertain` without
-  data. A disconnect, timeout or a failed reconnect cannot satisfy this check.
-  This HTTP/1 adapter serves one request per connection.
-- B rejects A's cursor, commits edge 9 and serves all three V5 paths in edge
-  order 9, 10, 11. B's retained V4 and A's admitted fetch still return edge
-  11 on page two. With the same page size, V5 would return edge 10 there.
-- After A exits successfully, a new process binds both original addresses
-  with the same configuration. It can open its own V4 session and read V5.
-  Both B and the replacement reject the old A cursor with HTTP 410 and gRPC
-  `FAILED_PRECONDITION / SESSION_UNAVAILABLE`. B's V4 cursor still works.
+- Both A listeners must close before the earliest possible short expiry
+  (client open start plus 2 s). The idle connection then sends its first
+  request. A valid V4 open must return HTTP 503
+  `rejected_outcome_uncertain` without data.
+- B rejects A's long-lived cursor, commits edge 9 and serves the three V5
+  paths in edge order 9, 10, 11. Its own V4 page still returns edge 11.
+- Only after the latest possible short expiry (open response plus 2 s)
+  does the client release both fetch bodies. The short lease must yield
+  HTTP 410 `session_unavailable` with no data. The long lease must still
+  yield the complete V4 second page with edge 11. This checks session
+  expiry during drain. Both HTTP requests have the same longer budget.
+  A timeout or a disconnect fails the test.
+- After A exits successfully, a new process binds both original addresses.
+  B and the replacement reject both old A leases over HTTP and gRPC.
+  B's V4 cursor still works. The replacement can open its own V4 and read
+  V5. With page size one, a new V5 session on the replacement must return
+  edges 9, 10 and 11 in three successive pages. Page two now has edge 10.
 
 The fixture chooses the gateways explicitly on one host. Sessions stay
 owner-local. This exercise does not cover automatic balancing, session

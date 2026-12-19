@@ -1,0 +1,203 @@
+//go:build cgo && velagraph_native
+
+package native
+
+import (
+	"context"
+	"errors"
+	"math"
+	"reflect"
+	"sync"
+	"testing"
+)
+
+func TestPreparedIDBatchOrderAndLifetime(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenMemory(ctx, MemoryOptions{Identity: "items", Vertices: []Vertex{
+		{ID: 1, Properties: map[string]Value{"name": Text("one")}},
+		{ID: 2, Properties: map[string]Value{"name": Text("two"), "price": Null()}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	plans, err := PrepareIDBatch(ctx, []string{"g.V(1).values('name')", "g.V(1).values('price')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plans.Close()
+	view, err := plans.QueryView(ctx, store, []uint64{2, 99, 1, 2}, QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	alias := *plans
+	if err := alias.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plans.Query(ctx, store, []uint64{1}, QueryOptions{}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("after copy closed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The packed result must outlive both the store and the group of plans.
+	got, err := view.Materialize()
+	if err != nil || len(got.Results) != 8 {
+		t.Fatalf("materialize: %+v, %v", got, err)
+	}
+	one := func(v Value) []Row { return []Row{{Kind: "Value", Value: v}} }
+	want := [][]Row{one(Text("two")), one(Null()), {}, {}, one(Text("one")), {}, one(Text("two")), one(Null())}
+	for i, rows := range want {
+		if !reflect.DeepEqual(got.Results[i].Rows, rows) {
+			t.Fatalf("slot %d: got %#v, want %#v", i, got.Results[i].Rows, rows)
+		}
+	}
+}
+
+func TestPreparedIDBatchRebindsStoreVersionAndTime(t *testing.T) {
+	ctx := context.Background()
+	plans, err := PrepareIDBatch(ctx, []string{"g.V(1).values('n')"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plans.Close()
+	path := t.TempDir()
+	s, err := OpenTemporal(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check := func(store *Store, version uint64, at, want int64) {
+		t.Helper()
+		got, err := plans.Query(ctx, store, []uint64{7}, QueryOptions{Version: &version, ValidTimeMicros: &at})
+		if err != nil || got.Version != version || len(got.Results) != 1 ||
+			!reflect.DeepEqual(got.Results[0].Rows, []Row{{Kind: "Value", Value: Integer(want)}}) {
+			t.Fatalf("version %d time %d: %+v, %v", version, at, got, err)
+		}
+	}
+	put := func(store *Store, version uint64, at, n int64) {
+		t.Helper()
+		m := PutVertex(Vertex{ID: 7, Properties: map[string]Value{"n": Integer(n)}})
+		m.Valid = &Interval{From: at}
+		if _, err := store.Apply(ctx, WriteBatch{ExpectedVersion: version, Mutations: []Mutation{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(s, 0, 10, 100)
+	check(s, 1, 20, 100)
+	put(s, 1, 20, 200)
+	check(s, 2, 20, 200)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenTemporal(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	check(reopened, 2, 19, 100)
+	check(reopened, 2, 20, 200)
+	check(reopened, 1, 20, 100)
+
+	other, err := OpenTemporal(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	put(other, 0, 10, 300)
+	check(other, 1, 20, 300)
+	check(reopened, 1, 20, 100)
+}
+
+func TestPreparedIDBatchLimitsAndRollback(t *testing.T) {
+	ctx := context.Background()
+	before, err := Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const text = "g.V(1)"
+	for _, texts := range [][]string{nil, make([]string, MaxQueries+1), {text, "g.V("}} {
+		if p, err := PrepareIDBatch(ctx, texts); p != nil || err == nil {
+			t.Fatalf("unexpected preparation success: %v, %v", p, err)
+		}
+	}
+	if after, err := Stats(); err != nil || before != after {
+		t.Fatalf("partial prepare leaked: %+v -> %+v, %v", before, after, err)
+	}
+	s, err := OpenMemory(ctx, MemoryOptions{Identity: "limits"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, err := PrepareIDBatch(ctx, []string{text, text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ids := make([]uint64, MaxQueries/2)
+	if got, err := p.Query(ctx, s, ids, QueryOptions{}); err != nil || len(got.Results) != MaxQueries {
+		t.Fatalf("at limit: %d, %v", len(got.Results), err)
+	}
+	for _, invalid := range [][]uint64{nil, append(ids, 1)} {
+		_, err := p.Query(ctx, s, invalid, QueryOptions{})
+		var e *Error
+		if !errors.As(err, &e) || e.Code != CodeLimit {
+			t.Fatalf("expected batch limit, got %v", err)
+		}
+	}
+	if view, err := p.QueryView(ctx, s, ids, QueryOptions{Limits: &QueryLimits{MaxQueries: 1}}); view != nil || err == nil {
+		t.Fatalf("tighter caller limit ignored: %v, %v", view, err)
+	}
+	if got, err := p.Query(ctx, s, []uint64{0, math.MaxUint64}, QueryOptions{}); err == nil || len(got.Results) != 0 {
+		t.Fatalf("invalid later ID: %+v, %v", got, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := p.Query(cancelled, s, ids, QueryOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation: %v", err)
+	}
+}
+
+func TestPreparedIDBatchConcurrentClose(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenMemory(ctx, MemoryOptions{Identity: "close"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, err := PrepareIDBatch(ctx, []string{"g.V(1)", "g.V(1).count()"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ready, wg sync.WaitGroup
+	ready.Add(4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 32 {
+				r, err := p.Query(ctx, s, []uint64{1, 2}, QueryOptions{})
+				if i == 0 {
+					ready.Done()
+				}
+				if i > 0 && errors.Is(err, ErrClosed) {
+					return
+				}
+				if err != nil || len(r.Results) != 4 {
+					t.Errorf("partial or invalid handle: %+v, %v", r, err)
+					return
+				}
+			}
+		}()
+	}
+	ready.Wait()
+	if err := p.Close(); err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+	if _, err := p.Query(ctx, s, []uint64{1}, QueryOptions{}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("query after close: %v", err)
+	}
+}

@@ -6,12 +6,18 @@ The [ABI1 C library and optional Go cgo package](NATIVE_FFI.md) provide bounded
 in-process access to ordinary incremental memory and temporal RocksDB stores.
 They share existing Gremlin, mutation, V/T and checkpoint contracts. Packed
 results support owned Go materialization and explicitly closed native-memory views.
+The Go [prepared ID batch](NATIVE_FFI.md#reusing-queries-across-ids-in-go)
+binds one ID per query and preserves a result slot for each input pair.
 The Go native package bundles its ABI header; isolated module/vendor consumers
 are covered by native CI. Cancellation
 is cooperative; no distributed capability or storage format is added. JSON
 encoding/copy costs, explicit lifecycle and shared-process native failure remain
 part of this experimental boundary. See [validation](NATIVE_FFI_VALIDATION.md)
 and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
+
+Local temporal [vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md)
+supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
+Managed reads and traversal queries retain their existing contracts.
 
 
 The communication-retirement baseline was reviewed on **2026-11-14** against main

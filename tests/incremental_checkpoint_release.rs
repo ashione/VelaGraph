@@ -241,3 +241,154 @@ fn verified_release_cannot_resurrect_a_delete_with_unchanged_metadata() {
     check(&middle, "g3", 1, &after, &links[3..]);
     check(&old, "g3", 0, &initial, &links);
 }
+
+#[test]
+fn returning_to_the_same_snapshot_does_not_revive_stale_writers() {
+    use velagraph::{IncrementalReadView, Value};
+
+    // Two complete local images at the same opaque source marker. Each
+    // return to an image restores its original bytes, including sequence 0.
+    let build = |name: &str, to| {
+        let mut root = Vertex::new(1);
+        root.properties
+            .insert("image".into(), Value::Text(name.into()));
+        let mut edge = Edge::new(10, 1, to, "LINK");
+        edge.properties
+            .insert("rank".into(), Value::Integer(to as i64));
+        IncrementalGraph::from_records(
+            name,
+            IncrementalMode::Cow,
+            IncrementalLimits::default(),
+            vec![root, Vertex::new(2), Vertex::new(3)],
+            vec![edge],
+            b"cut42".to_vec(),
+        )
+        .unwrap()
+    };
+    fn check(view: &IncrementalReadView<'_>, name: &str, version: u64, target: u64) {
+        let token = view.token();
+        assert_eq!((token.identity.as_str(), token.sequence), (name, version));
+        assert_eq!(view.metadata(), b"cut42");
+        let mut root = Vertex::new(1);
+        root.properties
+            .insert("image".into(), Value::Text(name.into()));
+        assert!(view
+            .vertices()
+            .eq([&root, &Vertex::new(2), &Vertex::new(3)]));
+        let mut link = Edge::new(10, 1, target, "LINK");
+        link.properties
+            .insert("rank".into(), Value::Integer(target as i64));
+        assert!(view.edges().eq([&link]));
+        for id in 1..=3 {
+            assert!(view
+                .adjacent(id, false)
+                .unwrap()
+                .eq((id == 1).then_some(&link)));
+            assert!(view
+                .adjacent(id, true)
+                .unwrap()
+                .eq((id == target).then_some(&link)));
+        }
+        assert_eq!(
+            view.execute_gremlin("g.V(1).out('LINK')").unwrap().rows,
+            [GremlinRow::Vertex(target)]
+        );
+        eprintln!(
+            "checked {name} V{version} cut42 LINK 10: 1->{target}, properties and both indexes"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let control =
+        ExecutionControl::new(CancellationToken::default(), Duration::from_secs(30)).unwrap();
+    let restore = |release| {
+        IncrementalGraph::restore_checkpoint_release(
+            root,
+            release,
+            IncrementalMode::Cow,
+            IncrementalLimits::default(),
+            &control,
+        )
+        .unwrap()
+    };
+    let a1 = build("A", 2)
+        .publish_checkpoint_release(root, None, &control)
+        .unwrap();
+    let live = restore(&a1);
+    let original = live.read().unwrap();
+    let b2 = build("B", 3)
+        .publish_checkpoint_release(root, Some(&a1), &control)
+        .unwrap();
+    let a3 = restore(&a1)
+        .publish_checkpoint_release(root, Some(&b2), &control)
+        .unwrap();
+    assert_eq!((a1.serial, b2.serial, a3.serial), (1, 2, 3));
+    assert_eq!(a3.receipt, a1.receipt);
+    // The checkpoint receipt repeats but the old predecessor is stale.
+    assert!(matches!(
+        restore(&b2).publish_checkpoint_release(root, Some(&a1), &control),
+        Err(Error::TransactionConflict)
+    ));
+    assert_eq!(
+        IncrementalGraph::current_checkpoint_release(root).unwrap(),
+        Some(a3.clone())
+    );
+
+    // Restore both stages before opening the transaction. Only the live
+    // switches need to fit within its preparation deadline.
+    let stage_b = restore(&b2);
+    let stage_a = restore(&a3);
+    check(&original, "A", 0, 2);
+    let mut pending = live.begin().unwrap();
+    assert_eq!(pending.token(), original.token());
+    assert_eq!(pending.get_edge(10).unwrap().to, 2);
+    pending.delete_edge(10).unwrap();
+    assert!(pending.get_edge(10).is_none());
+    pending.set_metadata(b"stale").unwrap();
+
+    live.activate_snapshot(&original.token(), stage_b).unwrap();
+    let middle = live.read().unwrap();
+    check(&middle, "B", 1, 3);
+
+    live.activate_snapshot(&middle.token(), stage_a).unwrap();
+    let returned = live.read().unwrap();
+    check(&returned, "A", 2, 2);
+
+    // All original data and the source marker match again. Only the
+    // live sequence distinguishes the two visits to A.
+    assert!(matches!(pending.commit(), Err(Error::TransactionConflict)));
+    assert!(matches!(
+        live.activate_snapshot(&original.token(), restore(&b2)),
+        Err(Error::TransactionConflict)
+    ));
+    check(&live.read().unwrap(), "A", 2, 2);
+
+    eprintln!("A release 3 = release 1 bytes, stale publication, activation and transaction all conflicted");
+
+    // A new explicit selection of B is valid. Only its own retry is idempotent.
+    let publish_b = |parent| restore(&b2).publish_checkpoint_release(root, Some(parent), &control);
+    let b4 = publish_b(&a3).unwrap();
+    assert_eq!(b4.serial, 4);
+    assert_eq!(b4.receipt, b2.receipt);
+    assert_eq!(
+        IncrementalGraph::current_checkpoint_release(root)
+            .unwrap()
+            .as_ref(),
+        Some(&b4)
+    );
+    assert_eq!(publish_b(&a3).unwrap(), b4);
+    assert!(matches!(publish_b(&a1), Err(Error::TransactionConflict)));
+    assert_eq!(
+        IncrementalGraph::current_checkpoint_release(root).unwrap(),
+        Some(b4.clone())
+    );
+    check(&live.read().unwrap(), "A", 2, 2);
+    live.activate_snapshot(&returned.token(), restore(&b4))
+        .unwrap();
+    eprintln!("B release 4 = release 2 bytes, only release 3 is a valid retry predecessor");
+    check(&live.read().unwrap(), "B", 3, 3);
+    check(&original, "A", 0, 2);
+    check(&middle, "B", 1, 3);
+    check(&returned, "A", 2, 2);
+}

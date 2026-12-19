@@ -137,6 +137,15 @@ returns an error to the caller. The public gRPC point read reports these
 rejections as query unavailability. An already opened view retains its original
 data and metadata sequence.
 
+The [point-read regression](../crates/replicated-graph/src/managed_gateway_directory_conflict_tests.rs)
+checks the entire directory even when the requested partition's route stays
+unchanged. A test relay selects between two isolated CAT1 histories between
+calls. An equal-sequence conflict and a higher sequence that omits a previously
+accepted binding both fail before data dispatch. A resolver that has seen only
+the second history can read the row. Returning to the original history restores
+access for the first resolver. This models inconsistent inputs without changing
+membership or moving data.
+
 The version is the metadata shard's D1 sequence for one fixed authority. The
 host continues to configure GraphID, dataset generation, members and endpoints.
 Constructing a new resolver starts a separate in-memory history.

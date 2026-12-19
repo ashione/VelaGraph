@@ -172,14 +172,20 @@ opens its original RocksDB directory at the same control and graph addresses,
 and obtains a new leader observation. Each group has one voter.
 
 Only the operator's classification clock is frozen after the first poll.
-The old V3 observation still qualifies against its original generation.
-Supplying the newly observed term and incarnation disqualifies that same
-sample. The replacement qualifies for V3 but lacks V5. Callers must supply
-the current generation to detect the mismatch. The gateway receives no
-operator sample and uses its own live checks.
+The old V3 sample remains a candidate when the caller supplies the old
+generation or leaves the expected generation unspecified. Supplying the
+replacement's term and incarnation disqualifies it. The gateway receives
+no operator sample and uses its own live checks.
 
-The proxy verifies the replacement's actual V3 Visibility reply to the
-gateway. New HTTP and gRPC V5 opens fail even though shard 7 already has a
+Before allowing replay, the proxy checks the new leader's term, incarnation
+and prefix on the gateway's first Visibility response from shard 8, then
+discards it. A new gRPC fixed V3 open returns UNAVAILABLE / OUTCOME_UNKNOWN
+without a session. The original session still returns the path through edge
+11 to vertex 8:3. Delivering a fresh reply for the same open allows a new
+session to capture shard 8 at V3 and return the same path. The gateway and
+the participant's applied version stay unchanged across this comparison.
+
+New HTTP and gRPC V5 opens still fail even though shard 7 already has a
 local path. Releasing replay and resubmitting the original V5 command with
 its original ID makes both paths and shard 8's new vertex readable. The
 gateway retains its original V3 session throughout. The test leaves real

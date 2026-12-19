@@ -117,6 +117,8 @@ async fn scenario(clock: &Runtime) -> anyhow::Result<()> {
     {
         let _clock = clock.enter();
         assert!(old.is_fresh());
+        // Without a known replacement generation this is still advice only.
+        assert_eq!(reopened.participant_eligibility(&old, 3, None), Candidate);
         // V3 passes the prefix check for both. Only the generation differs.
         assert_eq!(
             reopened.participant_eligibility(&old, 3, Some(prior)),
@@ -136,6 +138,64 @@ async fn scenario(clock: &Runtime) -> anyhow::Result<()> {
         Ineligible
     );
     eprintln!("shard=8 voter=1 pid={pid}->{} same_disk=true same_endpoints=true term={}->{} incarnation_changed=true operator_clock=frozen old_V3=Candidate->Ineligible new_V3=Candidate new_V5=Ineligible",right.ready.pid,prior.term,current.term);
+    // The observer above talks directly to the replacement. The unchanged
+    // gateway has yet to receive its first post-restart Visibility reply.
+    // V3 is already present, so lag cannot explain a refusal at this cut.
+    let exact = pb::FixedOpenRequest {
+        version: Some(held.version),
+        ..grpc_open()
+    };
+    let mut snapshot = gate.next_snapshot(false);
+    let (arrived, release) = gate.hold_reply(Some((current, held.version)));
+    let (attempt, seen) = tokio::join!(fixed.open(exact.clone()), async {
+        let result = arrived.await;
+        drop(release);
+        result
+    });
+    seen?;
+    let error = attempt.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_reason(&error, pb::error_detail::Reason::OutcomeUnknown);
+    assert_eq!(
+        snapshot.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    check_held(
+        fixed
+            .traverse(fixed_request(&held, QUERY))
+            .await?
+            .into_inner(),
+    )?;
+
+    // Deliver a fresh reply for the identical request before any replay.
+    let (arrived, release) = gate.hold_reply(Some((current, held.version)));
+    let (attempt, seen) = tokio::join!(fixed.open(exact), async {
+        arrived.await?;
+        release
+            .send(())
+            .map_err(|()| anyhow!("lost replacement's V3 reply"))
+    });
+    seen?;
+    let fresh = attempt?.into_inner().session.context("replacement V3")?;
+    assert_eq!(fresh.version, held.version);
+    assert_eq!(fresh.incarnation, held.incarnation);
+    assert_ne!(fresh.token, held.token);
+    assert_eq!(snapshot.try_recv()?, (8, held.version));
+    let reply = fixed
+        .traverse(fixed_request(&fresh, QUERY))
+        .await?
+        .into_inner();
+    assert_eq!(reply.session.as_ref(), Some(&fresh));
+    let rows = reply.data.context("fresh V3 rows")?.rows;
+    assert_eq!(rows, [path_row(11, 8, 3)]);
+    fixed
+        .close(pb::FixedCloseRequest {
+            context: context(),
+            session: Some(fresh),
+        })
+        .await?;
+    eprintln!("V3 lost Visibility(8)={:?}/OutcomeUnknown held=unchanged fresh Visibility(8) capture=8@3 rows={rows:?}", error.code());
+
     // Observe and release the real gateway admission reply from the new
     // leader. A stale transport error must not satisfy the rejection.
     let (arrived, release) = gate.hold_reply(Some((current, 3)));
