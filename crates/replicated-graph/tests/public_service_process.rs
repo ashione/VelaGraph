@@ -750,7 +750,7 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
         let (release, held) = tokio::sync::oneshot::channel();
         let admitted = Arc::new(tokio::sync::Notify::new());
         let (http, grpc) = (owner.address, owner.grpc);
-        let pending = held_owner_fetch(http, &fetch, admitted.clone(), held);
+        let pending = held_owner_fetch(http, &fetch, admitted.clone(), held, 200);
         let drain = async {
             admitted.notified().await;
             tokio::try_join!(owner.graceful_stop(), async {
@@ -1309,6 +1309,7 @@ async fn held_owner_fetch(
     fetch: &Value,
     admitted: Arc<tokio::sync::Notify>,
     release: tokio::sync::oneshot::Receiver<()>,
+    expected_status: u16,
 ) -> anyhow::Result<Value> {
     let payload = serde_json::to_vec(fetch)?;
     let len = payload.len();
@@ -1332,7 +1333,7 @@ async fn held_owner_fetch(
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
     let read = async {
         let response = client.send_request(request).await?;
-        assert_eq!(response.status(), 200);
+        assert_eq!(response.status(), expected_status);
         let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024).await?;
         Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
     };

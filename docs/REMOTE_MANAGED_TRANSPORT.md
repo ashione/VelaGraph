@@ -206,6 +206,19 @@ This is an explicit poll; normal traffic does not invoke it. Listener startup
 still requires the original readiness check. A running listener can remain
 reachable after demotion; a missing listener alone cannot classify a node.
 
+A fresh V5 candidate can still lose its separate graph listener. In the
+single-host test below, shard 8 stops that listener while the gateway awaits
+a verified Visibility reply. A new operator poll still qualifies the shard.
+New data-local HTTP and gRPC queries fail without returning shard 7's path.
+A retained page remains readable, and a separate FixedSessionService open
+captures both participants through managed RPC and returns both V5 paths.
+The gateway does not switch query modes on failure.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process -- \
+  --exact restore_admission::expiry::fresh_participant_cannot_certify_a_stopped_graph_listener --nocapture
+```
+
 The Linux regression runs three RocksDB voters for shard 7, a coordinator and
 shard 8 in five local processes. The test explicitly polls the voters. It
 configures both read routes on the gRPC gateway before issuing any writes.

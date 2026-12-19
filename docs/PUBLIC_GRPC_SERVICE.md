@@ -133,6 +133,12 @@ local replay ahead of a witnessed publication do not supply this evidence.
 An ordinary ready result can still be used under its existing local contract.
 Never substitute a write ordinal or a read from another call.
 
+For example, a batch can read local offset 58 while the selected release
+still covers offset 46. If publication reaches 58 before that call returns,
+the earlier response still lacks a published graph version. A fresh call
+can return identical rows, offset and partition version with a graph version.
+Keep that version with the fresh response only.
+
 The caller must establish the batch's membership and mapping independently.
 This observation describes one configured release record in one managed cohort.
 It does not attest to every source change, retain a graph session for future
