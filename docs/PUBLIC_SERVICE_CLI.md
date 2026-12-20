@@ -256,6 +256,28 @@ not continuous readiness or load-balancer health discovery. Overload during remo
 job recovery have separate acceptance criteria in
 [#221](https://github.com/ashione/VelaGraph/issues/221).
 
+To check multiple outstanding `QueryService.Fetch` calls on one connection:
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  session_capacity::multiplex::one_channel_preserves_each_fetch_identity_and_owner \
+  -- --exact --show-output
+```
+
+A and B retain independent V4 results, each with edges [10, 11]. B also
+opens V5 with [9, 10, 11]. A one-connection test relay to B holds four
+complete HTTP/2 request streams before forwarding the original bytes.
+B returns edge 11 for its V4 second page and edge 10 for its V5 second
+page. A's session gets `SESSION_UNAVAILABLE`. Combining B's V4 session
+with A's cursor gets `IDENTITY_MISMATCH`. Both errors use
+`FAILED_PRECONDITION`. The client checks the v2 call identity on each
+success and rejection, finishes V5 and replays V4 on the same connection.
+A can still return its original page over HTTP.
+
+This checks concurrent outstanding calls on one host. A opens via HTTP.
+B opens both versions on a separate direct gRPC channel. Server execution
+order, automatic forwarding and session migration are outside this regression.
+
 To reproduce the two-process rolling-removal check on Linux, run this command
 twice. Each invocation starts new gateways and backend state.
 
