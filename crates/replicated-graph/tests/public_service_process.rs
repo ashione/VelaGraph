@@ -15,6 +15,9 @@ mod source_progress;
 #[path = "public_service_process/graph_page_isolation.rs"]
 mod graph_page_isolation;
 
+#[path = "public_service_process/replacement_ack.rs"]
+mod replacement_ack;
+
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
 
