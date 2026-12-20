@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      participant_poll:
+        description: Verify a participant poll spanning a cross-shard commit on main
+        type: boolean
+        default: false
       verify_fixture:
         description: Verify V8 inventories and labeled paths in the held-reply election on main
         type: boolean
@@ -23,7 +27,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.bounded_writes && '-bounded-writes' || '' }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}${{ inputs.verify_fixture && '-verify-fixture' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.bounded_writes && '-bounded-writes' || '' }}${{ inputs.overlap_variants && '-overlap-variants' || '' }}${{ inputs.verify_fixture && '-verify-fixture' || '' }}${{ inputs.participant_poll && '-participant-poll' || '' }}
   cancel-in-progress: true
 
 env:
@@ -160,6 +164,24 @@ jobs:
           VELAGRAPH_REMOTE_DIAGNOSTICS: "1"
           VELAGRAPH_REMOTE_EVIDENCE_DIR: ${{ github.workspace }}/remote-process-evidence
         run: cargo test --locked
+
+      # Keep the one-second poll constraint out of unrelated PRs.
+      - name: Verify participant poll spanning a cross-shard commit
+        if: >-
+          github.repository == 'ashione/VelaGraph' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.participant_poll && github.ref == 'refs/heads/main') ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.number == 544))
+        shell: bash
+        run: |
+          set -euo pipefail
+          case_name=restore_admission::expiry::a_later_barrier_cannot_upgrade_the_local_sample
+          log=remote-process-evidence/participant-poll.log
+          cargo test --locked -p replicated-graph --test public_service_process \
+            "$case_name" -- --ignored --exact --show-output --color never 2>&1 | tee "$log"
+          grep -Fxq "test $case_name ... ok" "$log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
 
       - name: Verify explicit trusted-network HTTP listener
         run: cargo test --locked -p replicated-graph --test http_job_process http_jobs_explicit_trusted_network_independent_process -- --ignored --exact

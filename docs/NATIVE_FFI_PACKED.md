@@ -73,6 +73,22 @@ Existing row/work/output/aggregate-wire/handle limits still apply. The packing
 size is admitted before allocation; cancellation and allocation errors release
 all pending output reservations. Existing JSON calls retain their JSON schema.
 
+### Vertex property projection
+
+Only `VG_VERTEX_PROPERTIES` (13) assigns this meaning to the metadata section.
+The present flag is set. One little-endian 64-bit mask per requested ID marks
+the keys present at that position. Bit zero corresponds to the first key.
+One result descriptor per input ID addresses either zero rows and a zero mask
+(absent vertex) or a vertex row with the requested ID followed by one scalar
+row (tags 3–7) for each set bit, from low to high. An explicit null sets a bit.
+The mask must have no bits outside the requested width. Consumers must verify
+the version, counts, masks, IDs and tags before accepting any result.
+
+For two IDs and keys `["n", "absent", "z"]`, if only the first vertex exists
+and holds `n = -1` and `z = null`, the descriptors are `[0,3]` and `[3,0]`.
+The 184-byte frame ends with masks `5` and `0`. See the
+[ABI test](../crates/velagraph-ffi/src/tests/vertex_properties.rs).
+
 ## Validation
 
 Compare JSON and packed results for all row/value kinds, empty results, duplicate

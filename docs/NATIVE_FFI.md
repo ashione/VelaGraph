@@ -100,6 +100,52 @@ if err != nil { return err }
 id, err := row.ID() // owned scalar; no full-buffer/row-payload copy
 ```
 
+## Reusing queries across IDs in Go
+
+Use `native.PrepareIDBatch` when every input ID needs the same queries and
+callers must distinguish a missing value from a missing result slot. Prepare
+once and pass the current store, IDs and read options on each call.
+
+```go
+plans, err := native.PrepareIDBatch(ctx, []string{
+    "g.V(1).values('name')",
+    "g.V(1).values('price')",
+})
+if err != nil { return err }
+defer plans.Close()
+
+result, err := plans.Query(ctx, store, []uint64{7, 4, 7}, native.QueryOptions{})
+if err != nil { return err }
+// Six results. Slot 3 holds the price rows for ID 4.
+fmt.Println(result.Results[3].Rows)
+```
+
+Each text uses the existing `BindStartIDs` parameter. The supplied ID replaces
+the entire start list, preserving the V/E kind. Slot `i * len(texts) + j` belongs
+to ID position `i` and text position `j`. Repeated IDs keep their slots. For
+`values`, an absent property yields zero rows and an explicit null yields one
+null row. Each slot can also hold multiple rows under normal traversal semantics.
+
+One call executes one native batch. Both lists must be nonempty and the product
+must fit `native.MaxQueries` (64). Exceeding a caller limit or failing a binding
+rejects the whole call. The helper never paginates. Separate calls take separate
+read views. For temporal reads pass `Version` and `ValidTimeMicros` explicitly
+to repeat a fixed read on the same dataset.
+
+The group owns one prepared handle per text and releases earlier handles if a
+later preparation fails. It retains no results. Copies share one owner. Closing
+any copy waits for active native reads and retires the plans. The store remains
+caller-owned. For packed access use `plans.QueryView` and close the returned
+view separately. For individual predicate bindings use `Prepare` directly.
+
+Run the generated temporal comparison from `sdk/go` with native linkage set up
+as above. The benchmark reports warm queries with owned results. Text creation
+and plan preparation are outside the timer.
+
+```sh
+go test -tags velagraph_native -run '^$' -bench '^BenchmarkPreparedIDBatch$' -benchmem -count=5 ./native
+```
+
 ## Backend contracts
 
 | Capability | Memory (`cow` or `locked`) | Temporal RocksDB |
@@ -135,6 +181,11 @@ An unsupported ABI returns `UNSUPPORTED` without touching the output layout.
 | `CHECKPOINT=5` | Memory store | `{"path":"..."}` | No result buffer |
 | `PREPARE=6` | 0 | `text`; optional `bind_start_ids`, `value_steps` | `value`: plan handle |
 | `QUERY_PACKED=7` | Store | Same request as query batch | `value`: read version; `buffer`: packed result |
+| `VERTEX_PROPERTIES=13` | Temporal store | `ids`, `keys`, `valid_time_micros`, optional `version` and `limits` | Read version and [packed result with presence masks](NATIVE_FFI_PACKED.md#vertex-property-projection) |
+
+See [temporal vertex properties](TEMPORAL_VERTEX_PROPERTIES.md) for the
+`vertex_properties` capability, 128 KiB input cap and per-cell accounting.
+Operations 8–12 use [ordered projection handles](#ordered-projection-handles).
 
 Input objects reject unknown fields. JSON numbers preserve `uint64` IDs and `int64`
 properties; clients must not route integers through floating-point decoders.

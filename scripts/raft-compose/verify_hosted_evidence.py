@@ -402,7 +402,7 @@ def verify(root, revision, *, allow_legacy_overlap=False, tree=None, actions_run
     result, run = load(fixed), load(held)
     require(result["revision"] == revision and re.fullmatch("[0-9a-f]{40}", revision), "wrong checkout revision")
     if allow_legacy_overlap:
-        require(all(v is None for v in (tree, actions_run, member_sha, gateway_sha)) and "revision" not in run
+        require(all(v is None for v in (tree, actions_run, member_sha, gateway_sha, image_id)) and "revision" not in run
                 and not any(k in r for r in (result, run) for k in ("tree", "run_id", "attempt")),
                 "legacy inspection applies only to pre-revision overlap records")
     else:
@@ -473,6 +473,7 @@ def main():
     parser.add_argument("--actions-run", nargs=2, metavar=("RUN_ID", "ATTEMPT"))
     parser.add_argument("--member-sha256", help="digest of the fixture executable selected by Cargo")
     parser.add_argument("--gateway-sha256", help="digest of the graph-service executable")
+    parser.add_argument("--image-id", help="independent Docker image ID expected in both Compose reports")
     parser.add_argument("--require-fixture", action="store_true",
                         help="require same-election V8 inventories and label paths in the overlap")
     parser.add_argument("--require-network-cut", action="store_true",
@@ -485,10 +486,13 @@ def main():
             raise ValueError("network cut requires strict build provenance")
         summary = verify(args.root, args.revision, allow_legacy_overlap=args.allow_legacy_overlap,
                          tree=args.tree, actions_run=args.actions_run, member_sha=args.member_sha256,
-                         gateway_sha=args.gateway_sha256, require_fixture=args.require_fixture)
+                         gateway_sha=args.gateway_sha256, image_id=args.image_id,
+                         require_fixture=args.require_fixture)
         if args.require_network_cut:
             summary["network_cut"] = network_cut(args.root, args.revision, args.tree, args.actions_run,
                                                  args.member_sha256, args.gateway_sha256)
+        if args.image_id is not None:
+            summary["verified_image_id"] = args.image_id
         print(json.dumps(summary))
     except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, OverflowError) as exc:
         parser.exit(1, f"Invalid Compose evidence: {exc}\n")
