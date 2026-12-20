@@ -115,3 +115,27 @@ test sources:
 - `crates/replicated-graph/src/managed_edge_replace_tests.rs`
 - `crates/replicated-graph/src/managed_gateway_replace_tests.rs`
 - `crates/replicated-graph/tests/support/managed_process_edge_replace.rs`
+
+## Public retry after a later deletion
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  replacement_ack::lost_replace_and_delete_replies_preserve_history -- --exact --nocapture
+```
+
+Two gateways share three local managed node processes. A one-shot adapter
+withholds the complete successful HTTP response on each of two separate
+writes. The peer opens the latest fixed view over public gRPC before asking
+for each decision. The caller uses the original command and external ID for
+Status and replay.
+
+- V4 has parallel edges 7:10 and 7:11 from vertex 7:1 to 8:1.
+- V5 replaces 7:10 with 8:10 in the opposite direction with a new weight.
+- V6 deletes 8:10 and retains 7:11. Replaying the V5 replacement must
+  still return its own transaction and ordinal. Check V6 before replaying
+  the delete so that a second delete cannot conceal a resurrected edge.
+
+The test checks both directions, properties and retained sessions. Reusing
+the first ID with a different weight or the second with the still-live edge
+must fail on both HTTP Status and Submit. These are separate decisions.
+The fixture has no dataset cursor, mixed mutation list or vertex deletion.
