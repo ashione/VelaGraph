@@ -15,6 +15,9 @@ mod source_progress;
 #[path = "public_service_process/graph_page_isolation.rs"]
 mod graph_page_isolation;
 
+#[path = "public_service_process/replacement_ack.rs"]
+mod replacement_ack;
+
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
 
@@ -1172,6 +1175,27 @@ async fn live_uncertified_graph_cannot_serve_a_newer_version() -> anyhow::Result
     Ok(())
 }
 
+fn call_identity(nonce: u8) -> pb::CallIdentity {
+    pb::CallIdentity {
+        request_id: vec![nonce; 16],
+        binding: Some(pb::Binding {
+            authority_shard: 9,
+            authority_mode: vec![9; 16],
+            coordinator_shard: 9,
+            coordinator_epoch: 1,
+            members: [7, 8]
+                .map(|shard| pb::BindingMember {
+                    shard,
+                    epoch: 1,
+                    mode: vec![shard as u8; 16],
+                })
+                .to_vec(),
+            capacity_profile: pb::CapacityProfile::LegacyCountV1 as i32,
+            mapping: pb::Mapping::PartitionEqualsShardV1 as i32,
+        }),
+    }
+}
+
 /// The control listener being alive is insufficient: acquisition also needs
 /// every separately configured graph-query listener and its retained proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1224,24 +1248,7 @@ async fn fixed_readiness_observes_graph_listener_failure() -> anyhow::Result<()>
         assert_eq!(status, 400, "non-object readiness body {invalid}: {body}");
     }
 
-    let expected_identity = pb::CallIdentity {
-        request_id: vec![42; 16],
-        binding: Some(pb::Binding {
-            authority_shard: 9,
-            authority_mode: vec![9; 16],
-            coordinator_shard: 9,
-            coordinator_epoch: 1,
-            members: [7, 8]
-                .map(|shard| pb::BindingMember {
-                    shard,
-                    epoch: 1,
-                    mode: vec![shard as u8; 16],
-                })
-                .to_vec(),
-            capacity_profile: pb::CapacityProfile::LegacyCountV1 as i32,
-            mapping: pb::Mapping::PartitionEqualsShardV1 as i32,
-        }),
-    };
+    let expected_identity = call_identity(42);
     let identified = pb::ReadinessRequest {
         context: Some(pb::Context {
             version: 2,
