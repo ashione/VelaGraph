@@ -91,6 +91,39 @@ admitted ID returns its original decision. An explicit retry of the independent
 create commits at V=2. The conflicting create fails validation. This same-build
 comparison checks admission and recovery behavior under the existing submit mutex.
 
+## Fixed reads while a decided write holds Submit (#127, #223)
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  -- --exact submit_queue::read_progress::retained_and_fresh_reads_during_decision_wait --nocapture
+```
+
+One Rust gRPC GatewayClient and its clones issue the original Submit, Status,
+fixed opens and traversals against one gateway. Three local RocksDB processes
+own the coordinator and two single-voter shards. Two test relays defer actual
+successful replies in this order.
+
+1. Hold the coordinator Commit for a shard 7 patch at ordinal 3. Status must
+   report the matching transaction as committed with visibility still false.
+   Open and check V2 as a control with only this reply held.
+2. Hold shard 7's V2 snapshot reply to a new fixed open. A separate warmed
+   client submits a shard 8 patch with a 500 ms budget. It must return Unknown,
+   with only Queue recorded and its ID still absent. This client isolates
+   deadline-driven connection closure. Both partitions remain queryable
+   through the previously captured V2 while the two replies are held.
+3. Release the snapshot first. Verify the entire new V2 result and reject a
+   fresh V3 open before releasing Commit. The original call then returns
+   visible V3. Explicitly resubmit the absent ID for V4 and replay the original
+   ID. Check the exact V3, latest V4 and both retained V2 views.
+
+Compare V2 opens before either hold, under Commit alone and with both holds.
+Client timing surrounds the calls inside their tasks. The retained interval
+includes two traversals, local checks and logging. Queue uses the
+server report. Decision includes the Commit hold, which itself encloses the
+snapshot hold and the waiter's deadline. These injected intervals overlap.
+They demonstrate which operations can progress under controlled blocking.
+They cannot quantify ordinary latency, storage cost or a speedup.
+
 ## Correlating participant PrepareRetained with durable writes
 
 An operator-owned test can start a durable node with

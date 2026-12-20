@@ -150,6 +150,27 @@ node 2. With the proof endpoint stopped, a new V1 open fails while the
 captured V1 remains readable. This covers selection after removal only.
 It does not exercise re-admission, automatic discovery or multiple hosts.
 
+To check explicit readmission on the original disk, run
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  -- --exact typed_membership::voter_return::returning_voter_recovers_an_absent_write_identity --nocapture
+```
+
+Three local graph-node processes start as voters. A follower stops at V1.
+After removing it, the remaining pair commits V2. The test checks the offline
+disk before adding the same ID and address as a learner and restarting it.
+Local V2 metadata and a rejected fresh snapshot open show that catch-up alone
+does not grant leadership.
+
+A second explicit membership change makes the returning member the sole voter
+so it must answer the retry itself. The test checks both membership changes
+on disk. The same prepared write appears twice in the Raft log but the graph
+stays at V2. One new write advances to V3 while the original leader still
+serves the held V1 page. This exercises direct shard clients on one host.
+The final singleton has no redundancy. Managed gateway routing and automatic
+readmission are outside this test.
+
 To interrupt the v1 change after the joint configuration is committed, run:
 
 ```sh
