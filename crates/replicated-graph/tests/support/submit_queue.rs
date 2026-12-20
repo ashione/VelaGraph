@@ -283,3 +283,6 @@ async fn scenario() -> anyhow::Result<()> {
     proxy.abort();
     Ok(())
 }
+
+#[path = "submit_completed.rs"]
+mod completed;

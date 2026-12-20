@@ -4,7 +4,7 @@ use replicated_graph::managed_submission_timing::{Completion, Phase};
 use serde_json::json;
 use std::time::Instant;
 
-async fn member(shard: u64) -> anyhow::Result<Process> {
+pub(super) async fn member(shard: u64) -> anyhow::Result<Process> {
     let dir = FixtureDirectory::temporary()?;
     fs::write(dir.path().join("managed-grpc.request"), [])?;
     Process::configured(
