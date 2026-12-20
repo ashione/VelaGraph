@@ -9,6 +9,8 @@ use velagraph::{GraphEngine, Vertex};
 
 #[path = "voter_gap.rs"]
 mod voter_gap;
+#[path = "voter_return.rs"]
+mod voter_return;
 
 async fn change_once(address: SocketAddr, request: ControlRequest) -> anyhow::Result<u64> {
     match send_control(&address.to_string(), request).await? {
@@ -418,28 +420,46 @@ async fn adding_required_voter_keeps_leader_and_pinned_graph() -> anyhow::Result
 // Control samples the applied position and the Raft metrics separately.
 async fn wait_for_peer_role(
     peer: SocketAddr,
+    id: u64,
+    leader: u64,
     index: u64,
     term: u64,
     role: openraft::ServerState,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<d2_raft::tcp::RaftObservation> {
     timeout(BUDGET, async {
         loop {
             let status = control_status(peer).await?;
-            ensure!(status.id == 2 && status.applied <= index, "{status:?}");
+            ensure!(status.id == id && status.applied <= index, "{status:?}");
             let observed = status.raft.context("peer observation")?;
             if status.applied == index
                 && observed.role == role
-                && status.leader == Some(1)
+                && status.leader == Some(leader)
                 && observed.term == term
             {
                 eprintln!("caught up: {status:?}");
-                return anyhow::Ok(());
+                return anyhow::Ok(observed);
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .context("waiting for expansion peer role and applied index")?
+    .context("waiting for peer role and applied index")?
+}
+
+async fn connect_activated(
+    address: SocketAddr,
+    identity: RemoteIdentity,
+) -> anyhow::Result<Client> {
+    Ok(timeout(BUDGET, async {
+        loop {
+            match Client::connect(address, identity, BUDGET).await {
+                Ok(client) => return Ok(client),
+                Err(RemoteError::Unavailable) => sleep(Duration::from_millis(20)).await,
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??)
 }
 
 async fn expansion() -> anyhow::Result<()> {
@@ -503,22 +523,21 @@ async fn expansion() -> anyhow::Result<()> {
         },
     )
     .await?;
-    wait_for_peer_role(peer, add, initial.term, openraft::ServerState::Learner).await?;
+    wait_for_peer_role(
+        peer,
+        2,
+        1,
+        add,
+        initial.term,
+        openraft::ServerState::Learner,
+    )
+    .await?;
     // The graph listener starts after local shard activation.
     let identity = RemoteIdentity {
         group: GROUP,
         node: 2,
     };
-    let mut local = timeout(BUDGET, async {
-        loop {
-            match Client::connect(addresses[7], identity, BUDGET).await {
-                Ok(client) => return Ok(client),
-                Err(RemoteError::Unavailable) => sleep(Duration::from_millis(20)).await,
-                Err(error) => return Err(error),
-            }
-        }
-    })
-    .await??;
+    let mut local = connect_activated(addresses[7], identity).await?;
     assert_eq!(local.metadata(SHARD).await?, (SHARD, 3, 1));
     let voters = BTreeSet::from([1, 2]);
     let stable = change_once(
@@ -528,7 +547,15 @@ async fn expansion() -> anyhow::Result<()> {
         },
     )
     .await?;
-    wait_for_peer_role(peer, stable, initial.term, openraft::ServerState::Follower).await?;
+    wait_for_peer_role(
+        peer,
+        2,
+        1,
+        stable,
+        initial.term,
+        openraft::ServerState::Follower,
+    )
+    .await?;
     let retry = request.request_id();
     run_blocking(move || -> velagraph::Result<()> {
         graph.records().commit_prepared(&request)?;

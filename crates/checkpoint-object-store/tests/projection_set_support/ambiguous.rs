@@ -35,6 +35,21 @@ impl Observer {
         }
     }
 
+    pub(super) fn record_only(key: Key) -> Self {
+        Self::new(key, Fault::None)
+    }
+
+    pub(super) fn assert_existing_puts(&self, expected: &[(&Key, &[u8])]) {
+        let evidence = self.evidence.lock().unwrap();
+        assert_eq!(evidence.attempts.len(), expected.len());
+        for (key, bytes) in expected {
+            let (digest, outcome) = &evidence.attempts[&key.to_string()];
+            assert_eq!(digest, &sha(bytes));
+            assert!(matches!(*outcome, "already_exists" | "precondition"));
+        }
+        eprintln!("existing PUTs {:?}", evidence.attempts);
+    }
+
     pub(super) fn after_put(
         &self,
         key: &Key,
@@ -116,7 +131,7 @@ fn take_evidence(backend: &ObservedStore<PrefixStore<AmazonS3>>) -> Evidence {
     )
 }
 
-fn checked_restore(dir: &Path, scale: u64, suffix: u64, batch: usize) {
+pub(super) fn checked_restore(dir: &Path, scale: u64, suffix: u64, batch: usize) {
     let (_, replicas) = recover(dir, suffix, batch);
     check_rows(&replicas, scale, suffix);
     let positions: Vec<_> = replicas

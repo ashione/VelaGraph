@@ -985,6 +985,7 @@ mod tests {
 }
 
 mod query;
+pub use query::VertexPropertyRow;
 
 /// Temporal records inside the existing D1/managed state-machine database.
 pub mod managed;

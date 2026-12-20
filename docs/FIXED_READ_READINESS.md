@@ -131,6 +131,31 @@ replies restores complete V5 results on the same gateway. The original
 session retains its local and cross-shard paths throughout the test.
 This regression changes neither polling nor routing.
 
+### A write between the two participant replies
+
+Run this opt-in process test on one host. A cross-shard write must fit
+inside the existing one-second observation budget. An expired or incomplete
+poll fails this test.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  restore_admission::expiry::a_later_barrier_cannot_upgrade_the_local_sample \
+  -- --ignored --exact --nocapture
+```
+
+A dedicated observer proxy holds shard 8's local V4 reply while a public
+HTTP write commits the cross-shard edge at V5. The same poll then receives
+a real V5 Visibility reply from the same leader term and incarnation.
+The local sample still limits eligibility to V4. Before the next poll,
+an independent HTTP query already returns both V5 paths. A fresh poll
+then qualifies for V5.
+
+The gateway gets no operator sample. Withholding the shard 8 snapshot
+still fails a new gRPC V5 open. Once captures are available, HTTP and
+gRPC return both V5 paths in order. The original V4 session still returns
+only the local path. This uses a coordinator and two single-voter data
+groups on loopback and makes no change to routing or polling.
+
 ### Same-address participant restart while replay is behind
 
 On Linux, run the single-host process regression with
@@ -147,14 +172,20 @@ opens its original RocksDB directory at the same control and graph addresses,
 and obtains a new leader observation. Each group has one voter.
 
 Only the operator's classification clock is frozen after the first poll.
-The old V3 observation still qualifies against its original generation.
-Supplying the newly observed term and incarnation disqualifies that same
-sample. The replacement qualifies for V3 but lacks V5. Callers must supply
-the current generation to detect the mismatch. The gateway receives no
-operator sample and uses its own live checks.
+The old V3 sample remains a candidate when the caller supplies the old
+generation or leaves the expected generation unspecified. Supplying the
+replacement's term and incarnation disqualifies it. The gateway receives
+no operator sample and uses its own live checks.
 
-The proxy verifies the replacement's actual V3 Visibility reply to the
-gateway. New HTTP and gRPC V5 opens fail even though shard 7 already has a
+Before allowing replay, the proxy checks the new leader's term, incarnation
+and prefix on the gateway's first Visibility response from shard 8, then
+discards it. A new gRPC fixed V3 open returns UNAVAILABLE / OUTCOME_UNKNOWN
+without a session. The original session still returns the path through edge
+11 to vertex 8:3. Delivering a fresh reply for the same open allows a new
+session to capture shard 8 at V3 and return the same path. The gateway and
+the participant's applied version stay unchanged across this comparison.
+
+New HTTP and gRPC V5 opens still fail even though shard 7 already has a
 local path. Releasing replay and resubmitting the original V5 command with
 its original ID makes both paths and shard 8's new vertex readable. The
 gateway retains its original V3 session throughout. The test leaves real
@@ -248,3 +279,46 @@ Both policies had 440 failed opens across ten recoveries. Primary-first saved
 450 probe RPCs during recovery. The two recovery medians were within 0.4 ms
 of each other in these loopback runs. Cached background observations and
 multi-host recovery timing remain separate experiments.
+
+### Paired reads with independent durable processes
+
+This opt-in Linux regression runs the same V2 oracle and request budgets against
+five local RocksDB processes (coordinator, three voters on 7 and one on 8).
+Four test gateways use public gRPC clients. Before the fault, each possible
+successor is the sole alternate for one primary-first and one probe-first arm.
+All four run concurrently. The controller kills the current leader once and
+independently checks advancing quorum records in a higher term. It never
+updates the clients. Only the pair configured for the elected voter should
+recover. The other pair must remain unsuccessful through the ten-second bound.
+A subsequent loss of quorum must reject all fresh opens while the pinned
+session and the independent nonempty shard 8 snapshot remain readable.
+The test checks the failed captures, actual non-probe dispatches to the
+elected alternate, loss of its voter proof and the coordinator's V2 prefix.
+
+Run from the repository root in Bash with Python 3 and the normal Rust test
+prerequisites. Use fresh processes for each invocation.
+
+```bash
+set -eo pipefail
+export CARGO_BUILD_JOBS=1
+member=$(cargo test --locked -p replicated-graph --test managed_process --no-run --message-format=json |
+  python3 -c 'import sys,json
+path, = [x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"] == "managed_process"]
+print(path)')
+for first in 0 1 1 0; do
+  VELAGRAPH_TEST_MEMBER="$member" VELAGRAPH_TEST_HINT_FIRST=$first \
+    cargo test --locked -p replicated-graph --lib managed_gateway::tests::read_selection::process::paired_durable_leader_loss -- --ignored --exact --nocapture --test-threads=1
+done
+```
+
+The shared clock starts just before requesting SIGKILL. `stop_ack_us` includes
+the control pipe and wait for exit. Both reads must match before `complete_us`
+stops. Count every failed invocation and keep `unrecovered=true` samples separate
+from successful latency samples. `failed_opens` counts client-observed
+`Error::Unknown`, which can include transport failures. The alternate's
+managed listener opens only after it has led the group.
+An unfinished open at cutoff is reported as `in_flight=1` and excluded from
+dispatch totals. `probes` counts Visibility dispatches on completed requests,
+including failed transports. No background refresh runs. The opt-in switch
+belongs to the test build's explicit alternate path. This does not evaluate
+the CLI voter-proof fallback, production polling or multi-host performance.

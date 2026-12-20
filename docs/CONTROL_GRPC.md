@@ -150,6 +150,27 @@ node 2. With the proof endpoint stopped, a new V1 open fails while the
 captured V1 remains readable. This covers selection after removal only.
 It does not exercise re-admission, automatic discovery or multiple hosts.
 
+To check explicit readmission on the original disk, run
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  -- --exact typed_membership::voter_return::returning_voter_recovers_an_absent_write_identity --nocapture
+```
+
+Three local graph-node processes start as voters. A follower stops at V1.
+After removing it, the remaining pair commits V2. The test checks the offline
+disk before adding the same ID and address as a learner and restarting it.
+Local V2 metadata and a rejected fresh snapshot open show that catch-up alone
+does not grant leadership.
+
+A second explicit membership change makes the returning member the sole voter
+so it must answer the retry itself. The test checks both membership changes
+on disk. The same prepared write appears twice in the Raft log but the graph
+stays at V2. One new write advances to V3 while the original leader still
+serves the held V1 page. This exercises direct shard clients on one host.
+The final singleton has no redundancy. Managed gateway routing and automatic
+readmission are outside this test.
+
 To interrupt the v1 change after the joint configuration is committed, run:
 
 ```sh
@@ -169,6 +190,38 @@ The test also opens V1 on the outgoing leader before the cut, then uses the
 same client to attempt a fresh open after both surviving nodes apply the
 final membership. The old address is down and this open is unavailable.
 The verified V1 view on the successor is newly captured there.
+
+### Only the new side has a majority on the successor (Unix)
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::joint_interruption::joint_quorum::new_majority_alone_cannot_commit_joint_writes \
+  -- --exact --nocapture
+```
+
+Four local voters remove their leader. The same relays isolate its stable
+proposal. After that process exits, three survivors elect a leader under
+the joint configuration. Before explicitly finishing the change, stop a
+follower. Two voters now form a majority of the proposed three but lack
+the third vote required by the original four. A new V1 snapshot opens
+before this loss. Its pages still work during the gap, while a fresh open
+fails. The storage adapter reports `Timeout` with the original write ID.
+That result leaves the outcome unresolved.
+
+While the write is outstanding, the surviving follower answers a heartbeat
+that references the proposed entry and still advertises the preceding
+commit index. Both live logs advance. The test then stops the witness
+to inspect its closed RocksDB stores. The write is present beyond the
+commit and application markers and the applied membership is still joint.
+Reopening the two followers on their own disks restores both majorities.
+V2 must be complete **before** replaying the write. The retry adds a log
+entry with the same payload and leaves V2 unchanged. Explicit typed v1
+completion installs the three voters. All three disks and the retained
+V1 page are checked.
+
+This isolates the interval before the successor proposes stable membership.
+It does not cover a leader already replicating the final configuration,
+the opposite majority split, mixed binaries or separate hosts.
 
 ### Mixed-build joint interruption on Unix
 

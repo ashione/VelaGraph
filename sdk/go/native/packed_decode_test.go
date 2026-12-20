@@ -150,3 +150,41 @@ func TestPackedRejectsAliasedPayloadExpansion(t *testing.T) {
 		t.Fatal("overlapping payloads accepted")
 	}
 }
+
+func TestVertexPropertiesPackedContract(t *testing.T) {
+	// ID 7, one missing key followed by explicit null, mask 0b10.
+	frame := make([]byte, 136)
+	copy(frame, "VGQR0001")
+	for at, n := range map[int]uint64{8: 2, 16: 1, 24: 2, 32: 128, 40: 8, 48: 1, 56: 136, 72: 2, 80: 1, 88: 7, 104: 6, 128: 2} {
+		binary.LittleEndian.PutUint64(frame[at:], n)
+	}
+	check := func(data []byte) (VertexPropertyBatch, error) {
+		v, err := newBatchView(data, nil)
+		if err != nil {
+			t.Fatal("invalid common frame", err)
+		}
+		defer v.Close()
+		version := uint64(2)
+		return v.vertexProperties([]uint64{7}, 2, &version)
+	}
+	got, err := check(frame)
+	if err != nil || len(got.Rows) != 1 || len(got.Rows[0].Values) != 2 || got.Rows[0].Values[0] != nil ||
+		got.Rows[0].Values[1] == nil || *got.Rows[0].Values[1] != Null() {
+		t.Fatal(got, err)
+	}
+	for _, tc := range []struct {
+		at   int
+		word uint64
+	}{
+		{8, 3}, {80, 2}, {88, 8}, {104, 1}, {128, 0}, {128, 3}, {128, 4},
+	} {
+		bad := append([]byte(nil), frame...)
+		binary.LittleEndian.PutUint64(bad[tc.at:], tc.word)
+		if _, err := check(bad); err == nil {
+			t.Fatalf("accepted offset %d = %d", tc.at, tc.word)
+		}
+	}
+	if _, err := check(packedFixture()); err == nil {
+		t.Fatal("accepted ordinary query frame")
+	}
+}

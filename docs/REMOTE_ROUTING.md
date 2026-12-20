@@ -124,6 +124,19 @@ separately exercises an original-ID write retry after a lost reply and rejects
 an old snapshot cursor on the replacement leader. Physical-host failover
 qualification is tracked in [#397](https://github.com/ashione/VelaGraph/issues/397).
 
+The [metadata failover regression](../crates/replicated-graph/tests/remote_routing/metadata_failover.rs)
+uses six local processes with fixed membership. Only the catalog administrator
+is explicitly redirected to commit a prepared registration on the new leader.
+The original Rust `GraphDirectory` resolves the previously absent partition
+through the same configured replicas. Both partitions share one data shard.
+With one metadata vote left, a cached placement authorizes neither a fresh
+read nor a prepared write. Direct data reads and the retained view still work.
+This exercises catalog refresh without moving a shard or adding a replica.
+
+```sh
+cargo test --locked -p replicated-graph --test remote_routing -- --exact metadata_failover::directory_discovers_registration_after_metadata_leader_loss --nocapture
+```
+
 ## RPC-only default storage chain
 
 `RemoteStorageNode::new_identified` uses typed probe/metadata/write and paged

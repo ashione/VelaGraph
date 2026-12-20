@@ -164,6 +164,27 @@ cargo test --locked -p replicated-graph --test public_service_process \
   -- --exact --nocapture
 ```
 
+The cold-cohort case stops the gateway, coordinator and both participants
+during that same V3/V2 gap. All four exit before any restart. Each single-voter
+node reopens its original Raft and state databases without bootstrapping.
+The driver configures the replacement gateway with the new loopback endpoints
+and the same two sealed checkpoints. It blocks shard 8 consumption again
+before starting the gateway.
+
+Before any resubmission the public status must return the original committed
+transaction with visibility still unconfirmed. A fresh V2 session reads G3,
+while V3 and both batch targets remain unavailable. A blocked retry preserves
+that result. After catch-up an exact duplicate leaves both prefixes at V3.
+G4 reports graph V3 only for a covered source floor, and the V2 session opened
+after restart still reads G3. This checks process loss on one host. It does
+not exercise power failure, automatic endpoint discovery or session migration.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  publication_guard::visibility::cold_cohort_preserves_the_unpublished_release \
+  -- --exact --nocapture
+```
+
 ## Process acceptance scope
 
 `public_service_process` starts three independent durable managed node processes

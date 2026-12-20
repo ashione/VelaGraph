@@ -1,5 +1,7 @@
 import copy
 import json
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -121,6 +123,28 @@ class HostedEvidenceTests(unittest.TestCase):
                 check([wrong, wrong.copy()])
         with self.assertRaises(ValueError):
             check([a, dict(a, attempt="2")])
+
+    def test_cli_rejects_matching_images_that_disagree_with_the_operator(self):
+        rev, tree, member, gateway = "a"*40, "b"*40, "c"*64, "d"*64
+        build = dict(revision=rev, tree=tree, run_id="12", attempt="1", member_sha256=member,
+                     gateway_sha256=gateway, environment="single-host Docker Compose")
+        wrong = "sha256:" + "e"*64
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for start, path, image, roster in (
+                (1, "velagraph-fixed-compose-test/result.json", "image", "containers"),
+                (6, "fixed-overlap-test/overlap.json", "image_id", "members"),
+            ):
+                ids = {name: f"{i:064x}" for i, (name, _, _) in enumerate(f.MEMBERS, start)}
+                (root / path).parent.mkdir()
+                (root / path).write_text(json.dumps({**build, image: wrong, roster: ids}))
+            proc = subprocess.run(
+                [sys.executable, "-B", audit.__file__, str(root), "--revision", rev, "--tree", tree,
+                 "--actions-run", "12", "1", "--member-sha256", member, "--gateway-sha256", gateway,
+                 "--image-id", "sha256:" + "f"*64], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("unexpected default runtime image", proc.stderr)
 
     def test_network_cut_requires_one_report_from_this_job(self):
         rev, tree, member, gateway = "a"*40, "b"*40, "c"*64, "d"*64
