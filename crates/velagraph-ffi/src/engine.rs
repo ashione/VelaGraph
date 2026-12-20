@@ -56,6 +56,7 @@ const TEMPORAL_CAPS: &[&str] = &[
     "wal_synced_batches",
     "reopen",
     "historical_vt",
+    "vertex_properties",
     "prepared_queries",
     "controlled_batch_queries",
     "interval_absence_no_cascade",
@@ -222,6 +223,57 @@ impl Engine {
                 Ok(g.commit_with_control(q.expected_version, &mutations, c)?)
             }
         }
+    }
+    pub fn vertex_properties(
+        &self,
+        q: wire::VertexProperties,
+        c: &ExecutionControl,
+        out: Output,
+    ) -> Result<(u64, u64)> {
+        let Self::Temporal(store) = self else {
+            return Err(status::unsupported(
+                "vertex properties require a temporal store",
+            ));
+        };
+        if q.keys.len() > u64::BITS as usize {
+            return Err(status::limit("too many property keys"));
+        }
+        c.check()?;
+        let view = store.view(q.version, q.valid_time_micros)?;
+        let keys: Vec<_> = q.keys.iter().map(String::as_str).collect();
+        let projection = view.project_vertex_properties(
+            &q.ids,
+            &keys,
+            c,
+            q.limits.unwrap_or_default().kernel(),
+        )?;
+        // One VGQR0001 result per ID. A vertex row distinguishes an existing
+        // vertex with no matching properties from an absent vertex. Each mask
+        // identifies the scalar rows that follow, including explicit nulls.
+        let mut masks = Vec::with_capacity(projection.len() * 8);
+        let mut results = Vec::with_capacity(projection.len());
+        for row in projection {
+            c.check()?;
+            let mut mask = 0u64;
+            let mut rows = Vec::new();
+            if let Some(values) = row.values {
+                rows.reserve_exact(1 + values.len());
+                rows.push(velagraph::GremlinRow::Vertex(row.id));
+                for (i, value) in values.into_iter().enumerate() {
+                    if let Some(v) = value {
+                        mask |= 1u64 << i;
+                        rows.push(velagraph::GremlinRow::Value(v));
+                    }
+                }
+            }
+            masks.extend_from_slice(&mask.to_le_bytes());
+            results.push(velagraph::GremlinResult { rows });
+        }
+        let version = view.version();
+        Ok((
+            version,
+            out.encode_packed(version, Some(&masks), &results, c)?,
+        ))
     }
     pub fn query(
         &self,

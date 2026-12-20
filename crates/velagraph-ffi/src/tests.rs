@@ -1,4 +1,5 @@
 mod projection_checkpoint;
+mod vertex_properties;
 
 use super::*;
 use serde_json::{json, Value};

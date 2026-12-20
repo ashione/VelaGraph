@@ -321,7 +321,50 @@ func (s *Store) QueryView(ctx context.Context, queries []Query, o QueryOptions) 
 		Time    *int64       `json:"valid_time_micros,omitempty"`
 		Limits  *QueryLimits `json:"limits,omitempty"`
 	}{qs, o.Version, o.ValidTimeMicros, o.Limits}
-	version, buffer, e := invokeRaw(ctx, opQueryPacked, id, request, o.Timeout, o.MaxOutputBytes)
+	return invokePacked(ctx, opQueryPacked, id, request, o)
+}
+
+// ProjectVertexProperties reads a rectangular set of properties in one temporal
+// view. IDs and keys are positional and may repeat. Each list must have 1..64
+// entries. ValidTimeMicros is required. The returned values are owned by Go.
+func (s *Store) ProjectVertexProperties(ctx context.Context, ids []uint64, keys []string, o QueryOptions) (VertexPropertyBatch, error) {
+	id, err := s.handle()
+	if err != nil {
+		return VertexPropertyBatch{}, err
+	}
+	if o.ValidTimeMicros == nil {
+		return VertexPropertyBatch{}, &Error{Code: CodeInvalidArgument, Message: "temporal projection requires valid time"}
+	}
+	if len(ids) == 0 || len(ids) > MaxQueries || len(keys) == 0 || len(keys) > 64 {
+		return VertexPropertyBatch{}, &Error{Code: CodeLimit, Message: "invalid vertex property projection shape"}
+	}
+	remaining := 16 * 1024
+	for _, key := range keys {
+		if len(key) > remaining {
+			return VertexPropertyBatch{}, &Error{Code: CodeLimit, Message: "property key byte limit"}
+		}
+		if err := checkString(key); err != nil {
+			return VertexPropertyBatch{}, err
+		}
+		remaining -= len(key)
+	}
+	request := struct {
+		IDs     []uint64     `json:"ids"`
+		Keys    []string     `json:"keys"`
+		Version *uint64      `json:"version,omitempty"`
+		Time    int64        `json:"valid_time_micros"`
+		Limits  *QueryLimits `json:"limits,omitempty"`
+	}{ids, keys, o.Version, *o.ValidTimeMicros, o.Limits}
+	view, err := invokePacked(ctx, uint32(C.VG_VERTEX_PROPERTIES), id, request, o)
+	if err != nil {
+		return VertexPropertyBatch{}, err
+	}
+	defer view.Close()
+	return view.vertexProperties(ids, len(keys), o.Version)
+}
+
+func invokePacked(ctx context.Context, op uint32, id uint64, request any, o QueryOptions) (*BatchView, error) {
+	version, buffer, e := invokeRaw(ctx, op, id, request, o.Timeout, o.MaxOutputBytes)
 	if e != nil {
 		return nil, e
 	}

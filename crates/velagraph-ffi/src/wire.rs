@@ -154,6 +154,15 @@ pub struct Query {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct VertexProperties {
+    pub ids: Vec<u64>,
+    pub keys: Vec<String>,
+    pub version: Option<u64>,
+    pub valid_time_micros: i64,
+    pub limits: Option<QueryLimits>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Queries {
     pub queries: Vec<Query>,
     pub version: Option<u64>,
