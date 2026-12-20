@@ -610,3 +610,6 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
     peer.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "multiplex.rs"]
+mod multiplex;
