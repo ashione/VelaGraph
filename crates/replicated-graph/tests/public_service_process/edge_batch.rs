@@ -424,3 +424,6 @@ async fn conditional_edge_batch_is_atomic_across_http_and_grpc() -> anyhow::Resu
     owner.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "batch_identity.rs"]
+mod identity_scope;
