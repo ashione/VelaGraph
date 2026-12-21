@@ -110,7 +110,12 @@ impl Lease {
     }
 }
 async fn http_lease(address: SocketAddr) -> anyhow::Result<Lease> {
-    let (status, body) = post(address, OPEN, http_open(4, 1)).await?;
+    http_lease_with_ttl(address, LEASE_MS).await
+}
+async fn http_lease_with_ttl(address: SocketAddr, ttl: u64) -> anyhow::Result<Lease> {
+    let mut request = http_open(4, 1);
+    request["ttl_millis"] = json!(ttl);
+    let (status, body) = post(address, OPEN, request).await?;
     assert_eq!(status, 200, "{body}");
     let opened = &body["result"];
     assert_eq!(opened["query"], query_json());
@@ -455,17 +460,35 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
     retained(http, &old).await?;
     retained(peer.address, &surviving).await?;
 
-    // Establish the idle connection first. A different connection gets
-    // 100 Continue for the real second page, holding A alive during drain.
+    // Bound the server's lease start between sending Open and receiving its
+    // response. Both V4 cursors must work before either fetch is held.
+    const SHORT_MS: u64 = 2_000;
+    let ttl = Duration::from_millis(SHORT_MS);
+    let started = tokio::time::Instant::now();
+    let earliest = started + ttl;
+    let short = http_lease_with_ttl(http, SHORT_MS).await?;
+    let opened = tokio::time::Instant::now();
+    let latest = opened + ttl;
+    assert_eq!(short.session.incarnation, old.session.incarnation);
+    assert_ne!(short.session.token, old.session.token);
+    retained(http, &short).await?;
+
+    // Two independent 100 Continue barriers before SIGTERM.
+    let (expire, short_held) = tokio::sync::oneshot::channel();
+    let short_admitted = Arc::new(tokio::sync::Notify::new());
+    let short_ticket = short.fetch_json();
+    let expiring = held_owner_fetch(http, &short_ticket, short_admitted.clone(), short_held, 410);
     let idle = tokio::net::TcpStream::connect(http).await?;
     let (release, held) = tokio::sync::oneshot::channel();
     let admitted = Arc::new(tokio::sync::Notify::new());
     let ticket = old.fetch_json();
-    let pending = held_owner_fetch(http, &ticket, admitted.clone(), held);
+    let pending = held_owner_fetch(http, &ticket, admitted.clone(), held, 200);
     let drain = async {
-        admitted.notified().await;
+        tokio::join!(admitted.notified(), short_admitted.notified());
         tokio::try_join!(owner.graceful_stop(), async {
             wait_ingress_closed(http, grpc).await?;
+            let closed = tokio::time::Instant::now();
+            anyhow::ensure!(closed < earliest, "short lease not proven live at drain");
             late_open(idle).await?;
             eprintln!("A pid={old_pid} admitted_fetch=100 listeners_closed=http,grpc idle_open=503 rejected_outcome_uncertain");
             reject_foreign(&peer, &mut peer_rpc, &old).await?;
@@ -484,6 +507,13 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
                 "B pid={} V4=[10,11] V5=[9,10,11] A_cursor=410/SESSION_UNAVAILABLE",
                 peer.child.id()
             );
+            // Both bodies arrive after the short TTL but within the same drain.
+            tokio::time::sleep_until(latest).await;
+            let released = tokio::time::Instant::now();
+            assert!(released >= latest);
+            eprintln!("V4 both_admitted=100 ttl_ms={SHORT_MS} open_start_to_listener_close_ms={} open_reply_to_body_release_ms={}",
+                (closed - started).as_millis(), (released - opened).as_millis());
+            expire.send(()).map_err(|()| anyhow!("lost short fetch"))?;
             release
                 .send(())
                 .map_err(|()| anyhow!("A lost its admitted fetch"))?;
@@ -491,8 +521,13 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
         })?;
         Ok::<_, anyhow::Error>(())
     };
-    let (completed, ()) =
-        tokio::time::timeout(BUDGET, async { tokio::try_join!(pending, drain) }).await??;
+    let (completed, expired, ()) =
+        tokio::time::timeout(BUDGET, async { tokio::try_join!(pending, expiring, drain) })
+            .await??;
+    assert_eq!(
+        expired,
+        json!({"api":"velagraph.http.preview1","error":{"code":"session_unavailable"}})
+    );
     check_retained(&completed, &old);
     assert!(owner
         .child
@@ -534,14 +569,47 @@ async fn rolling_drain_rejects_new_work_and_fences_same_address_pages() -> anyho
     assert_ne!(reopened.session.incarnation, old.session.incarnation);
     retained(http, &reopened).await?;
     reject_foreign(&replacement, &mut rpc, &old).await?;
+    reject_foreign(&replacement, &mut rpc, &short).await?;
+    reject_foreign(&peer, &mut peer_rpc, &short).await?;
     reject_foreign(&peer, &mut peer_rpc, &old).await?;
     retained(peer.address, &surviving).await?;
     assert_eq!(
         current(&mut rpc).await?.incarnation,
         reopened.session.incarnation
     );
+    // Actually fetch page two at V5 on the replacement. Neither old cursor
+    // may be interpreted as this page, even though the addresses match.
+    let fresh = rpc.open(grpc_open(5, 1)).await?.into_inner();
+    assert_eq!(fresh.query, Some(query()));
+    assert_eq!(fresh.page_size, 1);
+    let session = fresh.session.context("replacement V5 session")?;
+    assert_eq!(session.incarnation, reopened.session.incarnation);
+    assert_eq!(session.version, 5);
+    let mut page = fresh.page.context("replacement first page")?;
+    for (offset, id) in [(0, 9), (1, 10), (2, 11)] {
+        if offset > 0 {
+            let lease = Lease {
+                session: session.clone(),
+                next: page.next.context("V5 cursor")?,
+            };
+            let reply = rpc.fetch(lease.fetch()).await?.into_inner();
+            assert_eq!(reply.session.as_ref(), Some(&session));
+            assert_eq!(reply.cursor, Some(lease.next));
+            assert_eq!(reply.query, Some(query()));
+            assert_eq!(reply.page_size, 1);
+            page = reply.page.context("replacement next page")?;
+        }
+        assert_eq!((page.offset, page.total), (offset, 3));
+        assert_eq!(page.completeness, pb::Completeness::Unverified as i32);
+        assert_eq!(page.rows, [row(id)]);
+    }
+    assert_eq!(page.next, None);
+    eprintln!("A admitted V4 fetches before expiry: short={SHORT_MS}ms HTTP=410/session_unavailable long={LEASE_MS}ms HTTP=200 page2=[11] replacement V5 pages=[9],[10],[11]");
     eprintln!("A exited cleanly after V4 page=[11] replacement pid={} same_http_grpc=true old_on_B_and_replacement=410/SESSION_UNAVAILABLE B_V4_page=[11]",replacement.child.id());
     replacement.graceful_stop().await?;
     peer.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "multiplex.rs"]
+mod multiplex;

@@ -91,6 +91,39 @@ admitted ID returns its original decision. An explicit retry of the independent
 create commits at V=2. The conflicting create fails validation. This same-build
 comparison checks admission and recovery behavior under the existing submit mutex.
 
+## Fixed reads while a decided write holds Submit (#127, #223)
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  -- --exact submit_queue::read_progress::retained_and_fresh_reads_during_decision_wait --nocapture
+```
+
+One Rust gRPC GatewayClient and its clones issue the original Submit, Status,
+fixed opens and traversals against one gateway. Three local RocksDB processes
+own the coordinator and two single-voter shards. Two test relays defer actual
+successful replies in this order.
+
+1. Hold the coordinator Commit for a shard 7 patch at ordinal 3. Status must
+   report the matching transaction as committed with visibility still false.
+   Open and check V2 as a control with only this reply held.
+2. Hold shard 7's V2 snapshot reply to a new fixed open. A separate warmed
+   client submits a shard 8 patch with a 500 ms budget. It must return Unknown,
+   with only Queue recorded and its ID still absent. This client isolates
+   deadline-driven connection closure. Both partitions remain queryable
+   through the previously captured V2 while the two replies are held.
+3. Release the snapshot first. Verify the entire new V2 result and reject a
+   fresh V3 open before releasing Commit. The original call then returns
+   visible V3. Explicitly resubmit the absent ID for V4 and replay the original
+   ID. Check the exact V3, latest V4 and both retained V2 views.
+
+Compare V2 opens before either hold, under Commit alone and with both holds.
+Client timing surrounds the calls inside their tasks. The retained interval
+includes two traversals, local checks and logging. Queue uses the
+server report. Decision includes the Commit hold, which itself encloses the
+snapshot hold and the waiter's deadline. These injected intervals overlap.
+They demonstrate which operations can progress under controlled blocking.
+They cannot quantify ordinary latency, storage cost or a speedup.
+
 ## Correlating participant PrepareRetained with durable writes
 
 An operator-owned test can start a durable node with
@@ -116,6 +149,70 @@ participant log. It accepts a timing pair only for two successful singleton
 batches at that same log ID, from the independently observed leader instance,
 with no dropped reports. A shared write batch must be reported as a whole;
 it cannot supply a per-command duration. The fixture uses single voters.
+
+### Inside the member apply batch
+
+With the same opt-in sink, successful and failed state database calls carry
+three additional monotonic marks. They split the existing `apply_prewrite_ns`
+interval into four consecutive parts. They exclude the synchronous state
+database write itself. The process test prints these durations per matched
+singleton PrepareRetained entry.
+
+| Duration | Work included |
+| --- | --- |
+| `archive_ns` | Apply entry, first-command inspection and member archive verification |
+| `tail_setup_ns` | Tail projection and checks, overlay and batch setup |
+| `entries_ns` | Entire entry loop including reduction and result collection |
+| `stage_ns` | Candidate validation, ledger and metadata staging, batch finalization and write setup |
+
+Use the original total or its breakdown once. These are elapsed times including
+scheduling and any local reads, with three extra diagnostic clock reads per
+completed batch. They do not isolate CPU, queueing, fsync or publication.
+A failure before the database call produces no write report. Appends and
+older JSON samples have no `apply_marks` and cannot supply this breakdown.
+The optional field extends the in-process Rust report, so literal constructors
+must supply it. The protocol and stored records are unchanged.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  managed_storage_timing::matches_prepare_append_and_apply_to_public_receipt \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+### Paired cost of the durable observer
+
+Run this optional comparison from a clean checkout on one host. Set
+`TMPDIR` to a writable directory on the filesystem being measured. Record
+its filesystem type, build profile and the SHA-256 of the test executable
+shown by Cargo. The same executable runs the parent and all three children.
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  managed_storage_timing::paired_durable_observer_overhead \
+  -- --ignored --exact --nocapture --test-threads=1
+```
+
+A disables durable timing and B enables it on the coordinator and both
+participants. Gateway phase reporting stays off. Exclude the two marked
+warmups (A, B), then pair adjacent fresh cohorts in ABBA and BAAB order.
+Each cohort uses three single-voter RocksDB processes, checks V0 and drains
+startup reports before sending four sequential public gRPC calls. In each
+`cohort` record compare the two positions in `submit_ns` separately, then
+`retry_ns` and `reject_ns`. Compute B minus A within each pair. Keep the
+signs and spread. Four pairs per run characterize local variability only.
+
+Each interval runs from the client request through the decoded reply or
+error. The first two writes must be visible at ordinals 1 and 2. Retrying
+the first ID must reproduce its full receipt. Changing the vertex under
+that ID must return Identity. Status must still match, latest must be V2,
+and both the retained V0 and fixed V2 must read correctly on both shards.
+The disk and singleton checks above apply to each cohort. Only use a
+complete passing run. Process counters bracket the four calls together
+and include concurrent work. Missing counters are unknown. Report counts
+cover the interval between drains, including readback. This comparison
+measures enabling the whole durable observer, including the apply marks.
+It cannot isolate the cost of a single clock read or predict production
+throughput.
 
 ## Lifecycle attribution
 
@@ -272,3 +369,41 @@ retry skips snapshot, validation and admission. Startup, readback, report
 draining and the rejected command are excluded from the latency comparison.
 Four pairs on a shared host cannot isolate scheduler and storage noise. Keep
 negative deltas and avoid inferring throughput or a performance threshold.
+
+## Completed concurrent retries and disjoint writes (#127, #223)
+
+```sh
+cargo test --locked -p replicated-graph --test managed_process \
+  submit_queue::completed::completed_waiters -- --ignored --exact --nocapture --test-threads=1
+```
+
+Keep the test ELF digest with each run. The client and gateway share the
+parent process. The coordinator and two single-voter RocksDB shards run as
+three children of the same executable. Two public gRPC clients warm separate
+channels with the seed writes. Gateway timing stays enabled.
+
+Every round makes three Submit calls. X patches shard 7, Y patches shard 8
+and the third operation repeats X with its original ID. Pair X with either
+the identical command or Y and send the remaining call alone afterwards.
+Alternate the pairing over four rounds and invert it at the same history
+depths on a fresh cohort. Check the full replay receipt, Status, contiguous
+visible ordinals, both partitions at each step and a held V2. A successful
+run prints eight `submit_pair:` JSON records.
+
+- `client_windows_ns` lists left, right and serial request intervals from
+  one round-local clock. Check `overlap_ns` before attributing overlap.
+  Client overlap alone does not prove server contention.
+- `pair_first` and `pair_second` use actual admission versus Plan recovery
+  for identical IDs, and committed ordinal for distinct IDs. Neither
+  arrival order nor a particular winning client is assumed. Identical IDs
+  cannot map an individual handler back to a particular client window.
+- Compare `queue_ns` (mutex wait including scheduling) with
+  `measured_in_lock_ns` (the six non-overlapping phases from Canonical
+  through Execute). Execute includes its descendants. `post_queue_ns` is
+  handler elapsed less Queue and also includes uninstrumented gaps.
+  Skipped phases on replay have zero calls. The serial sample follows
+  the pair at a different history depth and provides context only.
+
+There is no artificial stall, throughput target or scheduling change.
+These samples characterize successful calls on one host. They do not
+estimate production speedup or separate remote CPU from I/O.

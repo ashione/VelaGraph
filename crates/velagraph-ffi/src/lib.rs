@@ -161,8 +161,11 @@ pub unsafe extern "C" fn vg_call(
     let out = unsafe { &mut *out };
     let may_write = std::cell::Cell::new(matches!(op, 2 | 5 | 9));
     boundary(out, &may_write, || {
-        if !(1..=12).contains(&op) {
+        if !(1..=13).contains(&op) {
             return Err(status::unsupported("unknown native operation"));
+        }
+        if op == 13 && len > 128 * 1024 {
+            return Err(status::limit("vertex property request exceeds 128 KiB"));
         }
         if (8..=12).contains(&op) && len > 2 << 20 {
             return Err(status::limit("projection request exceeds 2 MiB"));
@@ -240,6 +243,10 @@ pub unsafe extern "C" fn vg_call(
                         let q: wire::Checkpoint = serde_json::from_slice(data)?;
                         engine.checkpoint(&q.path, &c)?;
                         Ok((0, 0))
+                    }
+                    13 => {
+                        let output = output::Output::reserve(output_limit(max_output)?)?;
+                        engine.vertex_properties(serde_json::from_slice(data)?, &c, output)
                     }
                     3 | 4 | 7 => {
                         let output = output::Output::reserve(output_limit(max_output)?)?;

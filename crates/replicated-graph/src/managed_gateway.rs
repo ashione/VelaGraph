@@ -513,6 +513,72 @@ pub struct Write {
     pub external_id: [u8; 16],
     pub mutation: Mutation,
 }
+
+/// Application-owned progress on a dedicated, pre-existing vertex. The caller
+/// owns the mapping, exclusive updates to the marker and source continuity.
+/// These properties are ordinary graph data, not a system ingestion cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexBatchProgress {
+    pub marker: Entity,
+    pub dataset: String,
+    pub generation: i64,
+    pub expected_offset: i64,
+    pub next_offset: i64,
+}
+
+impl VertexBatchProgress {
+    /// Build one ordered conditional batch with the marker first and one to
+    /// three distinct data vertices on its partition. Submit once and retain
+    /// the exact Write for status or replay. Offsets need not be consecutive.
+    pub fn into_write(
+        self,
+        external_id: [u8; 16],
+        mut rows: Vec<ConditionalVertexPatch>,
+    ) -> Result<Write> {
+        if external_id == [0; 16] {
+            return Err(Error::Identity);
+        }
+        if rows.is_empty() || rows.len() >= managed_graph::MAX_PROPERTY_PATCH_ROWS {
+            return Err(Error::Capacity);
+        }
+        if self.dataset.is_empty()
+            || self.generation < 0
+            || self.expected_offset < 0
+            || self.next_offset <= self.expected_offset
+        {
+            return Err(Error::Protocol);
+        }
+        let marker = ConditionalVertexPatch {
+            vertex: self.marker,
+            conditions: BTreeMap::from([
+                (
+                    "dataset".into(),
+                    PropertyCondition::Value(Value::Text(self.dataset)),
+                ),
+                (
+                    "generation".into(),
+                    PropertyCondition::Value(Value::Integer(self.generation)),
+                ),
+                (
+                    "source_offset".into(),
+                    PropertyCondition::Value(Value::Integer(self.expected_offset)),
+                ),
+            ]),
+            patch: Patch {
+                set: BTreeMap::from([("source_offset".into(), Value::Integer(self.next_offset))]),
+                remove: BTreeSet::new(),
+            },
+        };
+        rows.insert(0, marker);
+        let mutation = Mutation::PatchVerticesIf { rows };
+        mutation.validate()?;
+        Ok(Write {
+            external_id,
+            mutation,
+        })
+    }
+}
+
 /// Tokens are random and tied to this server lifetime; they are not credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

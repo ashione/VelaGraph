@@ -159,6 +159,22 @@ bytes, Plan format, disk/Raft formats and protocol version remain unchanged.
 Older gateways reject the new mutation variants; deploy supporting gateway
 binaries before using them. This is not a mixed-version availability guarantee.
 
+**Committed batch replay after conditions match again.** In the public process
+regression, the first HTTP response is withheld after a four-edge write at V9.
+Another conditional batch restores the V8 amounts at V10. A second gateway
+starts at that point. Its first request replays the HTTP command over gRPC
+without a preceding Status lookup. The retry must return the V9 transaction
+without changing V10. Removing only the last row's satisfied null condition
+under the old ID conflicts. With a fresh ID the original mutation can commit
+at V11. The first gateway keeps its V8, V9 and V10 reads throughout. This
+covers one partition and an application request ID. It does not establish
+a source watermark.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  edge_batch::committed_batch_is_not_reapplied_when_conditions_match_again -- --exact --nocapture
+```
+
 Tests cover the type/presence matrix, signed zero, canonical identity, strict
 wire fields and bounds; retained old V; one winner among competing updates;
 deterministic stale/ABA and target-only guard conflicts with explicit Abort;

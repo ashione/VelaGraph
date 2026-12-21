@@ -200,6 +200,14 @@ guard check with HTTP 409 `identity_mismatch`. Only properties can change.
 Use the same ordered rows and external ID for status and retry. One success
 covers all rows at one graph version.
 
+Vertex and edge batches share the external ID namespace within a binding.
+Even when their local IDs, conditions and property updates match, changing
+the entity kind under an admitted ID conflicts on both status and submit.
+Use a distinct ID for each command. The decoder rejects mixed vertex and edge
+rows in a single `rows` list. Two separate commands commit independently.
+A `source_offset` condition applies to one row and cannot establish a global
+watermark.
+
 Example query body for a gateway configured with data-local graph routes:
 
 ```json

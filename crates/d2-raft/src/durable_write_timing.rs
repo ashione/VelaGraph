@@ -49,6 +49,22 @@ pub struct Instance {
     pub incarnation: [u8; 16],
 }
 
+/// Monotonic marks on the same local clock as the enclosing report.
+/// Each mark covers the batch as a whole, even with multiple commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyMarks {
+    pub archive_verified_ns: u64,
+    pub entries_begin_ns: u64,
+    pub entries_end_ns: u64,
+}
+
+pub(crate) struct ApplyTrace {
+    pub begin: Instant,
+    pub archive_verified: Instant,
+    pub entries_begin: Instant,
+    pub entries_end: Instant,
+}
+
 /// One completed RocksDB call. Byte count is encoded batch size, not disk I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -57,6 +73,9 @@ pub struct Report {
     pub batch: LogBatch,
     pub write_start_ns: u64,
     pub apply_begin_ns: Option<u64>,
+    /// Absent for log writes and pre-instrumentation reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_marks: Option<ApplyMarks>,
     pub batch_bytes: usize,
     pub elapsed_ns: u64,
     pub ok: bool,
@@ -121,7 +140,7 @@ impl Sink {
         &self,
         kind: Kind,
         batch: LogBatch,
-        apply_begin: Option<Instant>,
+        apply: Option<ApplyTrace>,
         batch_bytes: usize,
         call: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
@@ -133,7 +152,12 @@ impl Sink {
             batch,
             instance: self.instance,
             write_start_ns: nanos(start - self.origin),
-            apply_begin_ns: apply_begin.map(|t| nanos(t - self.origin)),
+            apply_begin_ns: apply.as_ref().map(|t| nanos(t.begin - self.origin)),
+            apply_marks: apply.map(|t| ApplyMarks {
+                archive_verified_ns: nanos(t.archive_verified - self.origin),
+                entries_begin_ns: nanos(t.entries_begin - self.origin),
+                entries_end_ns: nanos(t.entries_end - self.origin),
+            }),
             batch_bytes,
             elapsed_ns: nanos(elapsed),
             ok: result.is_ok(),
@@ -159,6 +183,46 @@ impl Sink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_batch_preserves_marks_and_older_reports_have_no_breakdown() {
+        let (sink, reports) = channel();
+        let id = openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 7);
+        let batch = LogBatch {
+            first: id,
+            last: id,
+            count: 1,
+        };
+        let trace = ApplyTrace {
+            begin: sink.origin,
+            archive_verified: Instant::now(),
+            entries_begin: Instant::now(),
+            entries_end: Instant::now(),
+        };
+        let expected = ApplyMarks {
+            archive_verified_ns: nanos(trace.archive_verified - sink.origin),
+            entries_begin_ns: nanos(trace.entries_begin - sink.origin),
+            entries_end_ns: nanos(trace.entries_end - sink.origin),
+        };
+        assert_eq!(
+            sink.measure(Kind::StateApply, batch, Some(trace), 5, || Err::<(), _>(19)),
+            Err(19)
+        );
+        let report = reports.drain().pop().unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.apply_begin_ns, Some(0));
+        assert_eq!(report.apply_marks, Some(expected));
+        assert!(expected.entries_end_ns <= report.write_start_ns);
+        let mut legacy = serde_json::to_value(report).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("apply_marks")
+            .unwrap();
+        let old: Report = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.apply_begin_ns, Some(0));
+        assert_eq!(old.apply_marks, None);
+    }
 
     #[test]
     fn pressure_and_failure_do_not_change_call_results() {

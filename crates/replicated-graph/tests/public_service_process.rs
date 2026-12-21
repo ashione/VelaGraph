@@ -9,11 +9,17 @@ mod owner_replacement;
 #[path = "public_service_process/fixed_membership.rs"]
 mod fixed_membership;
 
+#[path = "public_service_process/source_progress.rs"]
+mod source_progress;
+
 #[path = "public_service_process/graph_page_isolation.rs"]
 mod graph_page_isolation;
 
 #[path = "public_service_process/mixed_batch.rs"]
 mod mixed_batch;
+
+#[path = "public_service_process/replacement_ack.rs"]
+mod replacement_ack;
 
 #[path = "public_service_process/vertex_batch.rs"]
 mod vertex_batch;
@@ -26,6 +32,39 @@ mod publication_guard;
 
 #[path = "public_service_process/session_capacity.rs"]
 mod session_capacity;
+
+fn kill_and_wait(child: &mut Child) -> anyhow::Result<()> {
+    child.kill()?;
+    let exit = child.wait()?;
+    assert!(!exit.success());
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&exit),
+        Some(9)
+    );
+    Ok(())
+}
+
+// The caller has reaped every old process before reopening any database.
+async fn reopen(node: &mut NodeProcess, shard: u64) -> anyhow::Result<()> {
+    let dir = node._directory.path();
+    let disks = ["raft.db", "state.db"].map(|db| dir.join("data").join(db).join("IDENTITY"));
+    let original = [fs::read(&disks[0])?, fs::read(&disks[1])?];
+    let pid = node.ready.pid;
+    fs::rename(dir.join("ready.json"), dir.join("prior-ready.json"))?;
+    fs::write(dir.join("cold-shard.json"), serde_json::to_vec(&shard)?)?;
+    (node.child, node.ready) = NodeProcess::spawn(dir, shard, true, false).await?;
+    assert_ne!(node.ready.pid, pid);
+    for (path, expected) in disks.iter().zip(original) {
+        assert!(!expected.is_empty());
+        assert_eq!(fs::read(path)?, expected);
+    }
+    eprintln!(
+        "shard={shard} pid={pid}->{} raft_and_state_identity_preserved=true",
+        node.ready.pid
+    );
+    Ok(())
+}
 
 async fn verify_fixed_session_after_delete(
     client: &mut pb::fixed_session_service_client::FixedSessionServiceClient<
@@ -717,7 +756,7 @@ async fn two_gateways_preserve_owner_pages_and_original_write_status() -> anyhow
         let (release, held) = tokio::sync::oneshot::channel();
         let admitted = Arc::new(tokio::sync::Notify::new());
         let (http, grpc) = (owner.address, owner.grpc);
-        let pending = held_owner_fetch(http, &fetch, admitted.clone(), held);
+        let pending = held_owner_fetch(http, &fetch, admitted.clone(), held, 200);
         let drain = async {
             admitted.notified().await;
             tokio::try_join!(owner.graceful_stop(), async {
@@ -1139,6 +1178,27 @@ async fn live_uncertified_graph_cannot_serve_a_newer_version() -> anyhow::Result
     Ok(())
 }
 
+fn call_identity(nonce: u8) -> pb::CallIdentity {
+    pb::CallIdentity {
+        request_id: vec![nonce; 16],
+        binding: Some(pb::Binding {
+            authority_shard: 9,
+            authority_mode: vec![9; 16],
+            coordinator_shard: 9,
+            coordinator_epoch: 1,
+            members: [7, 8]
+                .map(|shard| pb::BindingMember {
+                    shard,
+                    epoch: 1,
+                    mode: vec![shard as u8; 16],
+                })
+                .to_vec(),
+            capacity_profile: pb::CapacityProfile::LegacyCountV1 as i32,
+            mapping: pb::Mapping::PartitionEqualsShardV1 as i32,
+        }),
+    }
+}
+
 /// The control listener being alive is insufficient: acquisition also needs
 /// every separately configured graph-query listener and its retained proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1191,24 +1251,7 @@ async fn fixed_readiness_observes_graph_listener_failure() -> anyhow::Result<()>
         assert_eq!(status, 400, "non-object readiness body {invalid}: {body}");
     }
 
-    let expected_identity = pb::CallIdentity {
-        request_id: vec![42; 16],
-        binding: Some(pb::Binding {
-            authority_shard: 9,
-            authority_mode: vec![9; 16],
-            coordinator_shard: 9,
-            coordinator_epoch: 1,
-            members: [7, 8]
-                .map(|shard| pb::BindingMember {
-                    shard,
-                    epoch: 1,
-                    mode: vec![shard as u8; 16],
-                })
-                .to_vec(),
-            capacity_profile: pb::CapacityProfile::LegacyCountV1 as i32,
-            mapping: pb::Mapping::PartitionEqualsShardV1 as i32,
-        }),
-    };
+    let expected_identity = call_identity(42);
     let identified = pb::ReadinessRequest {
         context: Some(pb::Context {
             version: 2,
@@ -1276,6 +1319,7 @@ async fn held_owner_fetch(
     fetch: &Value,
     admitted: Arc<tokio::sync::Notify>,
     release: tokio::sync::oneshot::Receiver<()>,
+    expected_status: u16,
 ) -> anyhow::Result<Value> {
     let payload = serde_json::to_vec(fetch)?;
     let len = payload.len();
@@ -1299,7 +1343,7 @@ async fn held_owner_fetch(
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
     let read = async {
         let response = client.send_request(request).await?;
-        assert_eq!(response.status(), 200);
+        assert_eq!(response.status(), expected_status);
         let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024).await?;
         Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
     };
