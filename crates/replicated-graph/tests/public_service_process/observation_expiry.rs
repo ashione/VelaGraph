@@ -269,3 +269,142 @@ async fn split_poll() -> anyhow::Result<()> {
     fixture.gateway.graceful_stop().await?;
     Ok(())
 }
+
+// Visibility and the data-local graph listener are different RPC paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_participant_cannot_certify_a_stopped_graph_listener() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), graph_outage()).await?
+}
+
+async fn graph_outage() -> anyhow::Result<()> {
+    let Fixture {
+        mut fixed,
+        mut gateway,
+        left,
+        right,
+        mut nodes,
+        _dir,
+    } = start_at_four().await?;
+    let addr = gateway.address;
+    write(addr, VERSION, reachable::edge(5, 11, 8, 3)).await?;
+    let node = &mut nodes[2];
+    // Keep the operator poll independent of the gateway's control proxy.
+    let observer = Client::new_grpc(node.ready.control, identity(8), BUDGET)?;
+    let before = observer.observe_participant().await?;
+    let generation = before.quorum_generation().context("initial V5 quorum")?;
+    assert_eq!(before.applied_prefix(), Some(VERSION));
+
+    let (code, body) = post(addr, "/preview1/queries:open", http_query()).await?;
+    assert_eq!(code, 200, "{body}");
+    assert_http_paths(&body, 2);
+    close_query(addr, &body).await?;
+    let mut queries =
+        pb::query_service_client::QueryServiceClient::new(grpc_channel(gateway.grpc).await?);
+    let request = pb::OpenRequest {
+        context: context(),
+        read: Some(pb::ReadSelector {
+            kind: Some(pb::read_selector::Kind::Exact(VERSION)),
+        }),
+        ttl_millis: 60_000,
+        query: Some(pb::Query {
+            partition: 7,
+            text: QUERY.into(),
+        }),
+        page_size: 1,
+        profile: None,
+    };
+    let opened = queries.open(request.clone()).await?.into_inner();
+    let session = opened.session.context("V5 query session")?;
+    assert_eq!(session.version, VERSION);
+    let page = opened.page.context("first page")?;
+    assert_eq!((page.offset, page.total), (0, 2));
+    assert_eq!(page.rows, [path_row(10, 7, 2)]);
+    let next = page.next.context("second path cursor")?;
+
+    let mut seven = left.next_snapshot(false);
+    let mut eight = right.next_snapshot(false);
+    // The proxy has checked the actual V5 Visibility reply but has not
+    // forwarded it yet. Stop only the graph listeners before releasing it.
+    let (arrived, release) = right.hold_reply(Some((generation, VERSION)));
+    let stop = async {
+        arrived.await.context("verified V5 visibility")?;
+        let root = node._directory.path();
+        fs::write(root.join("stop-graph"), b"stop")?;
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        while !root.join("graph-stopped").exists() {
+            anyhow::ensure!(node.child.try_wait()?.is_none(), "shard process exited");
+            poll.tick().await;
+        }
+        let fresh = observer.observe_participant().await?;
+        assert_eq!(fresh.applied_prefix(), Some(VERSION));
+        assert_eq!(fresh.quorum_generation(), Some(generation));
+        assert_eq!(
+            observer.participant_eligibility(&fresh, VERSION, Some(generation)),
+            ReadEligibility::Candidate
+        );
+        eprintln!(
+            "shard 8 graph stopped, control V5 Candidate term={}",
+            generation.term
+        );
+        release
+            .send(())
+            .map_err(|_| anyhow!("Visibility cancelled"))
+    };
+    let ((code, error), ()) =
+        tokio::try_join!(post(addr, "/preview1/queries:open", http_query()), stop)?;
+    eprintln!("V5 data-local HTTP {code} {error}");
+    assert_eq!(
+        (code, error),
+        (
+            503,
+            json!({"api":"velagraph.http.preview1","error":{"code":"outcome_unknown"}})
+        )
+    );
+    let failure = queries.open(request.clone()).await.unwrap_err();
+    eprintln!("V5 data-local gRPC {:?}", failure.code());
+    assert_eq!(failure.code(), tonic::Code::Unavailable);
+    assert_reason(&failure, pb::error_detail::Reason::OutcomeUnknown);
+
+    let held = queries
+        .fetch(pb::FetchRequest {
+            context: context(),
+            session: Some(session.clone()),
+            query: request.query,
+            page_size: 1,
+            cursor: Some(next),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(held.session, Some(session));
+    let page = held.page.context("retained page")?;
+    assert_eq!((page.offset, page.total, page.next), (1, 2, None));
+    assert_eq!(page.rows, [path_row(11, 8, 3)]);
+
+    // Neither new query nor the retained page may substitute a full snapshot.
+    for gate in [&mut seven, &mut eight] {
+        assert_eq!(
+            gate.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+    }
+    let snapshot = fixed
+        .open(grpc_open())
+        .await?
+        .into_inner()
+        .session
+        .context("fresh fixed V5")?;
+    assert_eq!(snapshot.version, VERSION);
+    assert_eq!(seven.try_recv()?, (7, VERSION));
+    assert_eq!(eight.try_recv()?, (8, VERSION));
+    let result = fixed
+        .traverse(fixed_request(&snapshot, QUERY))
+        .await?
+        .into_inner();
+    assert_eq!(result.session, Some(snapshot));
+    let rows = result.data.context("V5 paths")?.rows;
+    assert_eq!(rows, [path_row(10, 7, 2), path_row(11, 8, 3)]);
+    assert!(node.child.try_wait()?.is_none());
+    eprintln!("retained={:?} fresh fixed V5={rows:?}", page.rows);
+    gateway.graceful_stop().await?;
+    Ok(())
+}

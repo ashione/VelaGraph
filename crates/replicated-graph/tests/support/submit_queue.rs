@@ -11,6 +11,9 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
+#[path = "submit_read_progress.rs"]
+mod read_progress;
+
 type CommitLatch = Arc<Mutex<Option<oneshot::Sender<[u8; 16]>>>>;
 
 #[derive(Clone)]
@@ -104,8 +107,9 @@ async fn expire(g: &Gateway, reports: &Reports, case: &str, write: &Write) -> an
     assert_eq!(report.phases[Phase::Queue as usize].calls, 1);
     assert_eq!(report.phases.iter().map(|p| p.calls).sum::<u64>(), 1);
     eprintln!(
-        "{case} id={} elapsed={elapsed:?} interrupted only in Queue",
-        write.external_id[0]
+        "{case} id={} elapsed={elapsed:?} Unknown, interrupted only in Queue ({:?})",
+        write.external_id[0],
+        report.phases[Phase::Queue as usize].elapsed
     );
     Ok(())
 }
@@ -279,3 +283,6 @@ async fn scenario() -> anyhow::Result<()> {
     proxy.abort();
     Ok(())
 }
+
+#[path = "submit_completed.rs"]
+mod completed;

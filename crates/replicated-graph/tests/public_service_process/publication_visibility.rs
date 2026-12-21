@@ -172,39 +172,6 @@ enum Restart {
     CohortDuringLag,
 }
 
-fn kill_and_wait(child: &mut Child) -> anyhow::Result<()> {
-    child.kill()?;
-    let exit = child.wait()?;
-    assert!(!exit.success());
-    #[cfg(unix)]
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&exit),
-        Some(9)
-    );
-    Ok(())
-}
-
-// The caller has reaped every old process before reopening any database.
-async fn reopen(node: &mut NodeProcess, shard: u64) -> anyhow::Result<()> {
-    let dir = node._directory.path();
-    let disks = ["raft.db", "state.db"].map(|db| dir.join("data").join(db).join("IDENTITY"));
-    let original = [fs::read(&disks[0])?, fs::read(&disks[1])?];
-    let pid = node.ready.pid;
-    fs::rename(dir.join("ready.json"), dir.join("prior-ready.json"))?;
-    fs::write(dir.join("cold-shard.json"), serde_json::to_vec(&shard)?)?;
-    (node.child, node.ready) = NodeProcess::spawn(dir, shard, true, false).await?;
-    assert_ne!(node.ready.pid, pid);
-    for (path, expected) in disks.iter().zip(original) {
-        assert!(!expected.is_empty());
-        assert_eq!(fs::read(path)?, expected);
-    }
-    eprintln!(
-        "shard={shard} pid={pid}->{} raft_and_state_identity_preserved=true",
-        node.ready.pid
-    );
-    Ok(())
-}
-
 async fn check_other_build(
     dir: &Path,
     config: &Path,

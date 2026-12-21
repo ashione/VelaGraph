@@ -1,0 +1,303 @@
+use super::*;
+use replicated_graph::managed_gateway::{
+    ConditionalVertexPatch, Entity, Error, GatewayClient, Operation, Patch, PropertyCondition,
+    Query, QueryData, Reply, Session, VertexBatchProgress, Write, WriteStatus,
+};
+use replicated_graph::remote::query::{QualifiedElement, QueryCompleteness, QueryRow};
+use velagraph::Value::{Integer, Text};
+
+fn progress(expected_offset: i64, next_offset: i64) -> VertexBatchProgress {
+    VertexBatchProgress {
+        marker: Entity {
+            partition: 7,
+            id: 1,
+        },
+        dataset: "orders".into(),
+        generation: 3,
+        expected_offset,
+        next_offset,
+    }
+}
+
+fn amount(id: u64, before: i64, after: i64) -> ConditionalVertexPatch {
+    ConditionalVertexPatch {
+        vertex: Entity { partition: 7, id },
+        conditions: BTreeMap::from([("amount".into(), PropertyCondition::Value(Integer(before)))]),
+        patch: Patch {
+            set: BTreeMap::from([("amount".into(), Integer(after))]),
+            remove: Default::default(),
+        },
+    }
+}
+
+#[test]
+fn marker_uses_one_slot_and_cannot_alias_a_data_row() {
+    let make = |rows| progress(0, 17).into_write([5; 16], rows);
+    let rows: Vec<_> = (2..=5).map(|id| amount(id, 10, 11)).collect();
+    assert_eq!(make(vec![]), Err(Error::Capacity));
+    assert!(make(rows[..3].to_vec()).is_ok());
+    assert_eq!(make(rows), Err(Error::Capacity));
+    let row = amount(2, 20, 21);
+    let mut foreign = row.clone();
+    foreign.vertex.partition = 8;
+    for invalid in [
+        vec![foreign],
+        vec![amount(1, 0, 17)],
+        vec![row.clone(), row.clone()],
+    ] {
+        assert_eq!(make(invalid), Err(Error::Protocol));
+    }
+    assert_eq!(
+        progress(0, 17).into_write([0; 16], vec![row.clone()]),
+        Err(Error::Identity)
+    );
+    for bad in [
+        progress(-1, 17),
+        progress(17, 17),
+        progress(17, 0),
+        VertexBatchProgress {
+            dataset: String::new(),
+            ..progress(0, 17)
+        },
+        VertexBatchProgress {
+            generation: -1,
+            ..progress(0, 17)
+        },
+    ] {
+        assert_eq!(
+            bad.into_write([5; 16], vec![row.clone()]),
+            Err(Error::Protocol)
+        );
+    }
+}
+
+async fn open(g: &GatewayClient, version: Option<u64>) -> anyhow::Result<Session> {
+    let Reply::OpenSession(session) = g
+        .request(
+            Operation::OpenSession {
+                version,
+                ttl_millis: 60_000,
+            },
+            BUDGET,
+        )
+        .await?
+    else {
+        anyhow::bail!("expected fixed session")
+    };
+    Ok(session)
+}
+
+async fn verify(
+    g: &GatewayClient,
+    session: Session,
+    v: u64,
+    offset: i64,
+    amounts: [i64; 3],
+) -> anyhow::Result<()> {
+    assert_eq!(session.version, v);
+    let row = |id, properties| QueryRow::PropertyMap {
+        source: QualifiedElement::Vertex { partition: 7, id },
+        properties,
+    };
+    let marker = row(
+        1,
+        BTreeMap::from([
+            ("dataset".into(), vec![Text("orders".into())]),
+            ("generation".into(), vec![Integer(3)]),
+            ("source_offset".into(), vec![Integer(offset)]),
+        ]),
+    );
+    let data = (2..=4)
+        .zip(amounts)
+        .map(|(id, value)| {
+            row(
+                id,
+                BTreeMap::from([("amount".into(), vec![Integer(value)])]),
+            )
+        })
+        .collect();
+    for (text, rows) in [
+        (
+            "g.V(1).valueMap('dataset','generation','source_offset')",
+            vec![marker],
+        ),
+        ("g.V(2,3,4).valueMap('amount')", data),
+    ] {
+        let query = Query {
+            partition: 7,
+            text: text.into(),
+        };
+        assert_eq!(
+            g.request(
+                Operation::Traverse {
+                    session: session.clone(),
+                    query: query.clone()
+                },
+                BUDGET
+            )
+            .await?,
+            Reply::Traverse {
+                session: session.clone(),
+                query,
+                data: QueryData {
+                    rows,
+                    completeness: QueryCompleteness::Unverified
+                }
+            }
+        );
+    }
+    assert_eq!(
+        g.request(
+            Operation::Close {
+                session: session.clone()
+            },
+            BUDGET
+        )
+        .await?,
+        Reply::Close(session)
+    );
+    eprintln!("verified V{v} orders generation=3 offset={offset} amounts={amounts:?}");
+    Ok(())
+}
+
+async fn reject(g: &GatewayClient, w: Write) -> anyhow::Result<()> {
+    let external_id = w.external_id;
+    assert_eq!(
+        g.request(Operation::Submit(w.clone()), BUDGET).await,
+        Err(Error::PreconditionFailed)
+    );
+    assert_eq!(
+        g.request(Operation::Status(w), BUDGET).await?,
+        Reply::Write {
+            external_id,
+            transaction_id: None,
+            status: WriteStatus::Absent
+        }
+    );
+    eprintln!("request={} PreconditionFailed + Absent", external_id[0]);
+    Ok(())
+}
+
+async fn submit(g: &GatewayClient, w: Write, ordinal: u64) -> anyhow::Result<Reply> {
+    let id = w.external_id;
+    let receipt = g.request(Operation::Submit(w), BUDGET).await?;
+    assert!(
+        matches!(receipt, Reply::Write {
+            external_id, transaction_id: Some(_),
+            status: WriteStatus::Committed { ordinal: n, visible: true },
+        } if external_id == id && n == ordinal),
+        "unexpected receipt {receipt:?}"
+    );
+    eprintln!("request={} committed visible ordinal={ordinal}", id[0]);
+    Ok(receipt)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
+    let (c, a, b) = tokio::join!(
+        NodeProcess::start(9, true),
+        NodeProcess::start(7, true),
+        NodeProcess::start(8, true)
+    );
+    let (mut c, mut a, mut b) = (c?, a?, b?);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("service.json");
+    let configure = |c: &NodeProcess, a: &NodeProcess, b: &NodeProcess| {
+        let config = json!({
+            "binding": binding(),
+            "coordinator": {"endpoint": c.ready.control, "identity": identity(9)},
+            "members": [
+                {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
+                {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": b.ready.graph}
+            ]
+        });
+        fs::write(&path, config.to_string())
+    };
+    configure(&c, &a, &b)?;
+    let mut owner = ServiceProcess::start(&path, dir.path().join("before.stdout")).await?;
+    let integer = |v: i64| json!({"type":"integer","value":v.to_string()});
+    for id in 1..=4 {
+        let mut seed = vertex(id, 7, &id.to_string());
+        seed["mutation"]["vertex"]["properties"] = if id == 1 {
+            json!({"dataset":{"type":"text","value":"orders"},"generation":integer(3),"source_offset":integer(0)})
+        } else {
+            json!({"amount":integer(i64::from(id)*10)})
+        };
+        let (code, reply) = post(owner.address, "/preview1/writes:submit", seed).await?;
+        assert_eq!(code, 200, "{reply}");
+    }
+    let g = GatewayClient::new(owner.grpc, binding());
+    let first =
+        |id, old| progress(0, 17).into_write([id; 16], vec![amount(2, 20, 21), amount(3, old, 31)]);
+    reject(&g, first(10, 99)?).await?;
+    verify(&g, open(&g, None).await?, 4, 0, [20, 30, 40]).await?;
+    let original = first(5, 30)?;
+    let receipt = submit(&g, original.clone(), 5).await?;
+    drop(g);
+    kill_and_wait(&mut owner.child)?;
+    for node in [&mut c, &mut a, &mut b] {
+        kill_and_wait(&mut node.child)?;
+    }
+    for (node, shard) in [(&mut c, 9), (&mut a, 7), (&mut b, 8)] {
+        reopen(node, shard).await?;
+    }
+    configure(&c, &a, &b)?;
+    let mut restarted = ServiceProcess::start(&path, dir.path().join("after.stdout")).await?;
+    let g = GatewayClient::new(restarted.grpc, binding());
+    // Before even a status call, neither marker nor payload needs resubmission.
+    verify(&g, open(&g, None).await?, 5, 17, [21, 31, 40]).await?;
+    let held = open(&g, Some(5)).await?;
+    assert_eq!(
+        g.request(Operation::Status(original.clone()), BUDGET)
+            .await?,
+        receipt
+    );
+    // Row 4 is untouched and matches every time. Only the shared marker can reject.
+    let last = |id, p: VertexBatchProgress| p.into_write([id; 16], vec![amount(4, 40, 41)]);
+    for (id, bad) in [
+        (11, progress(0, 41)),
+        (12, progress(18, 41)),
+        (
+            13,
+            VertexBatchProgress {
+                dataset: "other".into(),
+                ..progress(17, 41)
+            },
+        ),
+        (
+            14,
+            VertexBatchProgress {
+                generation: 4,
+                ..progress(17, 41)
+            },
+        ),
+    ] {
+        reject(&g, last(id, bad)?).await?;
+    }
+    verify(&g, open(&g, None).await?, 5, 17, [21, 31, 40]).await?;
+    submit(&g, last(6, progress(17, 41))?, 6).await?;
+    assert_eq!(
+        g.request(Operation::Submit(original), BUDGET).await?,
+        receipt
+    );
+    assert_eq!(
+        g.request(Operation::Submit(first(5, 99)?), BUDGET).await,
+        Err(Error::Identity)
+    );
+    // Even with identical data and predecessor, the proposed offset is part
+    // of the command identity for both lookup and resubmission.
+    let changed =
+        progress(0, 18).into_write([5; 16], vec![amount(2, 20, 21), amount(3, 30, 31)])?;
+    for op in [
+        Operation::Status(changed.clone()),
+        Operation::Submit(changed),
+    ] {
+        assert_eq!(g.request(op, BUDGET).await, Err(Error::Identity));
+    }
+    eprintln!("original receipt matched, altered condition and offset rejected");
+    verify(&g, held, 5, 17, [21, 31, 40]).await?;
+    verify(&g, open(&g, Some(4)).await?, 4, 0, [20, 30, 40]).await?;
+    verify(&g, open(&g, None).await?, 6, 41, [21, 31, 41]).await?;
+    restarted.graceful_stop().await?;
+    Ok(())
+}

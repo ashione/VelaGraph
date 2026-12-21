@@ -173,19 +173,16 @@ async fn reject_invalid(address: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn conditional_edge_batch_is_atomic_across_http_and_grpc() -> anyhow::Result<()> {
+async fn seeded(directory: &Path) -> anyhow::Result<([NodeProcess; 3], ServiceProcess)> {
     let (coordinator, a, b) = tokio::try_join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true)
     )?;
-    let directory = tempfile::tempdir()?;
-    let config_path = directory.path().join("service.json");
+    let config_path = directory.join("service.json");
     let config = json!({"binding":binding(),"coordinator":{"endpoint":coordinator.ready.control,"identity":identity(9)},"members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},{"endpoint":b.ready.control,"identity":identity(8),"graph_endpoint":b.ready.graph}]});
     fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    let mut owner =
-        ServiceProcess::start(&config_path, directory.path().join("service.stdout")).await?;
+    let owner = ServiceProcess::start(&config_path, directory.join("service.stdout")).await?;
     let addr = owner.address;
     for (id, partition) in [(1, 7), (2, 7), (3, 8)] {
         let (code, r) = post(
@@ -212,6 +209,122 @@ async fn conditional_edge_batch_is_atomic_across_http_and_grpc() -> anyhow::Resu
         let (code, r) = post(addr, "/preview1/writes:submit", request).await?;
         assert_eq!(code, 200, "{r}");
     }
+    Ok(([coordinator, a, b], owner))
+}
+
+fn committed_tx(reply: &Value, id: u8, ordinal: u64) -> [u8; 16] {
+    let result = &reply["result"];
+    assert_eq!(result["type"], "write");
+    assert_eq!(result["external_id"], format!("{id:02x}").repeat(16));
+    assert_eq!(
+        result["status"],
+        json!({"type":"committed","ordinal":ordinal.to_string(),"visible":true})
+    );
+    decode_hex(&result["transaction_id"]).try_into().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_batch_is_not_reapplied_when_conditions_match_again() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_nodes, mut owner) = seeded(directory.path()).await?;
+    let mut fixed = FixedClient::new(grpc_channel(owner.grpc).await?);
+    let before = [10, 11, 12, 13, 14];
+    let after = [110, 111, 112, 113, 14];
+    let v8 = open(&mut fixed, None).await?;
+    verify(&mut fixed, &v8, 8, before).await?;
+
+    let original = batch();
+    let (code, lost) = submit_without_ack(owner.address, &original).await?;
+    assert_eq!(code, 200, "{lost}");
+    let first_tx = committed_tx(&lost, 0x20, 9);
+    let v9 = open(&mut fixed, None).await?;
+    verify(&mut fixed, &v9, 9, after).await?;
+
+    // An independent update makes the *entire* lost command valid again.
+    let mut undo = batch();
+    undo["external_id"] = json!("21".repeat(16));
+    for (id, row) in (10..=13).zip(undo["mutation"]["rows"].as_array_mut().unwrap()) {
+        row["conditions"]["amount"]["value"] = integer(id + 100);
+        row["patch"]["set"]["amount"] = integer(id);
+    }
+    let (code, restored) = post(owner.address, "/preview1/writes:submit", undo).await?;
+    assert_eq!(code, 200, "{restored}");
+    let undo_tx = committed_tx(&restored, 0x21, 10);
+    assert_ne!(undo_tx, first_tx);
+    let v10 = open(&mut fixed, None).await?;
+    verify(&mut fixed, &v10, 10, before).await?;
+
+    // No Status warm-up. The second gateway has never seen either command.
+    let mut other = ServiceProcess::start(
+        &directory.path().join("service.json"),
+        directory.path().join("other.stdout"),
+    )
+    .await?;
+    let grpc = GatewayClient::new(other.grpc, binding());
+    let command = grpc_batch();
+    let expected = Reply::Write {
+        external_id: command.external_id,
+        transaction_id: Some(first_tx),
+        status: WriteStatus::Committed {
+            ordinal: 9,
+            visible: true,
+        },
+    };
+    let retry = grpc
+        .request(Operation::Submit(command.clone()), BUDGET)
+        .await?;
+    assert_eq!(retry, expected);
+    let mut current = FixedClient::new(grpc_channel(other.grpc).await?);
+    let unchanged = open(&mut current, None).await?;
+    verify(&mut current, &unchanged, 10, before).await?;
+
+    // Dropping a satisfied condition changes identity even though the effect is identical.
+    let mut changed = original.clone();
+    changed["mutation"]["rows"][3]["conditions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("marker")
+        .unwrap();
+    for route in ["/preview1/writes:status", "/preview1/writes:submit"] {
+        let (code, err) = post(other.address, route, changed.clone()).await?;
+        eprintln!("condition-only conflict {route} {code} {err}");
+        assert_eq!(
+            (code, &err["error"]["code"]),
+            (409, &json!("identity_mismatch")),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        grpc.request(Operation::Status(command), BUDGET).await?,
+        expected
+    );
+    let unchanged = open(&mut current, None).await?;
+    verify(&mut current, &unchanged, 10, before).await?;
+
+    // Only a fresh ID can run this same mutation against the restored values.
+    let mut fresh = original;
+    fresh["external_id"] = json!("22".repeat(16));
+    let (code, new) = post(other.address, "/preview1/writes:submit", fresh).await?;
+    assert_eq!(code, 200, "{new}");
+    let fresh_tx = committed_tx(&new, 0x22, 11);
+    assert_ne!(fresh_tx, first_tx);
+    assert_ne!(fresh_tx, undo_tx);
+    eprintln!("withheld={lost} restored={restored} replay={retry:?} fresh={new}");
+    let latest = open(&mut current, None).await?;
+    verify(&mut current, &latest, 11, after).await?;
+    verify(&mut fixed, &v8, 8, before).await?;
+    verify(&mut fixed, &v9, 9, after).await?;
+    verify(&mut fixed, &v10, 10, before).await?;
+    other.graceful_stop().await?;
+    owner.graceful_stop().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_edge_batch_is_atomic_across_http_and_grpc() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_nodes, mut owner) = seeded(directory.path()).await?;
+    let addr = owner.address;
     let mut fixed = FixedClient::new(grpc_channel(owner.grpc).await?);
     let old = open(&mut fixed, None).await?;
     let before = [10, 11, 12, 13, 14];
@@ -311,3 +424,6 @@ async fn conditional_edge_batch_is_atomic_across_http_and_grpc() -> anyhow::Resu
     owner.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "batch_identity.rs"]
+mod identity_scope;
