@@ -398,6 +398,21 @@ the new selector may already be visible; inspect it rather than assuming an
 abort. Do not recapture changed live data and call that an exact retry, or
 refresh the predecessor just to force an already-stale source build through.
 
+Returning to the exact same immutable snapshot can repeat its receipt,
+identity and source metadata. Keep the full release and live token for each
+operation. In the local A → B → A test, selecting the original A again
+advances the directory serial to 3 and the live sequence to 2. The first A
+can still be read, but its pending transaction, activation token and old
+publication request all conflict. An explicit new selection of B uses the
+third release as predecessor. Only that retry returns release 4. The host
+selects already verified images at the same synthetic source cut. The disk
+and memory changes are separate operations.
+
+```sh
+cargo test --locked -p velagraph --test incremental_checkpoint_release -- \
+  --exact returning_to_the_same_snapshot_does_not_revive_stale_writers --nocapture
+```
+
 A pinned release can be opened after CURRENT changes. Corrupt selected
 metadata or content fails instead of falling back to an older graph. The
 selector serial orders local publications, not graph sequence or source
@@ -406,8 +421,25 @@ No automatic retention cleanup is performed; unreachable blobs and private
 staging files can remain after interruption. Do not remove files or edit the
 selector while writers or readers may use them.
 
-The tests stop a real local worker immediately before and immediately after
-the selector rename. Recovery reads the old or new full checkpoint respectively,
+An export can finish after the live graph has changed generations.
+Its receipt describes the view captured during export. If there is no
+`CURRENT` yet, even an older capture can become the first release.
+To persist the newer view, publish it explicitly against that predecessor.
+If the newer view already took the first slot, the delayed export gets
+`TransactionConflict`. Keep the original expected selector on retries.
+
+The following regression pauses encoding, activates a new generation
+and commits a property update and an edge redirect before letting the
+export finish. It checks both publication orders and the pinned readers.
+
+```sh
+cargo test --locked -p velagraph --test incremental_publication \
+  release_capture::checkpoint_capture_spans_activation_and_a_new_write -- --exact --nocapture
+```
+
+A separate test, `checkpoint_release_survives_real_process_kill_on_both_sides_of_rename`,
+stops a local worker immediately before and immediately after the selector
+rename. Recovery reads the old or new full checkpoint respectively,
 and an exact retry advances at most once. This is neither power-loss evidence
 nor transactionally coupled to `activate_snapshot`. The caller still owns
 source-cut reconciliation, pending delta recovery, in-memory reader handoff,

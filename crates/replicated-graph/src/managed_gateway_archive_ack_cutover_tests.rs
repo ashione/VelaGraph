@@ -366,6 +366,9 @@ async fn recover_after_storage_crashes(
             assert_eq!(first, reference.first_commit_contents);
             first_commit_contents = Some(first);
         }
+        if phase == 2 {
+            assert_eq!(contents(&read, &visible).await, reference.data_contents);
+        }
         read.close(visible).await;
         let (current, old_session) = read.enter().await;
         assert_eq!(current, active);
@@ -425,6 +428,39 @@ async fn recover_after_storage_crashes(
         if phase == 0 {
             seed.rejections(&read, endpoints.http, cursor, &[false, true])
                 .await?;
+        }
+        if phase == 2 {
+            // Both writes survived but the cursor still requires redelivery. Keep
+            // both IDs and the binlog intact, changing only shard 8's marker.
+            assert_eq!(receipts.len(), 2);
+            let original = fs::read(cursor)?;
+            let mut drift = consumer(archive, cursor, endpoints.http, image);
+            drift.arg("--second-marker").arg((MARKER + 1).to_string());
+            let out = run(drift).await?;
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(serde_json::from_slice::<Json>(&out.stdout)?, receipts[0]);
+            let conflict: Json = serde_json::from_slice(&out.stderr)?;
+            assert_eq!(
+                conflict,
+                serde_json::json!({
+                    "external_id": receipts[1]["external_id"],
+                    "marker": {"partition": 8, "id": (MARKER + 1).to_string()},
+                    "http": 409,
+                    "response": {"api": "velagraph.http.preview1", "error": {"code": "identity_mismatch"}}
+                })
+            );
+            assert_eq!(fs::read(cursor)?, original);
+            let latest = read.open(None).await;
+            assert_eq!(latest.version, baseline + 2);
+            assert_eq!(contents(&read, &latest).await, reference.data_contents);
+            evidence(&read, &latest, image, new, [after; 2]).await;
+            read.close(latest).await;
+            released(&read, active, old).await;
+            assert_eq!(contents(&read, &old_session).await, reference.old_contents);
+            eprintln!(
+                "cold retry V{previous}, shard 7 receipt {}, shard 8 conflict {conflict}, cursor={cursor_before}, active V{}",
+                receipts[0], active.graph_version
+            );
         }
         let mut cmd = consumer(archive, cursor, endpoints.http, image);
         if let Some(n) = stop {

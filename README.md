@@ -45,7 +45,9 @@ and snapshot selection.
 Go applications can also embed the local engine through the optional
 [`sdk/go/native`](docs/NATIVE_FFI.md) cgo package and versioned C ABI. It supports
 ordinary memory graphs, temporal RocksDB, prepared queries and controlled batches
-without a server. Packed results support owned Go objects or explicitly closed
+without a server. [Prepared ID batches](docs/NATIVE_FFI.md#reusing-queries-across-ids-in-go)
+reuse the same queries for multiple IDs in one read view.
+Packed results support owned Go objects or explicitly closed
 views with zero-copy result access. Its Go package includes the ABI header for
 module/vendor consumers; the matching native library is supplied separately.
 This path has local consistency and shared-process failure
@@ -135,6 +137,8 @@ peers return `Unsupported` at begin.
 
 Local temporal queries support reusable parsed plans, typed bindings and
 [bounded query reuse](docs/TEMPORAL_STORE.md#query-reuse-and-typed-bindings).
+When the IDs and keys are known, [vertex property projection](docs/TEMPORAL_VERTEX_PROPERTIES.md)
+reads multiple keys per vertex in one temporal view and preserves missing cells.
 For repeated local reads at a fixed version, [materialized temporal reads](docs/MATERIALIZED_TEMPORAL_READS.md)
 trade explicit construction and memory costs for in-memory queries. These models
 do not refresh themselves. See [performance evidence](docs/PERFORMANCE_EVIDENCE.md)
@@ -242,6 +246,7 @@ Standard Gremlin / typed graph mutations
 | --- | --- |
 | `src/graph.rs`, `src/graph_records.rs` | Local transactions and D1-backed graph records |
 | `src/gremlin.rs` | Official-parser query planning/execution |
+| `src/temporal_store/query/properties.rs` | Local fixed-version and valid-time vertex property reads |
 | `crates/d2-raft/` | Durable storage-node and consensus foundations |
 | `crates/replicated-graph/` | Routing, observed/managed APIs, query coordination and CLI |
 | `crates/checkpoint-object-store/` | Experimental immutable checkpoint transport |
