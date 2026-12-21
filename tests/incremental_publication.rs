@@ -939,3 +939,6 @@ fn cancelling_an_in_progress_snapshot_never_installs_it() {
     active.apply(&before, &[], b"delta still admitted").unwrap();
     assert_eq!(active.read().unwrap().metadata(), b"delta still admitted");
 }
+
+#[path = "support/incremental_import.rs"]
+mod incremental_import;
