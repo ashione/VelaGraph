@@ -139,7 +139,13 @@ The process regression holds shard 8 at graph V2 while shard 7 advances to
 V3. During that gap both published targets reject new batches. After the
 original request resumes, G4 at offset 41 returns Pending for a floor of 90
 even though G3 served 90 and both checkpoints have native version 2. The
-test checks the same receipt and rows after restarting only the gateway.
+test also restarts the gateway with G3 and a different, valid G4 build
+at the same offset and native version. Both status and an exact retry
+still return the visible graph receipt. Fixed V3 names the original G4.
+That target is absent from the local configuration (IDENTITY_MISMATCH).
+Neither local build matches the release (QUERY_UNAVAILABLE). None of the
+three batch errors carries a graph version. Restarting with the original
+checkpoints restores the G4 rows before another Submit.
 An unrelated write then advances the graph to V4. The same G4 checkpoint
 still reports offset 41 and native version 2, now selected by graph V4.
 These are operator-provisioned checkpoints for one partition. This test
