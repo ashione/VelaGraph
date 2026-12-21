@@ -191,7 +191,7 @@ same client to attempt a fresh open after both surviving nodes apply the
 final membership. The old address is down and this open is unavailable.
 The verified V1 view on the successor is newly captured there.
 
-### Only the new side has a majority on the successor (Unix)
+### A single majority on the successor (Unix)
 
 ```sh
 cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
@@ -208,9 +208,9 @@ before this loss. Its pages still work during the gap, while a fresh open
 fails. The storage adapter reports `Timeout` with the original write ID.
 That result leaves the outcome unresolved.
 
-While the write is outstanding, the surviving follower answers a heartbeat
+While the write is outstanding, each surviving follower answers a heartbeat
 that references the proposed entry and still advertises the preceding
-commit index. Both live logs advance. The test then stops the witness
+commit index. All live logs advance. The test then stops the witness
 to inspect its closed RocksDB stores. The write is present beyond the
 commit and application markers and the applied membership is still joint.
 Reopening the two followers on their own disks restores both majorities.
@@ -219,9 +219,28 @@ entry with the same payload and leaves V2 unchanged. Explicit typed v1
 completion installs the three voters. All three disks and the retained
 V1 page are checked.
 
-This isolates the interval before the successor proposes stable membership.
-It does not cover a leader already replicating the final configuration,
-the opposite majority split, mixed binaries or separate hosts.
+To keep only the **old** majority, run the expansion case separately.
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::joint_interruption::joint_quorum::old_majority_alone_cannot_commit_joint_writes \
+  -- --exact --nocapture
+```
+
+Three initial voters add three learners through blocking typed v1 calls.
+Propose all six as voters. After the same interruption and re-election,
+stop two newcomers other than the successor. Two original voters and one
+newcomer remain, satisfying 2 of 3 but falling short at 3 of 6. This holds
+even when a newcomer wins. Check the exact pending write on both live
+follower links, the old V1 page and the fresh-open rejection. Stop one
+original follower to inspect its durable joint state. Restart those three
+followers on their own disks and check V2 before and after the retry.
+Explicit completion installs all six voters. Five live disks must agree.
+The outgoing leader stays offline and remains in the final roster.
+
+Both tests isolate the interval before the successor proposes stable
+membership. They do not cover a successor already replicating the final
+configuration, mixed binaries or separate hosts.
 
 ### Mixed-build joint interruption on Unix
 

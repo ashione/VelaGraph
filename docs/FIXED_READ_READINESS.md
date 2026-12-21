@@ -322,3 +322,24 @@ dispatch totals. `probes` counts Visibility dispatches on completed requests,
 including failed transports. No background refresh runs. The opt-in switch
 belongs to the test build's explicit alternate path. This does not evaluate
 the CLI voter-proof fallback, production polling or multi-host performance.
+
+## Reproduce a missing admission reply
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  session_capacity::read_capture::readiness_loss_is_local_to_new_captures \
+  -- --exact --show-output
+```
+
+Two local gateways share three storage processes. A test proxy holds a real
+shard 8 visibility response to gateway A at V5. While A's gRPC probe waits,
+A reports live, serves its retained V4 page and rejects a second HTTP probe
+with 429. Gateway B independently captures V5.
+
+The proxy then drops selected replies to A after checking leader term,
+incarnation and applied prefix. New readiness and exact V5 requests fail
+with HTTP 503 or gRPC `UNAVAILABLE`. After forwarding resumes, A captures
+V5 and returns all three paths. A still owns the original V4 page, and B
+rejects its cursor throughout the ownership checks. This exercises lost
+admission replies on one host. It does not simulate a lagging database,
+automatic traffic routing or session migration.
