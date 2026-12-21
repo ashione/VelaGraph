@@ -137,6 +137,11 @@ fixture, not a storage label or optimization rule.
 
 ## Official Gremlin point-query integration
 
+For typed point reads with known IDs and property keys,
+[vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md) uses the same
+revision lookup and validation in a single view. Use Gremlin for traversal,
+predicates and label filtering.
+
 ### Query reuse and typed bindings
 
 Related performance work: [#336](https://github.com/ashione/VelaGraph/issues/336).

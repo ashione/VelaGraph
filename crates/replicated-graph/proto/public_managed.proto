@@ -56,6 +56,7 @@ message Mutation {
     ReplaceEdge replace_edge = 8;
     ConditionalVertexBatch patch_vertices_if = 9;
     ConditionalEdgeBatch patch_edges_if = 10;
+    ConditionalMixedBatch patch_mixed_if = 11;
   }
 }
 // Reuse the same nonzero 16-byte external_id AND exact domain mutation after
@@ -220,3 +221,10 @@ message DirectoryVertexResponse {
 
 message ConditionalVertexBatch { repeated ConditionalPatch rows = 1; }
 message ConditionalEdgeBatch { repeated ConditionalPatch rows = 1; }
+
+// One partition, both lists nonempty, four rows total at most.
+// Each list's order is part of replay identity.
+message ConditionalMixedBatch {
+  repeated ConditionalPatch vertices = 1;
+  repeated ConditionalPatch edges = 2;
+}

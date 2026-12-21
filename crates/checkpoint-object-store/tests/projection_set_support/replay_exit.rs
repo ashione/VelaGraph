@@ -163,10 +163,46 @@ fn inspect_beta(dir: &Path, partial: bool) {
     }
 }
 
+// Keep the final targets available but make any repair by replay impossible.
+struct WatermarksOnly<'a> {
+    cuts: &'a [Position],
+    sampled: bool,
+}
+
+impl ReplaySource for WatermarksOnly<'_> {
+    fn watermarks(&mut self) -> velagraph::Result<Vec<Position>> {
+        self.sampled = true;
+        Ok(self
+            .cuts
+            .iter()
+            .map(|&cut| Position {
+                offset: cut.offset + 3,
+                ..cut
+            })
+            .collect())
+    }
+
+    fn next_after(&mut self, _: Position) -> velagraph::Result<Option<Event>> {
+        panic!("admission after completed replay must not fetch an event")
+    }
+}
+
+fn admit_without_replay<'r>(
+    replica: &'r ReplayReplica,
+    cuts: &[Position],
+) -> Option<ServingProjection<'r>> {
+    let mut source = WatermarksOnly {
+        cuts,
+        sampled: false,
+    };
+    let handle = replica.admit(&mut source, &control()).unwrap();
+    assert!(source.sampled, "admission skipped the current watermarks");
+    handle
+}
+
 fn verify(replica: &ReplayReplica, cuts: &[Position]) {
     let ctl = control();
-    let mut source = Feed::new(cuts, 42);
-    let h = replica.admit(&mut source, &ctl).unwrap().unwrap();
+    let h = admit_without_replay(replica, cuts).unwrap();
     for &pos in cuts {
         let part = pos.partition;
         let (version, ids): (u64, &[u64]) = match part.pair {
@@ -210,6 +246,69 @@ fn verify(replica: &ReplayReplica, cuts: &[Position]) {
     }
 }
 
+#[test]
+#[ignore = "fresh process opening the completed replica without replay"]
+fn completed_reader() {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        return;
+    };
+    for (name, cuts) in roster() {
+        let replica = open(&dir, &name);
+        for &cut in &cuts {
+            let actual = replica.position(cut.partition).unwrap();
+            assert_eq!(
+                actual,
+                Position {
+                    offset: cut.offset + 3,
+                    ..cut
+                }
+            );
+            eprintln!(
+                "cold {name} pair={} durable={}",
+                cut.partition.pair, actual.offset
+            );
+        }
+        verify(&replica, &cuts);
+    }
+    // A zero-match libtest invocation cannot produce this acknowledgement.
+    let mut marker = fs::File::create_new(dir.join("verified.pid")).unwrap();
+    write!(marker, "{}", std::process::id()).unwrap();
+}
+
+fn reopen_completed(dir: &Path) {
+    let marker = dir.join("verified.pid");
+    assert!(!marker.try_exists().unwrap());
+    let mut reader = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "replay_exit::completed_reader",
+            "--nocapture",
+        ])
+        .env(ROOT, dir)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = reader.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if start.elapsed() >= BOUND {
+            reader.kill().unwrap();
+            reader.wait().unwrap();
+            panic!("completed replica did not reopen");
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read_to_string(marker).unwrap(), reader.id().to_string());
+    eprintln!(
+        "fresh reader pid={} verified both databases with watermarks only",
+        reader.id()
+    );
+}
+
 #[tokio::test]
 async fn killed_replay_preserves_partial_rows_before_redelivery() {
     let tmp = tempfile::tempdir().unwrap();
@@ -241,7 +340,14 @@ async fn killed_replay_preserves_partial_rows_before_redelivery() {
     let alpha = open(&candidate, "alpha");
     let beta = open(&candidate, "beta");
     let part = cut(3).partition;
-    assert_eq!(open(&reference, "beta").position(part).unwrap(), cut(3));
+    for (name, cuts) in &plan {
+        let untouched = open(&reference, name);
+        for &cut in cuts {
+            assert_eq!(untouched.position(cut.partition).unwrap(), cut);
+        }
+        assert!(admit_without_replay(&untouched, cuts).is_none());
+        eprintln!("{name} untouched denied with watermarks only");
+    }
     assert_eq!(
         beta.position(part).unwrap(),
         Position {
@@ -283,4 +389,6 @@ async fn killed_replay_preserves_partial_rows_before_redelivery() {
         eprintln!("{name} after duplicate first events");
         verify(actual, cuts);
     }
+    drop((alpha, beta));
+    reopen_completed(&candidate);
 }

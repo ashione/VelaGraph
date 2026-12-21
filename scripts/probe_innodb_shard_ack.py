@@ -54,8 +54,11 @@ def deliver(args):
         vertex = args.root_vertex + shard_index
         key = [sql["graph"]["projection"]["source"], args.root_vertex, tx["gtid"], partition]
         external_id = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:32]
+        marker = args.marker
+        if shard_index == 1 and args.second_marker is not None:
+            marker = args.second_marker
         rows = [row(partition, vertex, "amount", before, after),
-                row(partition, args.marker, "source_cut", coordinate(start), coordinate(tx["end"]))]
+                row(partition, marker, "source_cut", coordinate(start), coordinate(tx["end"]))]
         dataset = bytes(sql["graph"]["projection"]["source"]).hex()
         rows[1]["conditions"]["dataset"] = {"type": "value", "value": {"type": "text", "value": dataset}}
         require(source_id == shard_index + 1, "unexpected source row")
@@ -70,6 +73,9 @@ def deliver(args):
             require(code == 200, f"status HTTP {code}: {body}")
             receipt = body["result"]
             if receipt["status"] == {"type": "absent"}:
+                if observed:
+                    # Keep the partial status evidence separate from successful Submit output.
+                    raise SystemExit(json.dumps({"confirmed": observed, "absent": receipt}))
                 raise SystemExit("retained delivery has no original receipt")
             require(receipt["external_id"] == request["external_id"] and receipt["transaction_id"]
                     and receipt["status"]["type"] == "committed" and receipt["status"]["visible"],
@@ -79,6 +85,10 @@ def deliver(args):
     for shard_index, request in enumerate(requests):
         external_id = request["external_id"]
         code, body = post(args.address, "submit", request)
+        if code == 409 and body["error"]["code"] == "identity_mismatch":
+            target = request["mutation"]["rows"][1]["vertex"]
+            raise SystemExit(json.dumps({"external_id": external_id, "marker": target,
+                                         "http": code, "response": body}))
         if code == 409 and body["error"]["code"] == "precondition_failed":
             status, lookup = post(args.address, "status", request)
             require(status == 200 and lookup["result"]["status"] == {"type": "absent"},
@@ -117,6 +127,8 @@ if __name__ == "__main__":
     parser.add_argument("root_vertex", type=int)
     parser.add_argument("marker", type=int)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--second-marker", type=int,
+                      help="override shard 8 marker for the recovery mapping control")
     mode.add_argument("--redeliver-applied", action="store_true")
     mode.add_argument("--kill-after", type=int, choices=[1, 2])
     parser.add_argument("--basedir", type=Path, default=Path("/usr"))

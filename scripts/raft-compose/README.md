@@ -185,6 +185,15 @@ python3 scripts/raft-compose/verify_hosted_evidence.py /path/to/extracted-artifa
   --member-sha256 "$member_digest" --gateway-sha256 "$gateway_digest"
 ```
 
+For an independent runtime check, add `--image-id "$image_id"` to that command.
+Capture `image_id=$(docker image inspect --format '{{.Id}}' "$RUNTIME_IMAGE")`
+on the producer after pulling the pinned image and before starting the drills.
+Keep this value separately from the archive. A registry digest and a local
+Docker image ID can differ. Both default reports must match the supplied ID.
+Success includes `verified_image_id`. Without the flag the validator checks
+only that the two image IDs agree and have the expected format. Legacy
+content-only inspection cannot be combined with this flag.
+
 Supply the expected checkout, tree, Actions run/attempt and independent binary
 digests from the build. CI hashes the Cargo-selected test executable and the
 graph-service binary before running either Compose fixture. The validator runs
@@ -361,6 +370,13 @@ process IDs, affected links, active stream and rejection counts, exact reads
 and receipts, terms, and both elapsed times. Elapsed time from the initial
 cut includes the intentional fault hold; the acceptance timer starts at
 partial heal. See `network-cut.json` in the printed evidence directory.
+
+If an HTTP error stops fixture loading before the cut, the failed report
+records `seed_failure` with the one-based write position, operation, external
+ID, previously visible ordinals, HTTP status and an allowlisted gateway
+error code (null if unrecognized or unreadable). The loader stops without
+retrying. The failing write's commit status remains unknown. The report adds
+`request` for edge 21 only once the witness holds its Prepare.
 
 This is a separate **single-host loopback** drill, not another Compose run,
 automatic routing, a multi-host network fault, or a production availability

@@ -5,6 +5,7 @@ use raft::raft_service_client::RaftServiceClient;
 use raft::raft_service_server::{RaftService, RaftServiceServer};
 use std::os::unix::process::ExitStatusExt;
 use std::sync::OnceLock;
+use std::time::Instant;
 use tonic::{Request, Response, Status};
 
 struct Cut {
@@ -13,8 +14,15 @@ struct Cut {
     desired: BTreeSet<u64>,
 }
 
+struct HeartbeatProbe {
+    target: u64,
+    previous: raft::LogId,
+    first_success: OnceLock<(Instant, raft::Vote, raft::LogId)>,
+}
+
 #[derive(Clone)]
 struct Relay {
+    heartbeat: Arc<OnceLock<HeartbeatProbe>>,
     upstream: RaftServiceClient<tonic::transport::Channel>,
     cut: Arc<OnceLock<Cut>>,
     held: watch::Sender<Option<(raft::LogId, raft::LogId)>>,
@@ -59,7 +67,22 @@ impl RaftService for Relay {
                 }
             }
         }
-        self.upstream.clone().append(r).await
+        let probe = self.heartbeat.get().filter(|p| {
+            a.entries.is_empty() && a.target == p.target && a.previous == Some(p.previous)
+        });
+        let (vote, committed) = (a.vote, a.committed);
+        let response = self.upstream.clone().append(r).await?;
+        if let (
+            Some(p),
+            Some(vote),
+            Some(committed),
+            Some(raft::append_response::Result::Success(_)),
+        ) = (probe, vote, committed, response.get_ref().result)
+        {
+            p.first_success
+                .get_or_init(|| (Instant::now(), vote, committed));
+        }
+        Ok(response)
     }
 }
 
@@ -129,19 +152,42 @@ async fn pre423_voter_survives_joint_leader_exit() -> anyhow::Result<()> {
     timeout(Duration::from_secs(90), scenario(Some(binary.as_ref()))).await?
 }
 
-async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
-    let addresses = reserve_addresses(12).await?;
-    let (nodes, remainder) = addresses.as_chunks::<4>();
-    ensure!(nodes.len() == 3 && remainder.is_empty());
+#[path = "joint_quorum.rs"]
+mod joint_quorum;
+
+struct Routes {
+    heartbeats: Vec<Arc<OnceLock<HeartbeatProbe>>>,
+    cut: Arc<OnceLock<Cut>>,
+    seen: watch::Receiver<Option<(raft::LogId, raft::LogId)>>,
+    peers: Vec<SocketAddr>,
+    _servers: JoinSet<Result<(), tonic::transport::Error>>,
+}
+
+impl Routes {
+    fn bootstrap(&self, count: usize) -> String {
+        self.peers[..count]
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| format!("{}={addr}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+async fn routes(nodes: &[[SocketAddr; 4]]) -> anyhow::Result<Routes> {
     let cut = Arc::new(OnceLock::new());
-    let (held, mut seen) = watch::channel(None);
+    let (held, seen) = watch::channel(None);
+    let mut heartbeats = Vec::new();
     let mut relays = JoinSet::new();
     let mut peers = Vec::new();
-    for (i, endpoints) in nodes.iter().enumerate() {
+    for endpoints in nodes {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        peers.push(format!("{}={}", i + 1, listener.local_addr()?));
+        peers.push(listener.local_addr()?);
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", endpoints[0]))?;
+        let heartbeat = Arc::new(OnceLock::new());
+        heartbeats.push(heartbeat.clone());
         let relay = Relay {
+            heartbeat,
             upstream: RaftServiceClient::new(endpoint.connect_lazy()),
             cut: cut.clone(),
             held: held.clone(),
@@ -152,7 +198,28 @@ async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
     }
-    let bootstrap = peers.join(",");
+
+    Ok(Routes {
+        heartbeats,
+        cut,
+        seen,
+        peers,
+        _servers: relays,
+    })
+}
+
+async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let addresses = reserve_addresses(12).await?;
+    let (nodes, remainder) = addresses.as_chunks::<4>();
+    ensure!(nodes.len() == 3 && remainder.is_empty());
+    let routes = routes(nodes).await?;
+    let bootstrap = routes.bootstrap(nodes.len());
+    let Routes {
+        cut,
+        mut seen,
+        _servers,
+        ..
+    } = routes;
     let mut dirs = Vec::new();
     let mut processes = Vec::new();
     for (i, endpoints) in nodes.iter().enumerate() {

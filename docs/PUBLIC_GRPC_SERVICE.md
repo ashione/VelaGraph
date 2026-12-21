@@ -133,6 +133,12 @@ local replay ahead of a witnessed publication do not supply this evidence.
 An ordinary ready result can still be used under its existing local contract.
 Never substitute a write ordinal or a read from another call.
 
+For example, a batch can read local offset 58 while the selected release
+still covers offset 46. If publication reaches 58 before that call returns,
+the earlier response still lacks a published graph version. A fresh call
+can return identical rows, offset and partition version with a graph version.
+Keep that version with the fresh response only.
+
 The caller must establish the batch's membership and mapping independently.
 This observation describes one configured release record in one managed cohort.
 It does not attest to every source change, retain a graph session for future
@@ -186,6 +192,15 @@ uses `ConditionalEdgeBatch.rows` with the same limits. Each row's entity
 identifies a distinct edge by source partition and edge ID. All source and
 target endpoints must share one partition. The server checks every row at
 one certified version and admits a single property-only transaction.
+`Mutation.patch_mixed_if` (field 11) takes a `ConditionalMixedBatch` with
+nonempty `vertices` and `edges` lists. Each contains ordered `ConditionalPatch`
+rows. At most four rows combined may target one partition. Each edge's
+target must also be local. IDs are unique per kind. The two lists produce
+one plan and one receipt. Preserve both lists in order for replay.
+Earlier wire tags are unchanged. Upgrade gateways before using field 11.
+Rust consumers matching the public mutation enum exhaustively must handle
+the additional variant when updating the library.
+
 Submit, Status and Abort share the same
 batch identity with the [HTTP preview](PUBLIC_HTTP_PREVIEW.md).
 
@@ -256,6 +271,44 @@ also expose the five lifecycle actions through the shared [HTTP preview](PUBLIC_
 The library Gateway now binds this typed service instead of JSON/TCP; #218
 remains open for cross-language, compatibility and service-surface evidence;
 graph library transport retirement is complete in #279.
+
+### Sharing a source offset across disjoint vertex updates
+
+A Rust adapter can dedicate one existing vertex to a stream and update it
+in the same `PatchVerticesIf` as one to three other vertices. For example,
+if the first event updates vertices 2 and 3 and the second only updates 4,
+checking vertex 4 alone cannot detect a missed first event. Use the same
+marker for both events. Provision it with a nonempty text `dataset` and
+nonnegative integer `generation` and `source_offset` properties.
+
+```rust
+use replicated_graph::managed_gateway::{Entity, Operation, VertexBatchProgress};
+
+// rows contains the ordered ConditionalVertexPatch values for the data.
+let write = VertexBatchProgress {
+    marker: Entity { partition: 7, id: 1 },
+    dataset: "orders".into(),
+    generation: 3,
+    expected_offset: 17,
+    next_offset: 41,
+}.into_write(external_id, rows)?;
+let receipt = client.request(Operation::Submit(write.clone()), budget).await?;
+```
+
+The builder prepends the marker and checks row count, common partition,
+distinct IDs, conditions and increasing offsets. The encoded request size
+limit and final patch checks still apply at submission. The gateway checks
+all three marker properties and every data condition together.
+Preserve the exact write for
+`Operation::Status` and replay, including its external ID and row order.
+Use one fixed session to read the marker and data at the same graph version.
+An old receipt identifies its original decision even after later progress.
+
+The adapter must protect this ordinary vertex from unrelated writes, choose
+stable unique request IDs and verify source continuity. The offset may jump
+and does not encode a graph version. This convention covers one partition
+and vertex properties only. It provides no global ingestion status or
+independent proof of the source history.
 
 ### Guarding a caller-owned generation pointer
 

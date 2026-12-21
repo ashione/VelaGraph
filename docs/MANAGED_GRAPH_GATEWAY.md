@@ -42,7 +42,7 @@ retry. The TraversePage operation retains its immutable-result cursor contract.
 Submit accepts a nonzero external 128-bit request ID and one of:
 
 - CreateVertex, CreateEdge, PatchVertex, PatchEdge, DeleteEdge, and the additive
-  conditional PatchVertexIf / PatchEdgeIf and batched PatchVerticesIf / PatchEdgesIf described below.
+  conditional PatchVertexIf / PatchEdgeIf and batched PatchVerticesIf / PatchEdgesIf / PatchMixedIf described below.
 - [ReplaceEdge](MANAGED_EDGE_REPLACEMENT.md) atomically deletes one live edge and
   creates a distinct qualified edge identity, validating all endpoints at one V.
 - Property values are tagged Null/Integer/Real/Text/Boolean. Integer 1 and real
@@ -101,6 +101,13 @@ admission assigns one transaction and one graph ordinal to the batch. The row
 order is part of the durable command. The existing encoded request, operation
 and byte limits also apply to the complete batch.
 
+PatchMixedIf requires both typed lists. It checks vertices then edges in
+list order against one authenticated snapshot, with a combined maximum
+of four rows in one partition. IDs must be distinct within each list.
+Both lists share one sequence check, one commit and one receipt. Reusing
+a request ID with changed values or order in either list conflicts.
+The single-kind commands still reject mixed rows.
+
 PatchEdgesIf uses the same ordered batch contract for one to four distinct
 live edges. Every source record and target reverse guard must belong to
 the same partition. The planner checks the existing reverse index and
@@ -151,6 +158,22 @@ condition under the same external ID conflicts. Existing mutation canonical
 bytes, Plan format, disk/Raft formats and protocol version remain unchanged.
 Older gateways reject the new mutation variants; deploy supporting gateway
 binaries before using them. This is not a mixed-version availability guarantee.
+
+**Committed batch replay after conditions match again.** In the public process
+regression, the first HTTP response is withheld after a four-edge write at V9.
+Another conditional batch restores the V8 amounts at V10. A second gateway
+starts at that point. Its first request replays the HTTP command over gRPC
+without a preceding Status lookup. The retry must return the V9 transaction
+without changing V10. Removing only the last row's satisfied null condition
+under the old ID conflicts. With a fresh ID the original mutation can commit
+at V11. The first gateway keeps its V8, V9 and V10 reads throughout. This
+covers one partition and an application request ID. It does not establish
+a source watermark.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  edge_batch::committed_batch_is_not_reapplied_when_conditions_match_again -- --exact --nocapture
+```
 
 Tests cover the type/presence matrix, signed zero, canonical identity, strict
 wire fields and bounds; retained old V; one winner among competing updates;

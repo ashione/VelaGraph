@@ -1,4 +1,4 @@
-//! Abrupt publisher exit immediately before the immutable set object is created.
+//! Abrupt publisher exit during member upload or before immutable set creation.
 use super::*;
 use object_store::{local::LocalFileSystem, PutPayload};
 use std::{
@@ -87,6 +87,15 @@ pub(super) fn check_ready(root: &Path, delta: u64) {
     }
 }
 
+fn member_id(name: &str) -> String {
+    sha(format!("projection-set-v1/next/{name}").as_bytes())
+}
+
+fn member_key(name: &str) -> Key {
+    let id = member_id(name);
+    Key::from(format!("fixture/projections/{id}/checkpoint.json"))
+}
+
 fn observe(key: &Key, payload: &PutPayload) {
     if key.as_ref().contains("/blobs/") {
         BLOB_PUTS.fetch_add(1, Ordering::Relaxed);
@@ -104,6 +113,21 @@ fn observe(key: &Key, payload: &PutPayload) {
             let mut file = fs::File::create_new(root.join("objects").join(key.as_ref())).unwrap();
             file.write_all(&wrong).unwrap();
             fs::write(root.join("raced"), wrong).unwrap();
+        }
+    }
+    if std::env::var(PHASE).unwrap() == "interrupt-beta" && key.as_ref().contains("/blobs/") {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let objects = root.join("objects");
+        if objects.join(member_key("alpha").as_ref()).is_file()
+            && !objects.join(key.as_ref()).try_exists().unwrap()
+        {
+            let bytes: bytes::Bytes = payload.clone().into();
+            let digest = sha(&bytes);
+            assert_eq!(key.as_ref(), format!("fixture/blobs/{digest}"));
+            fs::write(root.join("blocked.tmp"), digest).unwrap();
+            fs::rename(root.join("blocked.tmp"), root.join("blocked")).unwrap();
+            std::thread::sleep(Duration::from_secs(45));
+            panic!("supervisor missed the beta chunk barrier");
         }
     }
     if *key == object("next") && std::env::var(PHASE).unwrap() == "interrupt" {
@@ -139,9 +163,12 @@ async fn worker() {
         ProjectionCheckpointReader::new(backend.clone(), "fixture".into(), Limits::default())
             .unwrap();
     let sealed = root.join("next");
-    if std::env::var(PHASE).unwrap() == "interrupt" {
+    if matches!(
+        std::env::var(PHASE).unwrap().as_str(),
+        "interrupt" | "interrupt-beta"
+    ) {
         store.upload_set(&sealed, "next", &plan(10)).await.unwrap();
-        panic!("publisher passed the final PUT barrier");
+        panic!("publisher passed the PUT barrier");
     }
     let old: Receipt =
         serde_json::from_slice(&fs::read(root.join("old-receipt")).unwrap()).unwrap();
@@ -152,10 +179,9 @@ async fn worker() {
         manifest_sha256: sha(&proposed),
     };
     for name in ["alpha", "beta"] {
-        let id = sha(format!("projection-set-v1/next/{name}").as_bytes());
-        let key = Key::from(format!("fixture/projections/{id}/checkpoint.json"));
+        let key = member_key(name);
         let member = backend.get(&key).await.unwrap().bytes().await.unwrap();
-        assert_eq!(draft["members"][name]["checkpoint_id"], id);
+        assert_eq!(draft["members"][name]["checkpoint_id"], member_id(name));
         assert_eq!(draft["members"][name]["manifest_sha256"], sha(&member));
     }
     let absent = root.join("unpublished");
@@ -305,6 +331,11 @@ fn spawn_worker(root: &Path, phase: &str) -> Child {
 }
 
 #[tokio::test]
+async fn killed_after_first_member_resumes_only_missing_chunks() {
+    publisher_exit("partial").await;
+}
+
+#[tokio::test]
 async fn killed_before_set_create_recovers_old_and_resumes_sealed_members() {
     publisher_exit("recover").await;
 }
@@ -359,9 +390,14 @@ async fn publisher_exit(phase: &str) {
     fs::write(root.join("old-receipt"), serde_json::to_vec(&old).unwrap()).unwrap();
     fs::remove_dir_all(root.join("old")).unwrap();
     let old_blobs = blob_names(root);
-    let mut child = spawn_worker(root, "interrupt");
+    let (interrupt, marker) = if phase == "partial" {
+        ("interrupt-beta", "blocked")
+    } else {
+        ("interrupt", "proposed.json")
+    };
+    let mut child = spawn_worker(root, interrupt);
     let start = Instant::now();
-    while !root.join("proposed.json").exists() {
+    while !root.join(marker).exists() {
         assert!(
             child.try_wait().unwrap().is_none(),
             "publisher exited before barrier"
@@ -369,14 +405,18 @@ async fn publisher_exit(phase: &str) {
         if start.elapsed() > Duration::from_secs(30) {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("publisher failed to reach final PUT");
+            panic!("publisher failed to reach {marker}");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     child.kill().unwrap();
     let exit = child.wait().unwrap();
     assert_eq!(exit.signal(), Some(9));
-    eprintln!("publisher pid={} signal=9 before set PUT", child.id());
+    eprintln!("publisher pid={} signal=9 barrier={marker}", child.id());
+    if phase == "partial" {
+        resume_partial(root, &old).await;
+        return;
+    }
     if phase.ends_with("repair") || phase.ends_with("race") {
         let populated = blob_names(root);
         let digest = populated
@@ -395,4 +435,96 @@ async fn publisher_exit(phase: &str) {
         fs::write(root.join("damaged-digest"), digest).unwrap();
     }
     assert!(spawn_worker(root, phase).wait().unwrap().success());
+}
+
+fn chunks(bytes: &[u8]) -> BTreeSet<String> {
+    let manifest: Value = serde_json::from_slice(bytes).unwrap();
+    manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|file| file["chunks"].as_array().unwrap())
+        .map(|chunk| chunk["sha256"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn resume_partial(root: &Path, old: &Receipt) {
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    let backend = Arc::new(store::ObservedStore::observing(
+        LocalFileSystem::new_with_prefix(root.join("objects")).unwrap(),
+        |key, _| {
+            if key.as_ref().starts_with("fixture/blobs/") {
+                ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    ));
+    let alpha = member_key("alpha");
+    let first = backend.get(&alpha).await.unwrap().bytes().await.unwrap();
+    let blocked = fs::read_to_string(root.join("blocked")).unwrap();
+    for key in [
+        member_key("beta"),
+        object("next"),
+        Key::from(format!("fixture/blobs/{blocked}")),
+    ] {
+        assert!(matches!(
+            backend.head(&key).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+    let read = reader(backend.clone(), Limits::default());
+    restore(&read, &root.join("old-before"), old, 0).await;
+    let sealed = root.join("next");
+    assert!(!sealed.join("builder").try_exists().unwrap());
+    let before = blob_names(root);
+    let alpha_chunks = chunks(&first);
+    assert!(!alpha_chunks.is_empty() && alpha_chunks.is_subset(&before));
+    for digest in &alpha_chunks {
+        assert_eq!(
+            sha(&fs::read(root.join("objects/fixture/blobs").join(digest)).unwrap()),
+            *digest
+        );
+    }
+    let store = writer(backend.clone());
+    let start = ATTEMPTS.load(Ordering::Relaxed);
+    let receipt = store
+        .resume_upload_set(&sealed, "next", &plan(10))
+        .await
+        .unwrap();
+    let puts = ATTEMPTS.load(Ordering::Relaxed) - start;
+    let after = blob_names(root);
+    assert!(before.is_subset(&after));
+    let added = after.difference(&before).count() as u64;
+    assert!(after.contains(&blocked));
+    assert_eq!(backend.created_blobs.load(Ordering::Relaxed), added);
+    assert_eq!(puts, added);
+    let beta = backend
+        .get(&member_key("beta"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let beta_chunks = chunks(&beta);
+    assert!(beta_chunks.contains(&blocked));
+    assert_eq!(after, &before | &beta_chunks);
+    assert_eq!(
+        backend.get(&alpha).await.unwrap().bytes().await.unwrap(),
+        first
+    );
+    let manifest = backend
+        .get(&object("next"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(sha(&manifest), receipt.manifest_sha256);
+    let set: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(set["members"]["alpha"]["checkpoint_id"], member_id("alpha"));
+    assert_eq!(set["members"]["alpha"]["manifest_sha256"], sha(&first));
+    assert_eq!(set["members"]["beta"]["checkpoint_id"], member_id("beta"));
+    assert_eq!(set["members"]["beta"]["manifest_sha256"], sha(&beta));
+    restore(&read, &root.join("new-after"), &receipt, 10).await;
+    restore(&read, &root.join("old-after"), old, 0).await;
+    eprintln!("alpha={} beta_blocked={blocked} next={} chunk_puts={puts} new_chunks={added} old=[13,26,39] new=[23,36,49]", sha(&first), receipt.manifest_sha256);
 }

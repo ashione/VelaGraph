@@ -139,7 +139,13 @@ The process regression holds shard 8 at graph V2 while shard 7 advances to
 V3. During that gap both published targets reject new batches. After the
 original request resumes, G4 at offset 41 returns Pending for a floor of 90
 even though G3 served 90 and both checkpoints have native version 2. The
-test checks the same receipt and rows after restarting only the gateway.
+test also restarts the gateway with G3 and a different, valid G4 build
+at the same offset and native version. Both status and an exact retry
+still return the visible graph receipt. Fixed V3 names the original G4.
+That target is absent from the local configuration (IDENTITY_MISMATCH).
+Neither local build matches the release (QUERY_UNAVAILABLE). None of the
+three batch errors carries a graph version. Restarting with the original
+checkpoints restores the G4 rows before another Submit.
 An unrelated write then advances the graph to V4. The same G4 checkpoint
 still reports offset 41 and native version 2, now selected by graph V4.
 These are operator-provisioned checkpoints for one partition. This test
@@ -147,6 +153,42 @@ does not establish source batch coverage or a global ingestion status.
 
 ```sh
 cargo test --locked -p replicated-graph --test public_service_process   publication_guard::visibility::release_status_cannot_lend_a_retired_source_floor   -- --exact --nocapture
+```
+
+A second test terminates the gateway **during** the V3/V2 gap. The three
+storage processes stay up. Before retrying, the replacement gateway returns
+the same committed, non-visible receipt. A new fixed V2 session reads the G3
+release record. Opening V3 and observing either projection still fail, with
+no published graph version on either batch error. Retrying while shard 8 is
+blocked still cannot publish the batch. Once unblocked, the same ID returns
+the original transaction at ordinal 3 with visibility confirmed. G4 serves
+offset 41 at graph V3, and the new V2 session keeps the G3 record.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  publication_guard::visibility::gateway_restart_while_release_is_committed_but_not_visible \
+  -- --exact --nocapture
+```
+
+The cold-cohort case stops the gateway, coordinator and both participants
+during that same V3/V2 gap. All four exit before any restart. Each single-voter
+node reopens its original Raft and state databases without bootstrapping.
+The driver configures the replacement gateway with the new loopback endpoints
+and the same two sealed checkpoints. It blocks shard 8 consumption again
+before starting the gateway.
+
+Before any resubmission the public status must return the original committed
+transaction with visibility still unconfirmed. A fresh V2 session reads G3,
+while V3 and both batch targets remain unavailable. A blocked retry preserves
+that result. After catch-up an exact duplicate leaves both prefixes at V3.
+G4 reports graph V3 only for a covered source floor, and the V2 session opened
+after restart still reads G3. This checks process loss on one host. It does
+not exercise power failure, automatic endpoint discovery or session migration.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  publication_guard::visibility::cold_cohort_preserves_the_unpublished_release \
+  -- --exact --nocapture
 ```
 
 ## Process acceptance scope
@@ -219,6 +261,28 @@ throughput. The public CLI's existing startup checks still apply; this test is
 not continuous readiness or load-balancer health discovery. Overload during removal, load-balancer discovery and
 job recovery have separate acceptance criteria in
 [#221](https://github.com/ashione/VelaGraph/issues/221).
+
+To check multiple outstanding `QueryService.Fetch` calls on one connection:
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  session_capacity::multiplex::one_channel_preserves_each_fetch_identity_and_owner \
+  -- --exact --show-output
+```
+
+A and B retain independent V4 results, each with edges [10, 11]. B also
+opens V5 with [9, 10, 11]. A one-connection test relay to B holds four
+complete HTTP/2 request streams before forwarding the original bytes.
+B returns edge 11 for its V4 second page and edge 10 for its V5 second
+page. A's session gets `SESSION_UNAVAILABLE`. Combining B's V4 session
+with A's cursor gets `IDENTITY_MISMATCH`. Both errors use
+`FAILED_PRECONDITION`. The client checks the v2 call identity on each
+success and rejection, finishes V5 and replays V4 on the same connection.
+A can still return its original page over HTTP.
+
+This checks concurrent outstanding calls on one host. A opens via HTTP.
+B opens both versions on a separate direct gRPC channel. Server execution
+order, automatic forwarding and session migration are outside this regression.
 
 To reproduce the two-process rolling-removal check on Linux, run this command
 twice. Each invocation starts new gateways and backend state.

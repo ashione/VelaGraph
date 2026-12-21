@@ -254,7 +254,17 @@ async fn main() -> anyhow::Result<()> {
                 Duration::from_secs(30),
             )
             .await
-            .context("bounded fixture import; unknown failures are not retried")?;
+            .with_context(|| {
+                // Batch numbers restart on each shard. Count only prior checked receipts.
+                format!(
+                    "bounded fixture import; unknown failures are not retried: \
+                     shard={} batch_zero_based={batch} ops={n} raw_bytes={raw_bytes} \
+                     prior_receipts={} elapsed={:?}",
+                    group.placement.shard,
+                    latencies.len(),
+                    t.elapsed()
+                )
+            })?;
             ensure!(
                 response
                     == d2_raft::D1Result::Write {

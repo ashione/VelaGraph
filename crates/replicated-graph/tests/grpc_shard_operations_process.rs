@@ -1164,7 +1164,17 @@ async fn cached_adapter_unknown_outcome(
     // Warm the same cached channel with a completed write, then lose its next reply.
     let warm = adapter.clone();
     let warm_request = request(11);
-    run_blocking(move || warm.batch_write(warm_request)).await??;
+    let started = std::time::Instant::now();
+    run_blocking(move || warm.batch_write(warm_request))
+        .await?
+        .with_context(|| {
+            // Transport counts include the handshake and cannot establish a commit.
+            format!(
+                "cached_adapter warm id=11 elapsed={:?} before_gate={:?}",
+                started.elapsed(),
+                proxy.evidence
+            )
+        })?;
     let before = direct.metadata(SHARD).await?.2;
     let pending_adapter = adapter.clone();
     let pending_request = request(12);

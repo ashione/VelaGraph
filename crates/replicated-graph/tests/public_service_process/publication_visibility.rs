@@ -118,6 +118,7 @@ async fn after_switch(
         g4.to_string()
     );
     let retired = point.observe_batch(batch(g3, 90)?).await.unwrap_err();
+    assert!(!retired.metadata().contains_key(GRAPH_VERSION));
     assert_eq!(retired.code(), tonic::Code::FailedPrecondition);
     assert_reason(&retired, pb::error_detail::Reason::IdentityMismatch);
     check_batch(&mut point, g4, 90, 41, 200, session.version).await?;
@@ -126,8 +127,114 @@ async fn after_switch(
     Ok(())
 }
 
+async fn reject_unpublished(
+    fixed: &mut Fixed,
+    point: &mut Point,
+    g3: &Value,
+    g4: &Value,
+) -> anyhow::Result<()> {
+    let unavailable = fixed.open(exact(3)).await.unwrap_err();
+    assert_eq!(unavailable.code(), tonic::Code::Unavailable);
+    assert_reason(
+        &unavailable,
+        pb::error_detail::Reason::RejectedOutcomeUncertain,
+    );
+    for (target, floor) in [(g3, 0), (g4, 0), (g4, 41)] {
+        let error = point
+            .observe_batch(batch(target, floor)?)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+        assert!(!error.metadata().contains_key(GRAPH_VERSION));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<()> {
+    exercise_release(Restart::AfterVisibility).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_restart_while_release_is_committed_but_not_visible() -> anyhow::Result<()> {
+    exercise_release(Restart::GatewayDuringLag).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_cohort_preserves_the_unpublished_release() -> anyhow::Result<()> {
+    exercise_release(Restart::CohortDuringLag).await
+}
+
+enum Restart {
+    AfterVisibility,
+    GatewayDuringLag,
+    CohortDuringLag,
+}
+
+async fn check_other_build(
+    dir: &Path,
+    config: &Path,
+    g3: &Value,
+    g4: &Value,
+    write: &Value,
+    ack: &Value,
+) -> anyhow::Result<()> {
+    // Cold gateway with two valid checkpoints but no build selected by the visible
+    // release. Even G4's graph, generation, partition, offset and version match.
+    let other = tempfile::tempdir_in(dir)?;
+    let shadow = admitted_release(other.path(), 4, 41, 999)?;
+    assert_ne!(shadow["lineage"], g4["lineage"]);
+    let mut expected_shadow = g4.clone();
+    expected_shadow["lineage"] = shadow["lineage"].clone();
+    assert_eq!(shadow, expected_shadow);
+    let mut alternate: Value = serde_json::from_slice(&fs::read(config)?)?;
+    let candidate = &mut alternate["projection_checkpoints"]["candidates"][1];
+    *candidate = shadow.clone();
+    candidate["path"] = json!(other.path().join("checkpoint"));
+    let path = dir.join("alternate.json");
+    fs::write(&path, serde_json::to_vec(&alternate)?)?;
+    let mut mismatch = ServiceProcess::start(&path, dir.join("alternate.stdout")).await?;
+    let channel = grpc_channel(mismatch.grpc).await?;
+    let mut fixed = Fixed::new(channel.clone());
+    let mut point = Point::new(channel);
+    for endpoint in [STATUS, SUBMIT] {
+        assert_eq!(
+            post(mismatch.address, endpoint, write.clone()).await?,
+            (200, ack.clone())
+        );
+        let latest = open(&mut fixed).await?;
+        assert_eq!(latest.version, 3);
+        assert_eq!(
+            property(&mut fixed, &latest, 1, "release").await?,
+            g4.to_string()
+        );
+
+        // The published target fails local admission. Both admitted targets
+        // pass that check but neither matches the fixed release record.
+        let missing = point.observe_batch(batch(g4, 41)?).await.unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
+        assert_reason(&missing, pb::error_detail::Reason::IdentityMismatch);
+        assert!(!missing.metadata().contains_key(GRAPH_VERSION));
+        for (target, floor) in [(&shadow, 41), (g3, 90)] {
+            let error = point
+                .observe_batch(batch(target, floor)?)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+            assert!(!error.metadata().contains_key(GRAPH_VERSION));
+        }
+        eprintln!(
+            "{endpoint} receipt={ack} fixed=V3 release=G4@41 published=IDENTITY_MISMATCH \
+             shadow/retired=QUERY_UNAVAILABLE no_graph_header=true"
+        );
+    }
+    drop((fixed, point));
+    mismatch.graceful_stop().await
+}
+
+async fn exercise_release(restart: Restart) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let old = tempfile::tempdir_in(dir)?;
@@ -137,27 +244,37 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
     let g4 = admitted_release(new.path(), 4, 41, 200)?;
     assert_eq!(g3["applied"]["partition"], g4["applied"]["partition"]);
     assert_ne!(g3["lineage"], g4["lineage"]);
-    let (c, a, b) = tokio::try_join!(
+    // Finish all spawns even on one startup error so every child has an owner.
+    let (c, a, b) = tokio::join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true)
-    )?;
-    let gate = Proxy::start(b.ready.control).await?;
-    let left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
-    let right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
+    );
+    let (mut c, mut a, mut b) = (c?, a?, b?);
+    let mut gate = Proxy::start(b.ready.control).await?;
+    let mut left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+    let mut right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
     let config = dir.join("service.json");
     let mut candidates = [g3.clone(), g4.clone()];
     candidates[0]["path"] = json!(old.path().join("checkpoint"));
     candidates[1]["path"] = json!(new.path().join("checkpoint"));
-    fs::write(
-        &config,
-        serde_json::to_vec(&json!({
-            "binding": binding(), "coordinator":{"endpoint":c.ready.control,"identity":identity(9)},
-            "members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},
-                       {"endpoint":gate.address,"identity":identity(8),"graph_endpoint":b.ready.graph}],
-            "projection_checkpoints":{"record":{"partition":7,"id":1},"candidates":candidates}
-        }))?,
-    )?;
+    let configure = |c: &NodeProcess,
+                     a: &NodeProcess,
+                     b: &NodeProcess,
+                     gate: &Proxy|
+     -> anyhow::Result<()> {
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "binding": binding(), "coordinator":{"endpoint":c.ready.control,"identity":identity(9)},
+                "members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},
+                           {"endpoint":gate.address,"identity":identity(8),"graph_endpoint":b.ready.graph}],
+                "projection_checkpoints":{"record":{"partition":7,"id":1},"candidates":candidates}
+            }))?,
+        )?;
+        Ok(())
+    };
+    configure(&c, &a, &b, &gate)?;
     let mut service = ServiceProcess::start(&config, dir.join("gateway.stdout")).await?;
     let addr = service.address;
     let channel = grpc_channel(service.grpc).await?;
@@ -209,18 +326,7 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         right.observe_read_visibility().await?.applied_prefix(),
         Some(2)
     );
-    let unavailable = fixed.open(exact(3)).await.unwrap_err();
-    assert_eq!(unavailable.code(), tonic::Code::Unavailable);
-    assert_reason(
-        &unavailable,
-        pb::error_detail::Reason::RejectedOutcomeUncertain,
-    );
-    for target in [&g3, &g4] {
-        let error = point.observe_batch(batch(target, 0)?).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unavailable);
-        assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
-        assert!(!error.metadata().contains_key(GRAPH_VERSION));
-    }
+    reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
     assert_eq!(
         property(&mut fixed, &pinned, 1, "release").await?,
         g3.to_string()
@@ -230,7 +336,82 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         gate.withheld()
     );
 
+    drop(point);
+    // Read the original decision on a fresh gateway before any resubmission.
+    let restart_during_lag = !matches!(restart, Restart::AfterVisibility);
+    let (channel, mut fixed, pinned) = if restart_during_lag {
+        let old_pid = service.child.id();
+        kill_and_wait(&mut service.child)?;
+        drop((channel, fixed));
+        if matches!(restart, Restart::CohortDuringLag) {
+            drop((left, right, gate));
+            for node in [&mut c, &mut a, &mut b] {
+                kill_and_wait(&mut node.child)?;
+            }
+            for (node, shard) in [(&mut c, 9), (&mut a, 7), (&mut b, 8)] {
+                reopen(node, shard).await?;
+            }
+            left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+            right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
+            gate = Proxy::start(b.ready.control).await?;
+            gate.pause_advances(true);
+            configure(&c, &a, &b, &gate)?;
+        }
+        service = ServiceProcess::start(&config, dir.join("lagging.stdout")).await?;
+        assert_ne!(old_pid, service.child.id());
+        assert_eq!(
+            post(service.address, STATUS, write.clone()).await?,
+            (200, ack.clone())
+        );
+        let channel = grpc_channel(service.grpc).await?;
+        let mut fixed = Fixed::new(channel.clone());
+        let mut point = Point::new(channel.clone());
+        reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
+        let session = fixed
+            .open(exact(2))
+            .await?
+            .into_inner()
+            .session
+            .context("cold V2")?;
+        assert_eq!(session.version, 2);
+        assert_ne!(session.incarnation, pinned.incarnation);
+        assert_eq!(
+            property(&mut fixed, &session, 1, "release").await?,
+            g3.to_string()
+        );
+        assert_eq!(
+            left.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        assert_eq!(
+            right.observe_read_visibility().await?.applied_prefix(),
+            Some(2)
+        );
+        eprintln!(
+            "before retry gateway={old_pid}->{} new_session=true prefixes=3/2 \
+             fixed2_release_record=G3@90 fixed3=unavailable both_batches=unavailable status={ack}",
+            service.child.id()
+        );
+
+        // Even the original Submit cannot make the release visible while the gate holds.
+        let withheld = gate.withheld();
+        assert_eq!(
+            post(service.address, SUBMIT, write.clone()).await?,
+            (200, ack.clone())
+        );
+        assert!(gate.withheld() > withheld);
+        reject_unpublished(&mut fixed, &mut point, &g3, &g4).await?;
+        eprintln!(
+            "blocked retry withheld={withheld}->{} still_not_visible=true",
+            gate.withheld()
+        );
+        (channel, fixed, session)
+    } else {
+        (channel, fixed, pinned)
+    };
+
     gate.pause_advances(false);
+    let addr = service.address;
     let mut expected = ack;
     expected["result"]["status"]["visible"] = json!(true);
     let (code, ack) = post(addr, SUBMIT, write.clone()).await?;
@@ -240,6 +421,19 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         right.observe_read_visibility().await?.applied_prefix(),
         Some(3)
     );
+    if matches!(restart, Restart::CohortDuringLag) {
+        // An exact duplicate must not create another graph version.
+        assert_eq!(post(addr, SUBMIT, write.clone()).await?, (200, ack.clone()));
+        assert_eq!(
+            left.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        assert_eq!(
+            right.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        eprintln!("duplicate_after_visibility=true prefixes=3/3 same_receipt=true");
+    }
     after_switch(channel, &g3, &g4).await?;
     check_go_batch(dir, service.grpc, &g4, 3)?;
     assert_eq!(
@@ -250,8 +444,13 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         "gateway={} pinned_graph=2 latest_graph=3 visible={ack}",
         service.child.id()
     );
-    drop((fixed, point));
+    drop(fixed);
     service.graceful_stop().await?;
+    if restart_during_lag {
+        return Ok(());
+    }
+
+    check_other_build(dir, &config, &g3, &g4, &write, &ack).await?;
 
     // Cold gateway, same sealed files and live cohort. No old session is reused.
     let mut cold = ServiceProcess::start(&config, dir.join("cold.stdout")).await?;
@@ -259,6 +458,10 @@ async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<(
         post(cold.address, STATUS, write.clone()).await?,
         (200, ack.clone())
     );
+    // Restoring the original binding alone suffices, before any further write.
+    let mut restored = Point::new(grpc_channel(cold.grpc).await?);
+    check_batch(&mut restored, &g4, 41, 41, 200, 3).await?;
+    drop(restored);
     assert_eq!(post(cold.address, SUBMIT, write).await?, (200, ack));
     after_switch(grpc_channel(cold.grpc).await?, &g3, &g4).await?;
     eprintln!(

@@ -90,6 +90,29 @@ sample cannot lower the position required for admission. Reopening the database
 requires a new authoritative sample. A permanent gap in
 retained history requires a newer complete baseline.
 
+### Reproducing a gap with a retained successor
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib \
+  managed_gateway::tests::projection::gap::retained_successor_cannot_skip_a_missing_middle_event \
+  -- --exact --nocapture
+```
+
+The test restores two copies of one local checkpoint at 41. The candidate
+applies 51, then sees the event at 94 while its declared predecessor 68 is
+missing. The existing fixed gRPC binding can still serve 51. ObserveBatch
+returns Pending without rows at 68 and 94. After the listener and database
+close, a fresh open must still refuse admission at 94. Supplying the original
+missing event allows replay to resume. The test checks the entire row ID
+set and the values at time zero against independent expectations on both
+copies before redelivering the original events to the candidate.
+
+The synthetic log uses immutable partition positions as event identities.
+Sparse offsets alone do not indicate loss. The predecessor link exposes the
+gap. This test covers one projection partition and its native version.
+It does not certify offset reuse with a different payload, a managed Submit
+request ID, a published graph version or a global ingestion position.
+
 ## Checking visibility of a submitted source event
 
 After full-roster admission, `ServingProjection::queryable_position(part, control)`
@@ -419,6 +442,25 @@ newly seeded copy. The source cursor still identifies the first binlog
 commit. Retries of an already-applied shard must return its original
 transaction and ordinal, not add another write.
 
+On the first cold reopen, a negative control supplies a separate cursor
+containing the uninterrupted run's end position for the same dataset and
+transaction. Only shard 7 has committed. The retained delivery check must
+identify its original receipt and the absent shard 8 request, then stop.
+Both cursor files, the partial graph and the old public release stay unchanged.
+The supervisor resumes from the original predecessor cursor. This tests
+an intentionally mismatched recovery input, not a cursor produced by the crash.
+
+On the second cold reopen both shard commits are durable. The cursor
+still points to the predecessor. A negative control changes only the
+destination marker vertex for shard 8 (`--second-marker`), keeping the
+archive, dataset and external IDs fixed. The first HTTP submission must
+return the original shard 7 receipt. The second must return HTTP 409
+`identity_mismatch`. The consumer stops without acknowledging the
+transaction. The supervisor checks the cursor bytes, full recovered
+contents and old release before retrying with the original mapping.
+The gateway checks command identity. The supervisor decides when to
+publish, and the gateway does not certify a source mapping.
+
 The third storage process dies after the consumer has synced the new cursor
 and its parent directory, before the caller publishes. The fourth process
 opens the old release and checks the recovered data against the uninterrupted
@@ -497,6 +539,35 @@ at timeout may finish on a blocking thread. Wait for the call to succeed before
 opening `ready/<member>/db`. Catch up and admit each replica against the retained
 source as above. Hosts exposing the set as a unit must wait for every member.
 
+#### Waiting for both restored databases before switching the managed route
+
+The host example below uses the same two-stream route convention as the joint
+publication test. A sealed set contains alpha (one mapped stream and one frozen
+empty partition) and beta (the other mapped stream). Both restore under
+`ready/`. The candidate graph at V7 is already directly queryable. Beta even
+has the expected amount at offset 8, but its retained successor at 9 is missing.
+
+After reopening both databases, the caller checks each build identity and
+samples its full roster. Alpha is admitted at [101, 53]. Beta is pending,
+so the caller withholds the route write. Fresh routed reads and a held G3
+session still return the original cross-shard path at V3. The raw latest V11
+has different amounts and neither path.
+
+After replaying beta's same-value event and reopening both databases again,
+the caller compares the admitted amounts to the pinned G4 graph. A single
+conditional route update at V12 selects V7. The held session still reads V3.
+
+```sh
+cargo test --locked -p replicated-graph --features projection-restore --lib managed_gateway::tests::cutover_tests::shared::vector::checkpoint_set::route_waits_for_both_restored_databases -- --exact --show-output
+```
+
+This one-host regression uses a local file object store, private RocksDB
+copies held quiescent during verification, and a loopback gRPC gateway.
+Only the two mapped positions are encoded on the route. The empty partition
+is checked locally. The host decides whether to submit the route change.
+The service does not enforce joint admission or supply a cross-database
+snapshot. Reopen here means closing and reopening the database handles.
+
 #### Aggregate restore limits with preflight on Unix
 
 With a space probe enabled, the reader checks the set's cumulative
@@ -536,8 +607,17 @@ alpha alone. Beta remains unavailable at 40 and 41.
 The test checks both copies against exact row IDs, ordered duplicate entries,
 a stored empty row and a missing row. The uninterrupted copy uses three
 events per partition per round. Final offsets and local versions must be
-16/V4, 29/V3 and 42/V4, including after duplicate delivery. The fixture uses
-a local in-memory object store and real RocksDB directories on one host.
+16/V4, 29/V3 and 42/V4, including after duplicate delivery.
+
+After replay completes, the parent closes the candidate and starts a new
+reader process on its original directories. The reader checks each durable
+cursor before admission and repeats the row and version checks. It must
+sample the final watermarks. Any request for a replay event fails the test.
+The same watermarks deny admission to each untouched database before the
+reference replay. The parent checks the reader's exit and matching process
+ID after verification.
+
+The fixture uses a local in-memory object store and real RocksDB directories on one host.
 It covers process death. Power loss, remote storage and atomic admission
 across databases remain outside this test.
 
@@ -612,6 +692,15 @@ uploaded. Fresh uploads keep the ordinary path. The periodic
 sealed member, before the same durable catalog acknowledgement. These are local
 file ObjectStore measurements, not remote throughput or a retention guarantee.
 
+The Unix regression `publisher_exit::killed_after_first_member_resumes_only_missing_chunks`
+stops the local publisher with SIGKILL after alpha's manifest is stored and
+before a missing beta chunk reaches the file backend. A fresh client checks
+that the chunk, beta receipt and set manifest are absent and restores the
+previous set. It resumes from the sealed files, checks the original alpha
+digest and both member references, and compares chunk PUT attempts
+with the exact set of newly created chunks. It restores both sets and checks all three partitions. This covers
+process exit on one host. Power loss and remote S3 failures are separate cases.
+
 **Possible provider digest contract.** A backend could return a provider-verified
 whole-object SHA-256, length and immutable version for the exact store, namespace
 and chunk key. The version must remain readable under the published reference
@@ -626,6 +715,22 @@ This interface is a proposal and has no provider implementation in this test.
 To reproduce, run the `publisher_exit::` tests in the `projection_sets` target
 with `--features projection-sets -- --nocapture --test-threads=1`. Each
 `io_phase` scopes the following per-key PUT, GET and response records.
+
+### Retrying with a different sealed member
+
+Once both member manifests exist, matching source positions alone cannot
+authorize a different sealed member on retry. The local regression below
+interrupts the set PUT before dispatch. A second beta checkpoint with different
+data at the same offset is valid under a fresh generation, but fails against
+the original beta manifest. Both manifests remain unchanged and the previous
+set restores. Putting back the original sealed member allows the retry to
+publish and restore all three partitions. This check covers members already
+written to the store. Callers must still preserve all sealed inputs.
+
+```sh
+cargo test --locked -p checkpoint-object-store --features projection-sets --test projection_sets \
+  generation_retry::sealed_retry_rejects_a_different_member_at_the_same_cut -- --exact --nocapture
+```
 
 ## Measuring recovery
 

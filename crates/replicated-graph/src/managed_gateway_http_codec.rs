@@ -264,6 +264,11 @@ enum MutationDto {
     PatchEdgesIf {
         rows: Vec<ConditionalEdgePatchDto>,
     },
+    /// One guarded update of existing vertices and edges on one partition.
+    PatchMixedIf {
+        vertices: Vec<ConditionalVertexPatchDto>,
+        edges: Vec<ConditionalEdgePatchDto>,
+    },
     DeleteEdge {
         edge: EntityDto,
     },
@@ -271,6 +276,24 @@ enum MutationDto {
         edge: EntityDto,
         replacement: EdgeDto,
     },
+}
+impl ConditionalVertexPatchDto {
+    fn domain(self) -> Result<ConditionalVertexPatch> {
+        Ok(ConditionalVertexPatch {
+            vertex: self.vertex.domain()?,
+            conditions: conditions(self.conditions)?,
+            patch: self.patch.domain()?,
+        })
+    }
+}
+impl ConditionalEdgePatchDto {
+    fn domain(self) -> Result<ConditionalEdgePatch> {
+        Ok(ConditionalEdgePatch {
+            edge: self.edge.domain()?,
+            conditions: conditions(self.conditions)?,
+            patch: self.patch.domain()?,
+        })
+    }
 }
 impl MutationDto {
     fn domain(self) -> Result<Mutation> {
@@ -315,25 +338,23 @@ impl MutationDto {
             Self::PatchVerticesIf { rows } => Mutation::PatchVerticesIf {
                 rows: rows
                     .into_iter()
-                    .map(|r| {
-                        Ok(ConditionalVertexPatch {
-                            vertex: r.vertex.domain()?,
-                            conditions: conditions(r.conditions)?,
-                            patch: r.patch.domain()?,
-                        })
-                    })
+                    .map(ConditionalVertexPatchDto::domain)
                     .collect::<Result<_>>()?,
             },
             Self::PatchEdgesIf { rows } => Mutation::PatchEdgesIf {
                 rows: rows
                     .into_iter()
-                    .map(|r| {
-                        Ok(ConditionalEdgePatch {
-                            edge: r.edge.domain()?,
-                            conditions: conditions(r.conditions)?,
-                            patch: r.patch.domain()?,
-                        })
-                    })
+                    .map(ConditionalEdgePatchDto::domain)
+                    .collect::<Result<_>>()?,
+            },
+            Self::PatchMixedIf { vertices, edges } => Mutation::PatchMixedIf {
+                vertices: vertices
+                    .into_iter()
+                    .map(ConditionalVertexPatchDto::domain)
+                    .collect::<Result<_>>()?,
+                edges: edges
+                    .into_iter()
+                    .map(ConditionalEdgePatchDto::domain)
                     .collect::<Result<_>>()?,
             },
             Self::DeleteEdge { edge } => Mutation::DeleteEdge {
@@ -1167,6 +1188,7 @@ mod tests {
             json!({"type":"patch_edge_if","edge":entity,"patch":patch,"conditions":conditions}),
             json!({"type":"patch_vertices_if","rows":[{"vertex":entity,"patch":patch,"conditions":conditions}]}),
             json!({"type":"patch_edges_if","rows":[{"edge":entity,"patch":patch,"conditions":conditions}]}),
+            json!({"type":"patch_mixed_if","vertices":[{"vertex":entity,"patch":patch,"conditions":conditions}],"edges":[{"edge":entity,"patch":patch,"conditions":conditions}]}),
             json!({"type":"delete_edge","edge":entity}),
             json!({"type":"replace_edge","edge":entity,"replacement":edge}),
         ];

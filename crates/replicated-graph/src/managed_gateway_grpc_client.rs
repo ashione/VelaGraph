@@ -805,6 +805,20 @@ fn conditions(values: &PropertyConditions) -> Result<Vec<pb::PropertyCondition>>
         })
         .collect()
 }
+fn vertex_row(row: &ConditionalVertexPatch) -> Result<pb::ConditionalPatch> {
+    Ok(pb::ConditionalPatch {
+        entity: Some(entity(&row.vertex)),
+        conditions: conditions(&row.conditions)?,
+        patch: Some(patch(&row.patch)?),
+    })
+}
+fn edge_row(row: &ConditionalEdgePatch) -> Result<pb::ConditionalPatch> {
+    Ok(pb::ConditionalPatch {
+        entity: Some(entity(&row.edge)),
+        conditions: conditions(&row.conditions)?,
+        patch: Some(patch(&row.patch)?),
+    })
+}
 pub(super) fn encode_write(
     context: Option<pb::Context>,
     write: &Write,
@@ -854,29 +868,17 @@ pub(super) fn encode_write(
             conditions: conditions(value)?,
         }),
         Mutation::PatchVerticesIf { rows } => Kind::PatchVerticesIf(pb::ConditionalVertexBatch {
-            rows: rows
-                .iter()
-                .map(|row| {
-                    Ok(pb::ConditionalPatch {
-                        entity: Some(entity(&row.vertex)),
-                        conditions: conditions(&row.conditions)?,
-                        patch: Some(patch(&row.patch)?),
-                    })
-                })
-                .collect::<Result<_>>()?,
+            rows: rows.iter().map(vertex_row).collect::<Result<_>>()?,
         }),
         Mutation::PatchEdgesIf { rows } => Kind::PatchEdgesIf(pb::ConditionalEdgeBatch {
-            rows: rows
-                .iter()
-                .map(|row| {
-                    Ok(pb::ConditionalPatch {
-                        entity: Some(entity(&row.edge)),
-                        conditions: conditions(&row.conditions)?,
-                        patch: Some(patch(&row.patch)?),
-                    })
-                })
-                .collect::<Result<_>>()?,
+            rows: rows.iter().map(edge_row).collect::<Result<_>>()?,
         }),
+        Mutation::PatchMixedIf { vertices, edges } => {
+            Kind::PatchMixedIf(pb::ConditionalMixedBatch {
+                vertices: vertices.iter().map(vertex_row).collect::<Result<_>>()?,
+                edges: edges.iter().map(edge_row).collect::<Result<_>>()?,
+            })
+        }
         Mutation::DeleteEdge { edge } => Kind::DeleteEdge(entity(edge)),
         Mutation::ReplaceEdge {
             edge: value,

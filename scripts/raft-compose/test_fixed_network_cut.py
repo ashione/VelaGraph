@@ -1,8 +1,105 @@
 """Tests for the loopback fault harness; not consensus acceptance."""
 import asyncio
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
+import fixed_network_cut as cut
 from fixed_network_cut import RaftLinks, check_query_rejected
+
+
+class SeedTest(unittest.TestCase):
+    def gateway(self, fail_at=None, body=b""):
+        writes = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                writes.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if self.path != "/preview1/writes:submit":
+                    self.send_error(404)
+                    return
+                if len(writes) == fail_at:
+                    self.send_response(503, "private-reason")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                status = dict(type="committed", ordinal=str(len(writes)), visible=True)
+                reply = dict(result=dict(external_id=writes[-1]["external_id"], status=status))
+                self.wfile.write(json.dumps(reply).encode())
+
+        server = HTTPServer(("127.0.0.1", 0), Gateway)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"127.0.0.1:{server.server_port}", writes
+
+    def test_seed_error_preserves_actual_write_in_failed_report(self):
+        # Fourth write carries ID 03. The position alone cannot identify the request.
+        address, writes = self.gateway(4, b'{"api":"velagraph.http.preview1","error":'
+                                        b'{"code":"rejected_outcome_uncertain","detail":"private-body"}}')
+        # Stub cluster setup only. Exercise the HTTP client and CLI report writer.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (patch("sys.argv", ["fixed_network_cut.py", "--member", __file__, "--gateway", __file__]),
+                  patch.object(cut.tempfile, "mkdtemp", return_value=tmp),
+                  patch.object(cut.overlap, "Native"),
+                  patch.object(cut.f, "routes", return_value=("voter1", {}, {"members": [{"endpoint": ""}]})),
+                  patch.object(cut.overlap, "witness", return_value=(root, None, "")),
+                  patch.object(cut.f, "gateway", return_value=nullcontext(address)),
+                  self.assertRaisesRegex(RuntimeError, "seed write .* returned HTTP 503")):
+                cut.main()
+            raw = (root / "network-cut.json").read_text()
+            self.assertFalse((root / "armed").exists())
+        self.assertNotIn("private-", raw)
+        report = json.loads(raw)
+        self.assertIs(report["passed"], False)
+        self.assertNotIn("request", report)
+        self.assertNotIn("cut", report)
+        self.assertEqual(len(writes), 4)
+        self.assertEqual(writes[-1]["external_id"], "03" * 16)
+        self.assertEqual(report["seed_failure"], dict(
+            stage="seed", position=4, operation="create_edge", visible_ordinals=[1, 2, 3],
+            external_id=writes[-1]["external_id"], http=503, error_code="rejected_outcome_uncertain"))
+
+    def test_unrecognized_body_does_not_mask_seed_failure(self):
+        for body in (b"not JSON", b'{"api":"velagraph.http.preview1","error":{"code":"private"}}',
+                     b'{"api":"velagraph.http.preview1","error":{"code":"outcome_unknown"}}' + b" " * 4096):
+            address, writes = self.gateway(1, body)
+            evidence = {}
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                cut.f.seed_label_fixture(address, evidence=evidence)
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(evidence["seed_failure"], dict(
+                stage="seed", position=1, operation="create_vertex", visible_ordinals=[],
+                external_id="01" * 16, http=503, error_code=None))
+
+    def test_other_callers_still_receive_original_http_error(self):
+        address, writes = self.gateway(1, b"not JSON")
+        with self.assertRaises(cut.f.HTTPError) as caught:
+            cut.f.seed_label_fixture(address)
+        with caught.exception as error:
+            self.assertEqual((error.code, error.read()), (503, b"not JSON"))
+        self.assertEqual(len(writes), 1)
+
+    def test_success_preserves_seed_order(self):
+        address, writes = self.gateway()
+        evidence = {}
+        self.assertEqual(cut.f.seed_label_fixture(address, evidence=evidence), 8)
+        self.assertEqual([w["external_id"] for w in writes],
+                         [f"{i:02x}" * 16 for i in (1, 2, 4, 3, 5, 6, 7, 8)])
+        self.assertEqual(evidence, {})
 
 
 class RelayTest(unittest.TestCase):

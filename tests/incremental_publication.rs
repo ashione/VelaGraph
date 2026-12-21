@@ -9,6 +9,9 @@ use std::sync::{
 use std::time::Duration;
 use velagraph::{IncrementalGraph, IncrementalLimits, IncrementalMode, Value, Vertex};
 
+#[path = "support/release_capture.rs"]
+mod release_capture;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const SHARD_ALLOCATION: usize = 8 * 1024;
 const LARGE_PAYLOAD: usize = 2 * 1024 * 1024;
