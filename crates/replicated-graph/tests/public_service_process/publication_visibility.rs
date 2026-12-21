@@ -172,6 +172,68 @@ enum Restart {
     CohortDuringLag,
 }
 
+async fn check_other_build(
+    dir: &Path,
+    config: &Path,
+    g3: &Value,
+    g4: &Value,
+    write: &Value,
+    ack: &Value,
+) -> anyhow::Result<()> {
+    // Cold gateway with two valid checkpoints but no build selected by the visible
+    // release. Even G4's graph, generation, partition, offset and version match.
+    let other = tempfile::tempdir_in(dir)?;
+    let shadow = admitted_release(other.path(), 4, 41, 999)?;
+    assert_ne!(shadow["lineage"], g4["lineage"]);
+    let mut expected_shadow = g4.clone();
+    expected_shadow["lineage"] = shadow["lineage"].clone();
+    assert_eq!(shadow, expected_shadow);
+    let mut alternate: Value = serde_json::from_slice(&fs::read(config)?)?;
+    let candidate = &mut alternate["projection_checkpoints"]["candidates"][1];
+    *candidate = shadow.clone();
+    candidate["path"] = json!(other.path().join("checkpoint"));
+    let path = dir.join("alternate.json");
+    fs::write(&path, serde_json::to_vec(&alternate)?)?;
+    let mut mismatch = ServiceProcess::start(&path, dir.join("alternate.stdout")).await?;
+    let channel = grpc_channel(mismatch.grpc).await?;
+    let mut fixed = Fixed::new(channel.clone());
+    let mut point = Point::new(channel);
+    for endpoint in [STATUS, SUBMIT] {
+        assert_eq!(
+            post(mismatch.address, endpoint, write.clone()).await?,
+            (200, ack.clone())
+        );
+        let latest = open(&mut fixed).await?;
+        assert_eq!(latest.version, 3);
+        assert_eq!(
+            property(&mut fixed, &latest, 1, "release").await?,
+            g4.to_string()
+        );
+
+        // The published target fails local admission. Both admitted targets
+        // pass that check but neither matches the fixed release record.
+        let missing = point.observe_batch(batch(g4, 41)?).await.unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
+        assert_reason(&missing, pb::error_detail::Reason::IdentityMismatch);
+        assert!(!missing.metadata().contains_key(GRAPH_VERSION));
+        for (target, floor) in [(&shadow, 41), (g3, 90)] {
+            let error = point
+                .observe_batch(batch(target, floor)?)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert_reason(&error, pb::error_detail::Reason::QueryUnavailable);
+            assert!(!error.metadata().contains_key(GRAPH_VERSION));
+        }
+        eprintln!(
+            "{endpoint} receipt={ack} fixed=V3 release=G4@41 published=IDENTITY_MISMATCH \
+             shadow/retired=QUERY_UNAVAILABLE no_graph_header=true"
+        );
+    }
+    drop((fixed, point));
+    mismatch.graceful_stop().await
+}
+
 async fn exercise_release(restart: Restart) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
@@ -388,12 +450,18 @@ async fn exercise_release(restart: Restart) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    check_other_build(dir, &config, &g3, &g4, &write, &ack).await?;
+
     // Cold gateway, same sealed files and live cohort. No old session is reused.
     let mut cold = ServiceProcess::start(&config, dir.join("cold.stdout")).await?;
     assert_eq!(
         post(cold.address, STATUS, write.clone()).await?,
         (200, ack.clone())
     );
+    // Restoring the original binding alone suffices, before any further write.
+    let mut restored = Point::new(grpc_channel(cold.grpc).await?);
+    check_batch(&mut restored, &g4, 41, 41, 200, 3).await?;
+    drop(restored);
     assert_eq!(post(cold.address, SUBMIT, write).await?, (200, ack));
     after_switch(grpc_channel(cold.grpc).await?, &g3, &g4).await?;
     eprintln!(
