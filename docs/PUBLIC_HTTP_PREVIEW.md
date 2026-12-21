@@ -108,7 +108,8 @@ Example vertex write body:
 ```
 
 Mutation tags cover the existing managed `create_vertex`, `create_edge`,
-`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`, batched `patch_vertices_if`/`patch_edges_if`,
+`patch_vertex`, `patch_edge`, conditional `patch_vertex_if`/`patch_edge_if`, batched `patch_vertices_if`/`patch_edges_if`/
+`patch_mixed_if`,
 `delete_edge`, and `replace_edge`. This is not arbitrary graph transactions,
 vertex deletion, temporal editing or Gremlin update scripts. Missing property
 and `{"type":"null"}` are distinct. Integer values are strings, Real values
@@ -134,6 +135,30 @@ A different payload under that ID returns HTTP 409 `identity_mismatch`.
 A fresh ID with an unsatisfied predecessor returns HTTP 409
 `precondition_failed`. Source offsets are scoped to that vertex in this
 example.
+
+For **one atomic property update across existing vertices and edges**, use
+`patch_mixed_if`. Both ordered lists are required and nonempty. They share a
+four-row limit and one partition, including each edge's reverse index.
+IDs must be distinct within each list. A vertex and edge may share an ID.
+The single-list commands still reject mixed rows. Only `patch_mixed_if`
+accepts two typed lists together.
+
+```json
+{"external_id":"05050505050505050505050505050505","mutation":{
+  "type":"patch_mixed_if",
+  "vertices":[{"vertex":{"partition":7,"id":"1"},"conditions":{"source_offset":{"type":"value","value":{"type":"integer","value":"17"}}},"patch":{"set":{"source_offset":{"type":"integer","value":"41"}},"remove":[]}}],
+  "edges":[{"edge":{"partition":7,"id":"1"},"conditions":{"source_offset":{"type":"value","value":{"type":"integer","value":"17"}}},"patch":{"set":{"source_offset":{"type":"integer","value":"41"}},"remove":[]}}]
+}}
+```
+
+All conditions are checked at one certified snapshot before admission.
+A failed condition returns `409 precondition_failed` for the entire command.
+Success has one transaction, one shard sequence check and one graph version.
+Recover with the original external ID and the exact content and order of both
+lists. An admitted ID with reordered rows returns `409 identity_mismatch`.
+The adapter controls the source offset and dataset mapping. This operation
+cannot change membership, topology or labels. Use an upgraded gateway for
+submit, status, retry and abort. Never split a rejected command into two writes.
 
 For a source transaction mapped to **one to four existing vertices in one
 partition**, submit `patch_vertices_if` with one external ID. Each row has a
@@ -178,9 +203,10 @@ covers all rows at one graph version.
 Vertex and edge batches share the external ID namespace within a binding.
 Even when their local IDs, conditions and property updates match, changing
 the entity kind under an admitted ID conflicts on both status and submit.
-Use a distinct ID for each command. Mixed vertex and edge rows are rejected
-during decoding. Two separate commands commit independently. A property
-such as `source_offset` is an application condition, not a global watermark.
+Use a distinct ID for each command. The decoder rejects mixed vertex and edge
+rows in a single `rows` list. Two separate commands commit independently.
+A `source_offset` condition applies to one row and cannot establish a global
+watermark.
 
 Example query body for a gateway configured with data-local graph routes:
 

@@ -163,7 +163,7 @@ async fn batch_identity_distinguishes_same_numbered_vertices_and_edges() -> anyh
     graph(&mut fixed, &v4, 4).await?;
     let vertices = command("patch_vertices_if", "vertex", "05");
     let mut edges = command("patch_edges_if", "edge", "05");
-    // Mixed rows have no public command. Verify rejection before admission.
+    // patch_vertices_if rejects an edge in its rows before admission.
     let mut mixed = vertices.clone();
     mixed["mutation"]["rows"][1] = edges["mutation"]["rows"][1].clone();
     let (code, error) = post(addr, SUBMIT, mixed).await?;

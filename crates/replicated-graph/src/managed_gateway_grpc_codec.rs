@@ -86,6 +86,20 @@ fn conditions(input: Vec<pb::PropertyCondition>) -> Result<PropertyConditions> {
     }
     Ok(out)
 }
+fn vertex_row(row: pb::ConditionalPatch) -> Result<ConditionalVertexPatch> {
+    Ok(ConditionalVertexPatch {
+        vertex: entity(required(row.entity)?),
+        conditions: conditions(row.conditions)?,
+        patch: patch(required(row.patch)?)?,
+    })
+}
+fn edge_row(row: pb::ConditionalPatch) -> Result<ConditionalEdgePatch> {
+    Ok(ConditionalEdgePatch {
+        edge: entity(required(row.entity)?),
+        conditions: conditions(row.conditions)?,
+        patch: patch(required(row.patch)?)?,
+    })
+}
 fn mutation(m: pb::Mutation, validate: bool) -> Result<Mutation> {
     use pb::mutation::Kind;
     let m = match required(m.kind)? {
@@ -125,26 +139,26 @@ fn mutation(m: pb::Mutation, validate: bool) -> Result<Mutation> {
             rows: batch
                 .rows
                 .into_iter()
-                .map(|row| {
-                    Ok(ConditionalVertexPatch {
-                        vertex: entity(required(row.entity)?),
-                        conditions: conditions(row.conditions)?,
-                        patch: patch(required(row.patch)?)?,
-                    })
-                })
+                .map(vertex_row)
                 .collect::<Result<_>>()?,
         },
         Kind::PatchEdgesIf(batch) => Mutation::PatchEdgesIf {
             rows: batch
                 .rows
                 .into_iter()
-                .map(|row| {
-                    Ok(ConditionalEdgePatch {
-                        edge: entity(required(row.entity)?),
-                        conditions: conditions(row.conditions)?,
-                        patch: patch(required(row.patch)?)?,
-                    })
-                })
+                .map(edge_row)
+                .collect::<Result<_>>()?,
+        },
+        Kind::PatchMixedIf(batch) => Mutation::PatchMixedIf {
+            vertices: batch
+                .vertices
+                .into_iter()
+                .map(vertex_row)
+                .collect::<Result<_>>()?,
+            edges: batch
+                .edges
+                .into_iter()
+                .map(edge_row)
                 .collect::<Result<_>>()?,
         },
         Kind::DeleteEdge(e) => Mutation::DeleteEdge { edge: entity(e) },
@@ -968,6 +982,16 @@ mod tests {
     #[test]
     fn all_mutations_share_exact_submit_status_abort_domain() {
         use pb::mutation::Kind as K;
+        let mixed_row = || pb::ConditionalPatch {
+            entity: ent(),
+            patch: patch(),
+            conditions: vec![pb::PropertyCondition {
+                key: "x".into(),
+                condition: Some(pb::Condition {
+                    kind: Some(pb::condition::Kind::Missing(pb::Empty {})),
+                }),
+            }],
+        };
         for kind in [
             K::CreateVertex(pb::CreateVertex {
                 partition: 7,
@@ -1031,6 +1055,10 @@ mod tests {
                         }),
                     }],
                 }],
+            }),
+            K::PatchMixedIf(pb::ConditionalMixedBatch {
+                vertices: vec![mixed_row()],
+                edges: vec![mixed_row()],
             }),
             K::DeleteEdge(ent().unwrap()),
             K::ReplaceEdge(pb::ReplaceEdge {

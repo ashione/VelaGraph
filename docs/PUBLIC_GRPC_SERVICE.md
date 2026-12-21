@@ -192,6 +192,15 @@ uses `ConditionalEdgeBatch.rows` with the same limits. Each row's entity
 identifies a distinct edge by source partition and edge ID. All source and
 target endpoints must share one partition. The server checks every row at
 one certified version and admits a single property-only transaction.
+`Mutation.patch_mixed_if` (field 11) takes a `ConditionalMixedBatch` with
+nonempty `vertices` and `edges` lists. Each contains ordered `ConditionalPatch`
+rows. At most four rows combined may target one partition. Each edge's
+target must also be local. IDs are unique per kind. The two lists produce
+one plan and one receipt. Preserve both lists in order for replay.
+Earlier wire tags are unchanged. Upgrade gateways before using field 11.
+Rust consumers matching the public mutation enum exhaustively must handle
+the additional variant when updating the library.
+
 Submit, Status and Abort share the same
 batch identity with the [HTTP preview](PUBLIC_HTTP_PREVIEW.md).
 
