@@ -221,7 +221,10 @@ impl StateMachineStorage {
     fn write_sync_at(
         &self,
         batch: WriteBatch,
-        trace: Option<(crate::durable_write_timing::LogBatch, std::time::Instant)>,
+        trace: Option<(
+            crate::durable_write_timing::LogBatch,
+            crate::durable_write_timing::ApplyTrace,
+        )>,
     ) -> Result<(), StorageError<NodeId>> {
         #[cfg(test)]
         if self.fail_next_write.swap(false, Ordering::Relaxed) {
@@ -229,11 +232,11 @@ impl StateMachineStorage {
         }
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        let result = if let (Some((span, begin)), Some(sink)) = (trace, &self.write_timing) {
+        let result = if let (Some((span, timing)), Some(sink)) = (trace, &self.write_timing) {
             sink.measure(
                 crate::durable_write_timing::Kind::StateApply,
                 span,
-                Some(begin),
+                Some(timing),
                 batch.size_in_bytes(),
                 || self.db.write_opt(batch, &options),
             )

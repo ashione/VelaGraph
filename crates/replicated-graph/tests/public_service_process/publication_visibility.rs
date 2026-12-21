@@ -118,6 +118,7 @@ async fn after_switch(
         g4.to_string()
     );
     let retired = point.observe_batch(batch(g3, 90)?).await.unwrap_err();
+    assert!(!retired.metadata().contains_key(GRAPH_VERSION));
     assert_eq!(retired.code(), tonic::Code::FailedPrecondition);
     assert_reason(&retired, pb::error_detail::Reason::IdentityMismatch);
     check_batch(&mut point, g4, 90, 41, 200, session.version).await?;
@@ -152,15 +153,26 @@ async fn reject_unpublished(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn release_status_cannot_lend_a_retired_source_floor() -> anyhow::Result<()> {
-    exercise_release(false).await
+    exercise_release(Restart::AfterVisibility).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_restart_while_release_is_committed_but_not_visible() -> anyhow::Result<()> {
-    exercise_release(true).await
+    exercise_release(Restart::GatewayDuringLag).await
 }
 
-async fn exercise_release(restart_during_lag: bool) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_cohort_preserves_the_unpublished_release() -> anyhow::Result<()> {
+    exercise_release(Restart::CohortDuringLag).await
+}
+
+enum Restart {
+    AfterVisibility,
+    GatewayDuringLag,
+    CohortDuringLag,
+}
+
+async fn exercise_release(restart: Restart) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let old = tempfile::tempdir_in(dir)?;
@@ -170,27 +182,37 @@ async fn exercise_release(restart_during_lag: bool) -> anyhow::Result<()> {
     let g4 = admitted_release(new.path(), 4, 41, 200)?;
     assert_eq!(g3["applied"]["partition"], g4["applied"]["partition"]);
     assert_ne!(g3["lineage"], g4["lineage"]);
-    let (c, a, b) = tokio::try_join!(
+    // Finish all spawns even on one startup error so every child has an owner.
+    let (c, a, b) = tokio::join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true)
-    )?;
-    let gate = Proxy::start(b.ready.control).await?;
-    let left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
-    let right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
+    );
+    let (mut c, mut a, mut b) = (c?, a?, b?);
+    let mut gate = Proxy::start(b.ready.control).await?;
+    let mut left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+    let mut right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
     let config = dir.join("service.json");
     let mut candidates = [g3.clone(), g4.clone()];
     candidates[0]["path"] = json!(old.path().join("checkpoint"));
     candidates[1]["path"] = json!(new.path().join("checkpoint"));
-    fs::write(
-        &config,
-        serde_json::to_vec(&json!({
-            "binding": binding(), "coordinator":{"endpoint":c.ready.control,"identity":identity(9)},
-            "members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},
-                       {"endpoint":gate.address,"identity":identity(8),"graph_endpoint":b.ready.graph}],
-            "projection_checkpoints":{"record":{"partition":7,"id":1},"candidates":candidates}
-        }))?,
-    )?;
+    let configure = |c: &NodeProcess,
+                     a: &NodeProcess,
+                     b: &NodeProcess,
+                     gate: &Proxy|
+     -> anyhow::Result<()> {
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "binding": binding(), "coordinator":{"endpoint":c.ready.control,"identity":identity(9)},
+                "members":[{"endpoint":a.ready.control,"identity":identity(7),"graph_endpoint":a.ready.graph},
+                           {"endpoint":gate.address,"identity":identity(8),"graph_endpoint":b.ready.graph}],
+                "projection_checkpoints":{"record":{"partition":7,"id":1},"candidates":candidates}
+            }))?,
+        )?;
+        Ok(())
+    };
+    configure(&c, &a, &b, &gate)?;
     let mut service = ServiceProcess::start(&config, dir.join("gateway.stdout")).await?;
     let addr = service.address;
     let channel = grpc_channel(service.grpc).await?;
@@ -253,19 +275,26 @@ async fn exercise_release(restart_during_lag: bool) -> anyhow::Result<()> {
     );
 
     drop(point);
-    // Keep the three durable nodes and the AdvanceRetained barrier alive.
-    // A replacement must make its own observations before any Submit retry.
+    // Read the original decision on a fresh gateway before any resubmission.
+    let restart_during_lag = !matches!(restart, Restart::AfterVisibility);
     let (channel, mut fixed, pinned) = if restart_during_lag {
         let old_pid = service.child.id();
-        service.child.kill()?;
-        let exit = service.child.wait()?;
-        assert!(!exit.success());
-        #[cfg(unix)]
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&exit),
-            Some(9)
-        );
+        kill_and_wait(&mut service.child)?;
         drop((channel, fixed));
+        if matches!(restart, Restart::CohortDuringLag) {
+            drop((left, right, gate));
+            for node in [&mut c, &mut a, &mut b] {
+                kill_and_wait(&mut node.child)?;
+            }
+            for (node, shard) in [(&mut c, 9), (&mut a, 7), (&mut b, 8)] {
+                reopen(node, shard).await?;
+            }
+            left = Client::new_grpc(a.ready.control, identity(7), BUDGET)?;
+            right = Client::new_grpc(b.ready.control, identity(8), BUDGET)?;
+            gate = Proxy::start(b.ready.control).await?;
+            gate.pause_advances(true);
+            configure(&c, &a, &b, &gate)?;
+        }
         service = ServiceProcess::start(&config, dir.join("lagging.stdout")).await?;
         assert_ne!(old_pid, service.child.id());
         assert_eq!(
@@ -330,6 +359,19 @@ async fn exercise_release(restart_during_lag: bool) -> anyhow::Result<()> {
         right.observe_read_visibility().await?.applied_prefix(),
         Some(3)
     );
+    if matches!(restart, Restart::CohortDuringLag) {
+        // An exact duplicate must not create another graph version.
+        assert_eq!(post(addr, SUBMIT, write.clone()).await?, (200, ack.clone()));
+        assert_eq!(
+            left.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        assert_eq!(
+            right.observe_read_visibility().await?.applied_prefix(),
+            Some(3)
+        );
+        eprintln!("duplicate_after_visibility=true prefixes=3/3 same_receipt=true");
+    }
     after_switch(channel, &g3, &g4).await?;
     check_go_batch(dir, service.grpc, &g4, 3)?;
     assert_eq!(

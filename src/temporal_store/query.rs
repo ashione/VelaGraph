@@ -4,6 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod properties;
+pub use properties::VertexPropertyRow;
+
 use super::query_memo::RecordMemo;
 use super::*;
 use crate::gremlin::QueryReadBackend;
@@ -306,6 +309,19 @@ impl<'a, 'db> Backend<'a, 'db> {
         }
         Ok(None)
     }
+
+    // Both traversals and property projection validate the same revision.
+    fn load_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
+        let Some(vertex) = self.record(Key::Vertex(id), budget, codec::decode_vertex_accounted)?
+        else {
+            return Ok(None);
+        };
+        if vertex.id != id {
+            return Err(error(TemporalStoreError::Corrupt));
+        }
+        validate_vertex(&vertex)?;
+        Ok(Some(vertex))
+    }
 }
 impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
     fn get_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
@@ -317,16 +333,7 @@ impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
             self.memo.vertices.borrow_mut().retain(id, &vertex, budget);
             return Ok(vertex);
         }
-        let Some(vertex) = self.record(Key::Vertex(id), budget, codec::decode_vertex_accounted)?
-        else {
-            self.memo.vertices.borrow_mut().retain(id, &None, budget);
-            return Ok(None);
-        };
-        if vertex.id != id {
-            return Err(error(TemporalStoreError::Corrupt));
-        }
-        validate_vertex(&vertex)?;
-        let vertex = Some(vertex);
+        let vertex = self.load_vertex(id, budget)?;
         self.memo.vertices.borrow_mut().retain(id, &vertex, budget);
         Ok(vertex)
     }
