@@ -196,10 +196,10 @@ async fn current(client: &mut QueryServiceClient<Channel>) -> anyhow::Result<pb:
     Ok(session)
 }
 
-async fn seeded_pair(
-    dir: &Path,
-    owner_bind: Option<[SocketAddr; 2]>,
-) -> anyhow::Result<(ServiceProcess, ServiceProcess, [NodeProcess; 3])> {
+#[path = "read_capture.rs"]
+mod read_capture;
+
+async fn configured_nodes(dir: &Path) -> anyhow::Result<(std::path::PathBuf, [NodeProcess; 3])> {
     let (coordinator, left, right) = tokio::try_join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
@@ -214,13 +214,10 @@ async fn seeded_pair(
                        {"endpoint":right.ready.control,"identity":identity(8),"graph_endpoint":right.ready.graph}]
         }))?,
     )?;
-    let output = dir.join("owner.stdout");
-    let owner = match owner_bind {
-        Some([http, grpc]) => ServiceProcess::start_on(&config, output, 5000, http, grpc).await?,
-        None => ServiceProcess::start(&config, output).await?,
-    };
-    let peer = ServiceProcess::start(&config, dir.join("peer.stdout")).await?;
-    assert_ne!(owner.child.id(), peer.child.id());
+    Ok((config, [coordinator, left, right]))
+}
+
+async fn seed(address: SocketAddr) -> anyhow::Result<()> {
     for (index, command) in [
         vertex(1, 7, "1"),
         vertex(2, 8, "1"),
@@ -230,14 +227,30 @@ async fn seeded_pair(
     .into_iter()
     .enumerate()
     {
-        let (status, body) = post(owner.address, "/preview1/writes:submit", command).await?;
+        let (status, body) = post(address, "/preview1/writes:submit", command).await?;
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             body["result"]["status"],
             json!({"type":"committed","ordinal":(index+1).to_string(),"visible":true})
         );
     }
-    Ok((owner, peer, [coordinator, left, right]))
+    Ok(())
+}
+
+async fn seeded_pair(
+    dir: &Path,
+    owner_bind: Option<[SocketAddr; 2]>,
+) -> anyhow::Result<(ServiceProcess, ServiceProcess, [NodeProcess; 3])> {
+    let (config, nodes) = configured_nodes(dir).await?;
+    let output = dir.join("owner.stdout");
+    let owner = match owner_bind {
+        Some([http, grpc]) => ServiceProcess::start_on(&config, output, 5000, http, grpc).await?,
+        None => ServiceProcess::start(&config, output).await?,
+    };
+    let peer = ServiceProcess::start(&config, dir.join("peer.stdout")).await?;
+    assert_ne!(owner.child.id(), peer.child.id());
+    seed(owner.address).await?;
+    Ok((owner, peer, nodes))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -408,7 +421,6 @@ async fn late_open(socket: tokio::net::TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 async fn reject_foreign(
     service: &ServiceProcess,
     rpc: &mut QueryServiceClient<Channel>,
