@@ -1,34 +1,59 @@
-//! After election under a joint configuration, keep only a majority of the new side.
+//! After election under a joint configuration, keep a majority of exactly one side.
 use super::super::voter_gap::{check_page, stop};
 use super::*;
 use d2_raft::{D1Command, LogCommand};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_majority_alone_cannot_commit_joint_writes() -> anyhow::Result<()> {
-    timeout(Duration::from_secs(90), scenario_with_one_side()).await?
+    timeout(
+        Duration::from_secs(90),
+        scenario_with_one_side(Majority::New),
+    )
+    .await?
 }
 
-async fn scenario_with_one_side() -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_majority_alone_cannot_commit_joint_writes() -> anyhow::Result<()> {
+    timeout(
+        Duration::from_secs(90),
+        scenario_with_one_side(Majority::Old),
+    )
+    .await?
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Majority {
+    Old,
+    New,
+}
+
+async fn scenario_with_one_side(side: Majority) -> anyhow::Result<()> {
+    let (initial, count) = match side {
+        Majority::New => (4, 4),
+        Majority::Old => (3, 6),
+    };
     #[cfg(target_os = "linux")]
     let (addresses, _guards) = {
         let (mut ports, first) = voter_ports()?;
         let (more, second) = voter_ports()?;
-        ports.extend_from_slice(&more[..4]);
+        ports.extend_from_slice(&more[..4 * count - ports.len()]);
         (ports, (first, second))
     };
     #[cfg(not(target_os = "linux"))]
-    let addresses = reserve_addresses(16).await?;
+    let addresses = reserve_addresses(4 * count).await?;
     let (nodes, _) = addresses.as_chunks::<4>();
     let mut routes = routes(nodes).await?;
-    let dirs = (0..4)
+    let dirs = (0..count)
         .map(|_| tempfile::tempdir())
         .collect::<std::io::Result<Vec<_>>>()?;
     let start =
         |i: usize, bootstrap| ObservedProcess::spawn(i + 1, &nodes[i], dirs[i].path(), bootstrap);
-    let mut live = (0..4)
-        .map(|i| start(i, (i == 0).then_some(routes.bootstrap.as_str())).map(Some))
+    let bootstrap = routes.bootstrap(initial);
+    let mut live = (0..count)
+        .map(|i| start(i, (i == 0).then_some(bootstrap.as_str())).map(Some))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let old = Cluster::ready_leader(&addresses, &[0, 1, 2, 3]).await?;
+    let voters: Vec<_> = (0..initial).collect();
+    let old = Cluster::ready_leader(&addresses, &voters).await?;
     let id = |i: usize| i as u64 + 1;
     let graph = |i: usize| -> anyhow::Result<_> {
         Ok(GraphEngine::from_storage_node(
@@ -40,14 +65,31 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
     let first = graph(old)?;
     run_blocking(move || first.create_vertex(&Vertex::new(11))).await??;
     let ctl = nodes[old][1];
+    for (i, addr) in routes.peers.iter().enumerate().skip(initial) {
+        wait_applied(nodes[i][1], id(i), 0).await?;
+        let added = change_once(
+            ctl,
+            ControlRequest::AddLearner {
+                id: id(i),
+                addr: addr.to_string(),
+                blocking: true,
+            },
+        )
+        .await?;
+        wait_applied(nodes[i][1], id(i), added).await?;
+        eprintln!("learner={} caught up at {added}", id(i));
+    }
     let before = control_status(ctl).await?;
     let term = before.raft.context("initial term")?.term;
     for (i, endpoints) in nodes.iter().enumerate() {
         wait_applied(endpoints[1], id(i), before.applied).await?;
     }
-    let survivors: Vec<_> = (0..4).filter(|&i| i != old).collect();
-    let original = BTreeSet::from([1, 2, 3, 4]);
-    let desired: BTreeSet<_> = survivors.iter().copied().map(id).collect();
+    let survivors: Vec<_> = (0..count).filter(|&i| i != old).collect();
+    let original: BTreeSet<_> = voters.into_iter().map(id).collect();
+    let desired: BTreeSet<_> = match side {
+        Majority::New => survivors.iter().copied().map(id).collect(),
+        Majority::Old => (0..count).map(id).collect(),
+    };
     routes
         .cut
         .set(Cut {
@@ -100,10 +142,34 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
     for &i in &survivors {
         wait_applied(nodes[i][1], id(i), floor).await?;
     }
-    let mut peers = survivors.iter().copied().filter(|&i| i != leader);
-    let missing = peers.next().unwrap();
-    let witness = peers.next().unwrap();
-    stop(live[missing].take().unwrap())?;
+    // In the expansion stop two newcomers other than the actual winner.
+    // Both original survivors remain online even if a newcomer won the election.
+    let missing: Vec<_> = match side {
+        Majority::New => survivors
+            .iter()
+            .copied()
+            .filter(|&i| i != leader)
+            .take(1)
+            .collect(),
+        Majority::Old => (initial..count).filter(|&i| i != leader).take(2).collect(),
+    };
+    for &i in &missing {
+        stop(live[i].take().unwrap())?;
+    }
+    let active: BTreeSet<_> = live
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.as_ref().map(|_| id(i)))
+        .collect();
+    let old_votes = active.intersection(&original).count();
+    let new_votes = active.intersection(&desired).count();
+    assert_eq!(old_votes * 2 > original.len(), side == Majority::Old);
+    assert_eq!(new_votes * 2 > desired.len(), side == Majority::New);
+    let witness = survivors
+        .iter()
+        .copied()
+        .find(|&i| i != leader && i < initial && live[i].is_some())
+        .context("live original follower")?;
     let pending = floor + 1;
     let proposed = raft::LogId {
         node: id(leader),
@@ -112,36 +178,46 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
     };
     // Record the first successful follow-up heartbeat on this exact log ID.
     // Compare inside the blocking caller, independent of async task wakeups.
-    let probe = routes.heartbeat.get_or_init(|| HeartbeatProbe {
-        target: id(witness),
-        previous: proposed,
-        first_success: OnceLock::new(),
-    });
+    let probes: Vec<_> = survivors
+        .iter()
+        .copied()
+        .filter(|&i| i != leader && live[i].is_some())
+        .map(|i| {
+            routes.heartbeats[i].get_or_init(|| HeartbeatProbe {
+                target: id(i),
+                previous: proposed,
+                first_success: OnceLock::new(),
+            })
+        })
+        .collect();
+    assert_eq!(probes.len() + 1, active.len());
     let (writer, write, failure, returned) = run_blocking(move || {
         let failure = writer.records().commit_prepared(&write).unwrap_err();
         (writer, write, failure, Instant::now())
     })
     .await?;
-    let &(observed, vote, committed) = probe
-        .first_success
-        .get()
-        .context("no heartbeat acknowledged the pending log")?;
-    ensure!(
-        observed < returned,
-        "heartbeat must precede the write result"
-    );
-    assert_eq!(
-        (vote.node, vote.term, vote.committed),
-        (id(leader), new_term, true)
-    );
-    assert_eq!(
-        committed,
-        raft::LogId {
-            index: floor,
-            ..proposed
-        }
-    );
-    eprintln!("heartbeat success target={} previous={proposed:?} committed={committed:?} before_write_return_us={}",id(witness),returned.duration_since(observed).as_micros());
+    for probe in probes {
+        let &(observed, vote, committed) = probe
+            .first_success
+            .get()
+            .context("no heartbeat acknowledged the pending log")?;
+        ensure!(
+            observed < returned,
+            "heartbeat must precede the write result"
+        );
+        assert_eq!(
+            (vote.node, vote.term, vote.committed),
+            (id(leader), new_term, true)
+        );
+        assert_eq!(
+            committed,
+            raft::LogId {
+                index: floor,
+                ..proposed
+            }
+        );
+        eprintln!("heartbeat success target={} previous={proposed:?} committed={committed:?} before_write_return_us={}",probe.target,returned.duration_since(observed).as_micros());
+    }
     assert!(
         matches!(failure, velagraph::Error::StorageNode(velagraph::StorageNodeError::Timeout{request_id:Some(r)}) if r==request),
         "{failure:?}"
@@ -155,7 +231,7 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
         "{denied:?}"
     );
     check_page(&reader, &held, &[11]).await?;
-    for i in [leader, witness] {
+    for i in survivors.iter().copied().filter(|&i| live[i].is_some()) {
         let status = control_status(nodes[i][1]).await?;
         assert_eq!(
             (status.id, status.leader, status.last_log, status.applied),
@@ -163,9 +239,9 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
         );
         assert_eq!(status.raft.context("term")?.term, new_term);
     }
-    eprintln!("live=[{},{}] old=2/4 desired=2/3 term={new_term} last={pending} applied={floor} fresh={denied:?} write={failure:?}",id(leader),id(witness));
+    eprintln!("live={active:?} old={old_votes}/{initial} desired={new_votes}/{} term={new_term} last={pending} applied={floor} fresh={denied:?} write={failure:?}",desired.len());
 
-    // Only after the live checks, stop the second copy to examine its commit marker.
+    // Only after the live checks, stop the witness to examine its commit marker.
     stop(live[witness].take().unwrap())?;
     let entry = {
         let mut logs = DurableLogStore::open(dirs[witness].path().join("raft.db"))?;
@@ -193,7 +269,7 @@ async fn scenario_with_one_side() -> anyhow::Result<()> {
         eprintln!("witness={} disk committed=applied={floor} membership={joint:?} request={request:?} log={pending} graph=V1",id(witness));
         entry
     };
-    for i in [missing, witness] {
+    for i in missing.into_iter().chain([witness]) {
         live[i] = Some(start(i, None)?);
     }
     for &i in &survivors {
