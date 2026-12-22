@@ -272,7 +272,7 @@ The library Gateway now binds this typed service instead of JSON/TCP; #218
 remains open for cross-language, compatibility and service-surface evidence;
 graph library transport retirement is complete in #279.
 
-### Sharing a source offset across disjoint vertex updates
+### Sharing a source offset across disjoint property updates
 
 A Rust adapter can dedicate one existing vertex to a stream and update it
 in the same `PatchVerticesIf` as one to three other vertices. For example,
@@ -295,9 +295,18 @@ let write = VertexBatchProgress {
 let receipt = client.request(Operation::Submit(write.clone()), budget).await?;
 ```
 
-The builder prepends the marker and checks row count, common partition,
-distinct IDs, conditions and increasing offsets. The encoded request size
-limit and final patch checks still apply at submission. The gateway checks
+For an event that changes edge properties, use
+`progress.into_mixed_write(external_id, vertices, edges)?` with the same
+`VertexBatchProgress` fields. This builds one `PatchMixedIf` (field 11).
+The marker uses one of four slots. Supply one to three edge patches and
+optionally vertex patches, with at most three data rows in total. An edge
+may share the marker's numeric ID. A data vertex may not. The gateway
+checks that each edge's target also belongs to the marker's partition.
+Use `into_write` for events without edges.
+
+Both builders prepend the marker and check row count, common partition,
+distinct IDs per kind, conditions and increasing offsets. The encoded request
+size limit and final patch checks still apply at submission. The gateway checks
 all three marker properties and every data condition together.
 Preserve the exact write for
 `Operation::Status` and replay, including its external ID and row order.
@@ -307,8 +316,8 @@ An old receipt identifies its original decision even after later progress.
 The adapter must protect this ordinary vertex from unrelated writes, choose
 stable unique request IDs and verify source continuity. The offset may jump
 and does not encode a graph version. This convention covers one partition
-and vertex properties only. It provides no global ingestion status or
-independent proof of the source history.
+and property changes on existing vertices and edges. It provides no global
+ingestion status or independent proof of the source history.
 
 ### Guarding a caller-owned generation pointer
 

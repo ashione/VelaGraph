@@ -6,6 +6,9 @@ use replicated_graph::managed_gateway::{
 use replicated_graph::remote::query::{QualifiedElement, QueryCompleteness, QueryRow};
 use velagraph::Value::{Integer, Text};
 
+#[path = "mixed_progress.rs"]
+mod mixed;
+
 fn progress(expected_offset: i64, next_offset: i64) -> VertexBatchProgress {
     VertexBatchProgress {
         marker: Entity {
@@ -87,6 +90,37 @@ async fn open(g: &GatewayClient, version: Option<u64>) -> anyhow::Result<Session
     Ok(session)
 }
 
+async fn check_rows(
+    g: &GatewayClient,
+    session: &Session,
+    text: &str,
+    rows: Vec<QueryRow>,
+) -> anyhow::Result<()> {
+    let query = Query {
+        partition: 7,
+        text: text.into(),
+    };
+    assert_eq!(
+        g.request(
+            Operation::Traverse {
+                session: session.clone(),
+                query: query.clone()
+            },
+            BUDGET
+        )
+        .await?,
+        Reply::Traverse {
+            session: session.clone(),
+            query,
+            data: QueryData {
+                rows,
+                completeness: QueryCompleteness::Unverified
+            }
+        }
+    );
+    Ok(())
+}
+
 async fn verify(
     g: &GatewayClient,
     session: Session,
@@ -123,28 +157,7 @@ async fn verify(
         ),
         ("g.V(2,3,4).valueMap('amount')", data),
     ] {
-        let query = Query {
-            partition: 7,
-            text: text.into(),
-        };
-        assert_eq!(
-            g.request(
-                Operation::Traverse {
-                    session: session.clone(),
-                    query: query.clone()
-                },
-                BUDGET
-            )
-            .await?,
-            Reply::Traverse {
-                session: session.clone(),
-                query,
-                data: QueryData {
-                    rows,
-                    completeness: QueryCompleteness::Unverified
-                }
-            }
-        );
+        check_rows(g, &session, text, rows).await?;
     }
     assert_eq!(
         g.request(
@@ -192,29 +205,32 @@ async fn submit(g: &GatewayClient, w: Write, ordinal: u64) -> anyhow::Result<Rep
     Ok(receipt)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
+async fn start_service(
+    dir: &Path,
+    [c, a, b]: &[NodeProcess; 3],
+    log: &str,
+) -> anyhow::Result<ServiceProcess> {
+    let path = dir.join("service.json");
+    let config = json!({
+        "binding": binding(),
+        "coordinator": {"endpoint": c.ready.control, "identity": identity(9)},
+        "members": [
+            {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
+            {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": b.ready.graph}
+        ]
+    });
+    fs::write(&path, config.to_string())?;
+    ServiceProcess::start(&path, dir.join(log)).await
+}
+
+async fn seeded(dir: &Path) -> anyhow::Result<(ServiceProcess, [NodeProcess; 3])> {
     let (c, a, b) = tokio::join!(
         NodeProcess::start(9, true),
         NodeProcess::start(7, true),
         NodeProcess::start(8, true)
     );
-    let (mut c, mut a, mut b) = (c?, a?, b?);
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("service.json");
-    let configure = |c: &NodeProcess, a: &NodeProcess, b: &NodeProcess| {
-        let config = json!({
-            "binding": binding(),
-            "coordinator": {"endpoint": c.ready.control, "identity": identity(9)},
-            "members": [
-                {"endpoint": a.ready.control, "identity": identity(7), "graph_endpoint": a.ready.graph},
-                {"endpoint": b.ready.control, "identity": identity(8), "graph_endpoint": b.ready.graph}
-            ]
-        });
-        fs::write(&path, config.to_string())
-    };
-    configure(&c, &a, &b)?;
-    let mut owner = ServiceProcess::start(&path, dir.path().join("before.stdout")).await?;
+    let nodes = [c?, a?, b?];
+    let owner = start_service(dir, &nodes, "before.stdout").await?;
     let integer = |v: i64| json!({"type":"integer","value":v.to_string()});
     for id in 1..=4 {
         let mut seed = vertex(id, 7, &id.to_string());
@@ -226,6 +242,28 @@ async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
         let (code, reply) = post(owner.address, "/preview1/writes:submit", seed).await?;
         assert_eq!(code, 200, "{reply}");
     }
+    Ok((owner, nodes))
+}
+
+async fn restart(
+    dir: &Path,
+    mut owner: ServiceProcess,
+    nodes: &mut [NodeProcess; 3],
+) -> anyhow::Result<ServiceProcess> {
+    kill_and_wait(&mut owner.child)?;
+    for node in nodes.iter_mut() {
+        kill_and_wait(&mut node.child)?;
+    }
+    for (node, shard) in nodes.iter_mut().zip([9, 7, 8]) {
+        reopen(node, shard).await?;
+    }
+    start_service(dir, nodes, "after.stdout").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (owner, mut nodes) = seeded(dir.path()).await?;
     let g = GatewayClient::new(owner.grpc, binding());
     let first =
         |id, old| progress(0, 17).into_write([id; 16], vec![amount(2, 20, 21), amount(3, old, 31)]);
@@ -234,15 +272,7 @@ async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
     let original = first(5, 30)?;
     let receipt = submit(&g, original.clone(), 5).await?;
     drop(g);
-    kill_and_wait(&mut owner.child)?;
-    for node in [&mut c, &mut a, &mut b] {
-        kill_and_wait(&mut node.child)?;
-    }
-    for (node, shard) in [(&mut c, 9), (&mut a, 7), (&mut b, 8)] {
-        reopen(node, shard).await?;
-    }
-    configure(&c, &a, &b)?;
-    let mut restarted = ServiceProcess::start(&path, dir.path().join("after.stdout")).await?;
+    let mut restarted = restart(dir.path(), owner, &mut nodes).await?;
     let g = GatewayClient::new(restarted.grpc, binding());
     // Before even a status call, neither marker nor payload needs resubmission.
     verify(&g, open(&g, None).await?, 5, 17, [21, 31, 40]).await?;

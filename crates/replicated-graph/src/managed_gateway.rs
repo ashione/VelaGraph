@@ -533,12 +533,41 @@ impl VertexBatchProgress {
     pub fn into_write(
         self,
         external_id: [u8; 16],
-        mut rows: Vec<ConditionalVertexPatch>,
+        rows: Vec<ConditionalVertexPatch>,
+    ) -> Result<Write> {
+        self.build(external_id, rows, None)
+    }
+
+    /// Build one conditional property batch with the marker first, optional
+    /// data vertices and at least one edge. The marker leaves three data
+    /// slots in total. IDs must be distinct within each kind. The gateway
+    /// also checks that each edge's target is on the marker's partition.
+    /// Retain the exact write, including both row orders, for status or replay.
+    pub fn into_mixed_write(
+        self,
+        external_id: [u8; 16],
+        vertices: Vec<ConditionalVertexPatch>,
+        edges: Vec<ConditionalEdgePatch>,
+    ) -> Result<Write> {
+        self.build(external_id, vertices, Some(edges))
+    }
+
+    fn build(
+        self,
+        external_id: [u8; 16],
+        mut vertices: Vec<ConditionalVertexPatch>,
+        edges: Option<Vec<ConditionalEdgePatch>>,
     ) -> Result<Write> {
         if external_id == [0; 16] {
             return Err(Error::Identity);
         }
-        if rows.is_empty() || rows.len() >= managed_graph::MAX_PROPERTY_PATCH_ROWS {
+        let count = vertices
+            .len()
+            .saturating_add(edges.as_ref().map_or(0, Vec::len));
+        if count == 0
+            || count >= managed_graph::MAX_PROPERTY_PATCH_ROWS
+            || edges.as_ref().is_some_and(Vec::is_empty)
+        {
             return Err(Error::Capacity);
         }
         if self.dataset.is_empty()
@@ -569,8 +598,11 @@ impl VertexBatchProgress {
                 remove: BTreeSet::new(),
             },
         };
-        rows.insert(0, marker);
-        let mutation = Mutation::PatchVerticesIf { rows };
+        vertices.insert(0, marker);
+        let mutation = match edges {
+            None => Mutation::PatchVerticesIf { rows: vertices },
+            Some(edges) => Mutation::PatchMixedIf { vertices, edges },
+        };
         mutation.validate()?;
         Ok(Write {
             external_id,
