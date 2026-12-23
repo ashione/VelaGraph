@@ -128,6 +128,17 @@ async fn verify(
     offset: i64,
     amounts: [i64; 3],
 ) -> anyhow::Result<()> {
+    verify_generation(g, session, v, 3, offset, amounts).await
+}
+
+async fn verify_generation(
+    g: &GatewayClient,
+    session: Session,
+    v: u64,
+    generation: i64,
+    offset: i64,
+    amounts: [i64; 3],
+) -> anyhow::Result<()> {
     assert_eq!(session.version, v);
     let row = |id, properties| QueryRow::PropertyMap {
         source: QualifiedElement::Vertex { partition: 7, id },
@@ -137,7 +148,7 @@ async fn verify(
         1,
         BTreeMap::from([
             ("dataset".into(), vec![Text("orders".into())]),
-            ("generation".into(), vec![Integer(3)]),
+            ("generation".into(), vec![Integer(generation)]),
             ("source_offset".into(), vec![Integer(offset)]),
         ]),
     );
@@ -169,7 +180,7 @@ async fn verify(
         .await?,
         Reply::Close(session)
     );
-    eprintln!("verified V{v} orders generation=3 offset={offset} amounts={amounts:?}");
+    eprintln!("verified V{v} orders generation={generation} offset={offset} amounts={amounts:?}");
     Ok(())
 }
 
@@ -328,6 +339,171 @@ async fn disjoint_rows_share_one_durable_predecessor() -> anyhow::Result<()> {
     verify(&g, held, 5, 17, [21, 31, 40]).await?;
     verify(&g, open(&g, Some(4)).await?, 4, 0, [20, 30, 40]).await?;
     verify(&g, open(&g, None).await?, 6, 41, [21, 31, 41]).await?;
+    restarted.graceful_stop().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marker_floor_belongs_to_the_fixed_view_and_generation() -> anyhow::Result<()> {
+    use replicated_graph::managed_gateway::{Mutation, VertexBatchObservation};
+
+    let dir = tempfile::tempdir()?;
+    let (owner, mut nodes) = seeded(dir.path()).await?;
+    let g = GatewayClient::new(owner.grpc, binding());
+    let original = progress(0, 90);
+    let write = original
+        .clone()
+        .into_write([5; 16], vec![amount(2, 20, 21)])?;
+    let before = open(&g, None).await?;
+    let receipt = submit(&g, write.clone(), 5).await?;
+    let expected = |generation, source_offset, graph_version, reached| VertexBatchObservation {
+        marker: Entity {
+            partition: 7,
+            id: 1,
+        },
+        dataset: "orders".into(),
+        generation,
+        source_offset,
+        graph_version,
+        reached,
+        completeness: QueryCompleteness::Unverified,
+    };
+    // A later visible decision cannot upgrade a retained session.
+    assert_eq!(
+        original.observe_at(&g, &before, BUDGET).await?,
+        expected(3, 0, 4, false)
+    );
+    verify(&g, before.clone(), 4, 0, [20, 30, 40]).await?;
+    assert_eq!(
+        original.observe_at(&g, &before, BUDGET).await,
+        Err(Error::SessionUnavailable)
+    );
+    drop(g);
+
+    let mut restarted = restart(dir.path(), owner, &mut nodes).await?;
+    let g = GatewayClient::new(restarted.grpc, binding());
+    let old = open(&g, None).await?;
+    assert_eq!(
+        original.observe_at(&g, &old, BUDGET).await?,
+        expected(3, 90, 5, true)
+    );
+    assert_eq!(
+        g.request(Operation::Status(write.clone()), BUDGET).await?,
+        receipt
+    );
+    eprintln!("cold open before replay: V5 generation=3 offset=90 reached=true");
+
+    // The application changes its marker and row together using the ordinary
+    // conditional batch. This is not a system-level generation switch.
+    let marker = ConditionalVertexPatch {
+        vertex: original.marker,
+        conditions: BTreeMap::from([
+            (
+                "dataset".into(),
+                PropertyCondition::Value(Text("orders".into())),
+            ),
+            ("generation".into(), PropertyCondition::Value(Integer(3))),
+            (
+                "source_offset".into(),
+                PropertyCondition::Value(Integer(90)),
+            ),
+        ]),
+        patch: Patch {
+            set: BTreeMap::from([
+                ("generation".into(), Integer(4)),
+                ("source_offset".into(), Integer(2)),
+            ]),
+            remove: Default::default(),
+        },
+    };
+    submit(
+        &g,
+        Write {
+            external_id: [6; 16],
+            mutation: Mutation::PatchVerticesIf {
+                rows: vec![marker, amount(2, 21, 22)],
+            },
+        },
+        6,
+    )
+    .await?;
+    let low = open(&g, None).await?;
+    let next = VertexBatchProgress {
+        generation: 4,
+        ..progress(2, 41)
+    };
+    assert_eq!(
+        next.observe_at(&g, &old, BUDGET).await,
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        original.observe_at(&g, &low, BUDGET).await,
+        Err(Error::Identity)
+    );
+    let wrong = VertexBatchProgress {
+        dataset: "other".into(),
+        ..next.clone()
+    };
+    assert_eq!(
+        wrong.observe_at(&g, &low, BUDGET).await,
+        Err(Error::Identity)
+    );
+    let missing = VertexBatchProgress {
+        marker: Entity {
+            partition: 7,
+            id: 99,
+        },
+        ..next.clone()
+    };
+    assert_eq!(
+        missing.observe_at(&g, &low, BUDGET).await,
+        Err(Error::Protocol)
+    );
+    let too_large = VertexBatchProgress {
+        marker: Entity {
+            partition: 7,
+            id: u64::MAX,
+        },
+        ..next.clone()
+    };
+    assert_eq!(
+        too_large.observe_at(&g, &low, BUDGET).await,
+        Err(Error::Protocol)
+    );
+    assert_eq!(g.request(Operation::Submit(write), BUDGET).await?, receipt);
+    assert_eq!(
+        next.observe_at(&g, &low, BUDGET).await?,
+        expected(4, 2, 6, false)
+    );
+
+    submit(
+        &g,
+        next.clone().into_write([7; 16], vec![amount(2, 22, 23)])?,
+        7,
+    )
+    .await?;
+    let high = open(&g, None).await?;
+    assert_eq!(
+        original.observe_at(&g, &old, BUDGET).await?,
+        expected(3, 90, 5, true)
+    );
+    verify(&g, old, 5, 90, [21, 30, 40]).await?;
+    for (session, observation, amount) in [
+        (low, expected(4, 2, 6, false), 22),
+        (high, expected(4, 41, 7, true), 23),
+    ] {
+        assert_eq!(next.observe_at(&g, &session, BUDGET).await?, observation);
+        eprintln!("{observation:?}");
+        verify_generation(
+            &g,
+            session,
+            observation.graph_version,
+            4,
+            observation.source_offset,
+            [amount, 30, 40],
+        )
+        .await?;
+    }
     restarted.graceful_stop().await?;
     Ok(())
 }
