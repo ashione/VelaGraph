@@ -285,13 +285,14 @@ nonnegative integer `generation` and `source_offset` properties.
 use replicated_graph::managed_gateway::{Entity, Operation, VertexBatchProgress};
 
 // rows contains the ordered ConditionalVertexPatch values for the data.
-let write = VertexBatchProgress {
+let progress = VertexBatchProgress {
     marker: Entity { partition: 7, id: 1 },
     dataset: "orders".into(),
     generation: 3,
     expected_offset: 17,
     next_offset: 41,
-}.into_write(external_id, rows)?;
+};
+let write = progress.clone().into_write(external_id, rows)?;
 let receipt = client.request(Operation::Submit(write.clone()), budget).await?;
 ```
 
@@ -312,6 +313,31 @@ Preserve the exact write for
 `Operation::Status` and replay, including its external ID and row order.
 Use one fixed session to read the marker and data at the same graph version.
 An old receipt identifies its original decision even after later progress.
+
+To check a stream's position in a retained view, keep the progress descriptor
+and use the same session for the marker and your data queries.
+
+```rust
+// session is an open fixed Session on this gateway.
+let observed = progress.observe_at(&client, &session, budget).await?;
+if observed.reached {
+    // At observed.graph_version, this dataset and generation have reached
+    // at least progress.next_offset. Read the rows using the same session.
+}
+```
+
+`observe_at` performs one bounded `Traverse` on the supplied session. The
+marker ID must fit a nonnegative signed 64-bit Gremlin literal. A lower
+position returns its actual `source_offset` with `reached == false`. Open a
+new session explicitly to observe later progress. A different dataset or
+generation returns `Identity` even when its offset is higher. Missing or
+malformed markers return `Protocol`. An expired or closed session remains
+unavailable. The traversal retains `Unverified` adjacency completeness.
+
+A source floor can be reached by a later event. Check `Status` on the
+original write for its own decision and visibility. To read a view that
+includes that decision, require its committed ordinal to be at most the
+session version and check the marker in that session.
 
 The adapter must protect this ordinary vertex from unrelated writes, choose
 stable unique request IDs and verify source continuity. The offset may jump

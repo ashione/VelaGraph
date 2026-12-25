@@ -53,6 +53,9 @@ pub fn decode_grpc_error_detail(status: &tonic::Status) -> Result<public_proto::
 #[path = "managed_gateway_grpc_client.rs"]
 mod grpc_client;
 pub use grpc_client::GatewayClient;
+#[path = "managed_gateway_progress.rs"]
+mod progress;
+pub use progress::VertexBatchObservation;
 #[path = "managed_gateway_jobs.rs"]
 mod jobs;
 #[path = "managed_gateway_local.rs"]
@@ -552,6 +555,17 @@ impl VertexBatchProgress {
         self.build(external_id, vertices, Some(edges))
     }
 
+    fn validate_progress(&self) -> Result<()> {
+        if self.dataset.is_empty()
+            || self.generation < 0
+            || self.expected_offset < 0
+            || self.next_offset <= self.expected_offset
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+
     fn build(
         self,
         external_id: [u8; 16],
@@ -570,13 +584,7 @@ impl VertexBatchProgress {
         {
             return Err(Error::Capacity);
         }
-        if self.dataset.is_empty()
-            || self.generation < 0
-            || self.expected_offset < 0
-            || self.next_offset <= self.expected_offset
-        {
-            return Err(Error::Protocol);
-        }
+        self.validate_progress()?;
         let marker = ConditionalVertexPatch {
             vertex: self.marker,
             conditions: BTreeMap::from([
