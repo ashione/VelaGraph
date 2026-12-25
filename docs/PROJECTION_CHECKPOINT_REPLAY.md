@@ -537,7 +537,8 @@ Offline `verify_restored_set` checks the pinned envelope and file bytes without
 opening the database. Single-database byte transport has no set envelope.
 
 Default builders, the single-partition snapshot helper and the periodic
-rebuild CLI continue to produce unbound baselines. Bound and unbound APIs
+rebuild CLI continue to produce unbound baselines. The [graph-service CLI](PUBLIC_SERVICE_CLI.md#serving-sealed-projection-checkpoints)
+can serve only unbound native format 2. Bound and unbound APIs
 reject each other's artifacts. To adopt binding or change a definition,
 rebuild from pinned input in a fresh directory and publish a new generation.
 Retain the previous receipt, configuration and serving copy for rollback.

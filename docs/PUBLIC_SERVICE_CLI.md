@@ -107,6 +107,8 @@ see [current RPC audit](RPC_MIGRATION_STATUS.md).
 
 The ordinary `graph-service` binary can serve two preinstalled, immutable RocksDB projection checkpoints on its loopback listeners. Omit `projection_checkpoints` to retain the usual service configuration. Enabling it requires both `--http` and `--grpc`. Successful startup adds `"projection_mode":"sealed_checkpoints"` to the announcement.
 
+The CLI supports only unbound native replay format 2 and has no field for an expected definition digest. `projection_checkpoints` opens both candidates at startup. The optional Linux `projection_publisher` opens the selected copy when a request pins it. To serve a format 3 checkpoint, use the [Rust APIs with an independently configured definition](PROJECTION_CHECKPOINT_REPLAY.md#pinning-a-projection-definition).
+
 Start with two trusted single-partition release JSON objects from the publisher. Each contains `graph`, `generation`, physical `lineage` as the native byte array, `applied` (source incarnation, pair, view and offset), and `partition_version`. Use absolute paths to the native checkpoint directories containing `CURRENT`. For example, this overlays a working cohort configuration with a release vertex and the two local paths:
 
 ```sh

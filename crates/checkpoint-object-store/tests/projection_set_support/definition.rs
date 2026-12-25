@@ -51,25 +51,27 @@ async fn definition_pinned_from_build_to_restore_and_replay() {
     assert_eq!(receipt.manifest_sha256, retry.manifest_sha256);
 
     // Even at the same cut with the exact same row IDs and bytes, a reader
-    // must supply the independently expected definition before any blob GET.
+    // with a missing or wrong definition must stop after the set envelope.
     let read = reader(meter.clone(), Limits::default());
     let dst = root.join("restored");
     let before = meter.blob_gets.load(Ordering::Relaxed);
+    let keys = meter.get_keys.get_or_init(Default::default);
     let changed = definition("id", &["a", "b"], Some("enabled"), 32);
-    for wrong in [
-        changed,
-        definition("alternate_id", &["a", "b"], None, 32),
-        definition("id", &["a", "c"], None, 32),
+    let wrong_key = definition("alternate_id", &["a", "b"], None, 32);
+    let wrong_labels = definition("id", &["a", "c"], None, 32);
+    for wrong_reader in [
+        read.clone().with_set_definition(changed),
+        read.clone().with_set_definition(wrong_key),
+        read.clone().with_set_definition(wrong_labels),
+        read.clone(),
     ] {
         assert!(matches!(
-            read.clone()
-                .with_set_definition(wrong)
-                .download_set(&receipt, &plan, &dst)
-                .await,
+            wrong_reader.download_set(&receipt, &plan, &dst).await,
             Err(Error::Invalid(_))
         ));
+        let requested = std::mem::take(&mut *keys.lock().unwrap());
+        assert_eq!(requested, [object("bound")]);
     }
-    assert!(read.download_set(&receipt, &plan, &dst).await.is_err());
     assert!(!dst.exists());
     assert_eq!(meter.blob_gets.load(Ordering::Relaxed), before);
     let pinned = read.clone().with_set_definition(same);
