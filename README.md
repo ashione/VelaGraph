@@ -307,6 +307,8 @@ position is queryable for its partition. See the
 [projection bootstrap guide](docs/PROJECTION_CHECKPOINT_REPLAY.md). With `projection-sets`, a completed
 offline restore can be checked against its original receipt without downloading
 the database chunks again. This does not admit the replica for reads.
+An optional [definition digest](docs/PROJECTION_CHECKPOINT_REPLAY.md#pinning-a-projection-definition)
+binds every set member to the caller's versioned mapping from build through restore.
 
 ## What is next?
 

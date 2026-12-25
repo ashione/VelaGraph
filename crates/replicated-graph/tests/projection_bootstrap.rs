@@ -617,6 +617,20 @@ fn bound_observation_uses_one_admitted_copy_for_identity_position_and_row() {
 #[cfg(feature = "projection-restore")]
 #[tokio::test]
 async fn startup_requires_pinned_receipt_roster_build_and_local_admission() -> anyhow::Result<()> {
+    check_startup(None).await
+}
+
+#[cfg(feature = "projection-restore")]
+#[tokio::test]
+async fn startup_retains_definition_pin_through_writable_reopen() -> anyhow::Result<()> {
+    check_startup(Some(ProjectionDefinitionDigest::from_canonical(
+        b"mapping-v1",
+    )?))
+    .await
+}
+
+#[cfg(feature = "projection-restore")]
+async fn check_startup(definition: Option<ProjectionDefinitionDigest>) -> anyhow::Result<()> {
     use checkpoint_object_store::{projection_set::Roster, ProjectionCheckpointReader};
     use replicated_graph::routing::{
         directory::{GraphGeneration, GraphId},
@@ -643,7 +657,12 @@ async fn startup_requires_pinned_receipt_roster_build_and_local_admission() -> a
     let path = root.path();
     let control = control();
     let cut = pos(A, 41);
-    let mut builder = ReplayBuilder::create(&path.join("build"), &[cut], false)?;
+    let mut builder = match definition {
+        Some(digest) => {
+            ReplayBuilder::create_with_definition(&path.join("build"), &[cut], false, digest)?
+        }
+        None => ReplayBuilder::create(&path.join("build"), &[cut], false)?,
+    };
     builder.append(A, &[row(7, &[100])], &control)?;
     builder.finish_partition(A)?;
     let target = ProjectionTarget {
@@ -666,6 +685,10 @@ async fn startup_requires_pinned_receipt_roster_build_and_local_admission() -> a
         Limits::default(),
         CreateCapability::AtomicCreateVerified,
     )?;
+    let writer = match definition {
+        Some(digest) => writer.with_set_definition(digest),
+        None => writer,
+    };
     let receipt = writer
         .upload_set(
             &stage,
@@ -681,6 +704,10 @@ async fn startup_requires_pinned_receipt_roster_build_and_local_admission() -> a
         target: target.clone(),
     };
     let reader = ProjectionCheckpointReader::new(backend, "test".into(), Limits::default())?;
+    let reader = match definition {
+        Some(digest) => reader.with_set_definition(digest),
+        None => reader,
+    };
     let source = Source(Arc::new(std::sync::Mutex::new(Log {
         cuts: vec![cut],
         entries: vec![],

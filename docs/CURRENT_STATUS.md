@@ -326,6 +326,8 @@ Multi-database sets are tracked in
 [#432](https://github.com/ashione/VelaGraph/issues/432). The opt-in disk
 preflight reuses a bounded buffer of digest-verified member manifests within
 one restore attempt. It does not cache checkpoint data or change read admission.
+A builder and reader can also [pin a definition](PROJECTION_CHECKPOINT_REPLAY.md#pinning-a-projection-definition)
+across set publication, restore and writable reopen.
 
 ## Local temporal revision reuse
 

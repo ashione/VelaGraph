@@ -482,7 +482,7 @@ continuous CDC adapter.
 
 ## Storage and validation
 
-Replay-managed databases use projection format byte 2, retaining the original
+By default, replay-managed databases use format byte 2, retaining the original
 head and row encoding. The sealed catalog at
 `graph/ordered-projection/replay-catalog-v1` is a JSON array of baseline
 positions in pair/view key order. The cursor key is `C <pair:u64> <view:u8>`;
@@ -505,6 +505,44 @@ Run it with:
 cargo test --locked -p replicated-graph --test projection_bootstrap -- --nocapture
 ```
 
+### Pinning a projection definition
+
+Two mappings can produce the same partition roster at the same source cut.
+For example, a filter change may affect only rows that arrive after restore.
+To detect such changes, compute `ProjectionDefinitionDigest::from_canonical`
+independently from trusted configuration on the producer and consumer.
+
+1. Encode a versioned definition for the entire set in 1 byte to 1 MiB.
+   Include key selection, predicates, labels, mappings and ordering rules.
+   Normalize defaults and unordered inputs. Preserve semantically significant
+   order. Leave operational settings such as page size out of the mapping.
+2. Pass that digest to `ReplayBuilder::create_with_definition` before ingest
+   for every member. The native format marker is byte 3 followed by the
+   32-byte SHA-256 digest. The row, cursor and catalog encodings stay unchanged.
+3. Call `with_set_definition(digest)` on both the publishing store and the
+   downloading reader. A bound set uses envelope format 2 with
+   `definition_sha256` encoded as 32 JSON byte values after `generation`.
+   Upload and resume check each native baseline. Download checks the envelope
+   before fetching any member manifest or blob, then verifies the native
+   markers before exposing `ready/`.
+4. Reopen with `ReplayReplica::open_with_definition` and apply the normal
+   replay and admission checks. `PublishedProjection::restore` carries the
+   reader's pin through writable reopen. For sealed reads use
+   `BaselineReader::open_with_definition` or
+   `OwnedServingProjection::open_checkpoint_with_definition`.
+
+A digest checks the mapping declared by the adapter. The adapter remains
+responsible for canonicalization, actual row derivation and source continuity.
+Offline `verify_restored_set` checks the pinned envelope and file bytes without
+opening the database. Single-database byte transport has no set envelope.
+
+Default builders, the single-partition snapshot helper and the periodic
+rebuild CLI continue to produce unbound baselines. Bound and unbound APIs
+reject each other's artifacts. To adopt binding or change a definition,
+rebuild from pinned input in a fresh directory and publish a new generation.
+Retain the previous receipt, configuration and serving copy for rollback.
+Never rewrite an old envelope or strip its native marker.
+
 ## Publishing several physical databases together
 
 Enable the optional `projection-sets` feature on `checkpoint-object-store`.
@@ -516,7 +554,7 @@ checks the native catalog and absence of replayed updates for every member.
 The receipt describes completeness at those individual cuts. A common timestamp
 across independent sources requires a guarantee from the source adapter.
 
-The writer publishes the format-1 envelope at `projection-sets/<generation>/set.json`
+By default the writer publishes a format-1 envelope at `projection-sets/<generation>/set.json`
 after verifying the member manifests. It binds the generation, roster and member
 receipts using compact JSON, sorted member names and pair/view order within a
 member. Each member ID is the hex SHA-256 of the UTF-8 string

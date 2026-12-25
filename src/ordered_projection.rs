@@ -121,10 +121,15 @@ fn latest_row(
 impl ProjectionStore {
     /// Enable peer reuse for new rows when the saved bytes justify an extra point read.
     pub fn open(path: impl AsRef<Path>, reuse_peer: bool) -> Result<Self> {
-        Self::open_format(path.as_ref(), reuse_peer, 1, true)
+        Self::open_format(path.as_ref(), reuse_peer, &[1], true)
     }
 
-    fn open_format(path: &Path, reuse_peer: bool, format: u8, allow_create: bool) -> Result<Self> {
+    fn open_format(
+        path: &Path,
+        reuse_peer: bool,
+        format: &[u8],
+        allow_create: bool,
+    ) -> Result<Self> {
         let inspect_error = |err: std::io::Error| {
             crate::StorageNodeError::Storage(format!("inspect projection directory: {err}"))
         };
@@ -145,7 +150,7 @@ impl ProjectionStore {
                 return Err(corrupt());
             }
             let existing = DB::open_for_read_only(&options, path, false)?;
-            if existing.get(FORMAT)?.as_deref() != Some(&[format][..]) {
+            if existing.get(FORMAT)?.as_deref() != Some(format) {
                 return Err(corrupt());
             }
         }
@@ -153,8 +158,8 @@ impl ProjectionStore {
         if fresh {
             let mut sync = WriteOptions::default();
             sync.set_sync(true);
-            db.put_opt(FORMAT, [format], &sync)?;
-        } else if db.get(FORMAT)?.as_deref() != Some(&[format][..]) {
+            db.put_opt(FORMAT, format, &sync)?;
+        } else if db.get(FORMAT)?.as_deref() != Some(format) {
             return Err(corrupt());
         }
         Ok(Self {
