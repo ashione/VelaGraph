@@ -1,8 +1,9 @@
 use std::{sync::Barrier, time::Duration};
 use velagraph::{
     ordered_projection::{
-        Entry, ProjectionStore, RowChange,
+        Entry, PointRequest, ProjectionStore, RowChange,
         View::{First, Second},
+        MAX_POINT_IDS, MAX_POINT_READS, MAX_ROW_ENTRIES,
     },
     CancellationToken, Error, ExecutionControl,
 };
@@ -248,4 +249,126 @@ fn bounded_pages_pin_membership_across_publication_and_reopen() {
         .scan_row_ids(0, First, None, None, 1, &cancelled)
         .is_err());
     assert!(db.contains_rows(0, First, None, &[0], &cancelled).is_err());
+}
+
+#[test]
+fn points_match_single_reads_across_versions_views_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = control();
+    let db = ProjectionStore::open(dir.path(), true).unwrap();
+    for view in [First, Second] {
+        db.publish(0, view, 0, &[row(0, &[5, 3, 3, 1]), row(1, &[])], &c)
+            .unwrap();
+    }
+    db.publish(0, First, 1, &[RowChange::Remove { id: 0 }], &c)
+        .unwrap();
+    db.publish(u64::MAX, First, 0, &[row(0, &[u64::MAX])], &c)
+        .unwrap();
+    let request = |pair, view, version, id| PointRequest {
+        pair,
+        view,
+        version,
+        id,
+    };
+    let batch = [
+        request(0, Second, None, 0),
+        request(0, First, None, 0),
+        request(0, First, Some(2), 1),
+        request(u64::MAX, First, None, 0),
+        request(0, Second, Some(1), 0),
+        request(0, Second, None, 2),
+        request(1, First, Some(0), 0),
+    ];
+    let verify = |db: &ProjectionStore| {
+        for time in [-3, -2, 0, 10] {
+            let actual = db.points(time, &batch, &c).unwrap();
+            let expected: Vec<_> = batch
+                .iter()
+                .map(|p| db.point(p.pair, p.view, p.version, time, p.id, &c).unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        let history = request(0, First, Some(1), 0);
+        let old = db.points(-2, &[history, batch[0], history], &c).unwrap();
+        assert_eq!(old[0].ids, Some(vec![5, 3, 3, 1]));
+        assert_eq!(old[0], old[2]);
+        for requests in [
+            [batch[1], history],
+            [history, batch[1]],
+            [history, batch[2]],
+            [history, request(0, First, Some(3), 0)],
+            [history, request(1, First, Some(1), 0)],
+        ] {
+            assert!(matches!(
+                db.points(0, &requests, &c),
+                Err(Error::TransactionConflict)
+            ));
+        }
+    };
+    verify(&db);
+    drop(db);
+    verify(&ProjectionStore::open(dir.path(), false).unwrap());
+}
+
+#[test]
+fn points_bound_input_and_visible_occurrences_and_observe_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = control();
+    let db = ProjectionStore::open(dir.path(), false).unwrap();
+    let point = PointRequest {
+        pair: 0,
+        view: First,
+        version: None,
+        id: 0,
+    };
+    db.publish(
+        0,
+        First,
+        0,
+        &[row(0, &[7; MAX_ROW_ENTRIES]), row(1, &[8])],
+        &c,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        db.points(0, &[], &c),
+        Err(Error::InvalidTraversal(_))
+    ));
+    assert!(matches!(
+        db.points(0, &[point; MAX_POINT_READS + 1], &c),
+        Err(Error::TransactionTooLarge(_))
+    ));
+    let empty = db
+        .points(10, &[PointRequest { id: 1, ..point }; MAX_POINT_READS], &c)
+        .unwrap();
+    assert_eq!(empty.len(), MAX_POINT_READS);
+    assert!(empty.iter().all(|r| r.ids.as_deref() == Some(&[][..])));
+
+    let mut requests = vec![point; MAX_POINT_IDS / MAX_ROW_ENTRIES];
+    let full = db.points(0, &requests, &c).unwrap();
+    assert_eq!(
+        full.iter()
+            .map(|r| r.ids.as_ref().unwrap().len())
+            .sum::<usize>(),
+        MAX_POINT_IDS
+    );
+    requests.push(PointRequest { id: 1, ..point });
+    assert!(matches!(
+        db.points(0, &requests, &c),
+        Err(Error::TransactionTooLarge(_))
+    ));
+    assert!(db.points(10, &requests, &c).is_ok());
+
+    let token = CancellationToken::default();
+    let cancelled = ExecutionControl::new(token.clone(), Duration::from_secs(10)).unwrap();
+    token.cancel();
+    assert!(matches!(
+        db.points(0, &[point], &cancelled),
+        Err(Error::ExecutionCancelled)
+    ));
+    let expired = ExecutionControl::new(CancellationToken::default(), Duration::ZERO).unwrap();
+    assert!(matches!(
+        db.points(0, &[point], &expired),
+        Err(Error::ExecutionDeadlineExceeded)
+    ));
 }

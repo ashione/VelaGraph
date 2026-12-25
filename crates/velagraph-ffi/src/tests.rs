@@ -672,3 +672,68 @@ fn projection_membership_decode_preserves_limit_and_type_errors() {
     assert_eq!((status, reply.buffer), (status::INVALID, 0));
     assert_eq!(vg_release(store.value), status::OK);
 }
+
+#[test]
+fn projection_points_wire_bounds_conflict_and_no_partial_reply() {
+    use velagraph::ordered_projection::MAX_POINT_READS;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let before = (registry::count(), bounds::usage());
+    let dir = tempfile::tempdir().unwrap();
+    let (s, reply) = call(8, 0, json!({"path":dir.path()}));
+    assert_eq!(s, status::OK);
+    let store = reply.value;
+    let publish = json!({"pair":3,"view":"first","expected_version":0,"changes":[
+        {"op":"set","id":8,"entries":[{"id":2,"from":5,"to":6}]},
+        {"op":"set","id":9,"entries":[]}
+    ]});
+    assert_eq!(call(9, store, publish).0, status::OK);
+
+    let p = json!({"pair":3,"view":"first","id":8});
+    let body = |points: Value| json!({"valid_time":5,"points":points});
+    let req = body(json!([p, {"pair":3,"view":"second","id":8},
+        {"pair":3,"view":"first","id":9,"version":1}, p]));
+    let (s, r) = call(14, store, req.clone());
+    assert_eq!(s, status::OK);
+    assert_eq!(
+        output(r.buffer),
+        json!({"points":[
+            {"version":1,"ids":[2]}, {"version":0,"ids":null},
+            {"version":1,"ids":[]}, {"version":1,"ids":[2]}
+        ]})
+    );
+    let (s, r) = call(14, store, body(json!(vec![&p; MAX_POINT_READS])));
+    assert_eq!(s, status::OK);
+    assert_eq!(
+        output(r.buffer)["points"].as_array().unwrap().len(),
+        MAX_POINT_READS
+    );
+
+    let mut conflicting = p.clone();
+    conflicting["version"] = json!(0);
+    let mut extra = p.clone();
+    extra["valid_time"] = json!(5);
+    for (bad, expected) in [
+        (json!({"points":[p]}), status::INVALID),
+        (body(json!([])), status::INVALID),
+        (body(json!([p, extra])), status::INVALID),
+        (body(json!([p, false])), status::INVALID),
+        (body(json!([p, conflicting])), status::CONFLICT),
+        (body(json!(vec![&p; MAX_POINT_READS + 1])), status::LIMIT),
+    ] {
+        let (s, r) = call(14, store, bad);
+        assert_eq!((s, r.value, r.buffer), (expected, 0, 0));
+    }
+    let data = serde_json::to_vec(&req).unwrap();
+    let (s, r) = call_bytes(14, store, &data, 0, 8);
+    assert_eq!((s, r.buffer), (status::LIMIT, 0));
+    let (s, r) = call_bytes(14, store, &vec![b' '; (2 << 20) + 1], 0, 0);
+    assert_eq!((s, r.buffer), (status::LIMIT, 0));
+    let mut control = 0;
+    assert_eq!(unsafe { vg_control_new(&mut control) }, status::OK);
+    assert_eq!(vg_cancel(control), status::OK);
+    let (s, r) = call_bytes(14, store, &data, control, 0);
+    assert_eq!((s, r.buffer), (status::CANCELLED, 0));
+    assert_eq!(vg_release(control), status::OK);
+    assert_eq!(vg_release(store), status::OK);
+    assert_eq!((registry::count(), bounds::usage()), before);
+}

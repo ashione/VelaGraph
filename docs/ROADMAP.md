@@ -8,6 +8,8 @@ They share existing Gremlin, mutation, V/T and checkpoint contracts. Packed
 results support owned Go materialization and explicitly closed native-memory views.
 The Go [prepared ID batch](NATIVE_FFI.md#reusing-queries-across-ids-in-go)
 binds one ID per query and preserves a result slot for each input pair.
+[Ordered projection batches](ORDERED_PROJECTIONS.md#reading-several-ordered-rows)
+read up to 256 rows at one effective time on one local snapshot via ABI1 operation 14.
 The Go native package bundles its ABI header; isolated module/vendor consumers
 are covered by native CI. Cancellation
 is cooperative; no distributed capability or storage format is added. JSON

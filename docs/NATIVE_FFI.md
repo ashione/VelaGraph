@@ -185,7 +185,7 @@ An unsupported ABI returns `UNSUPPORTED` without touching the output layout.
 
 See [temporal vertex properties](TEMPORAL_VERTEX_PROPERTIES.md) for the
 `vertex_properties` capability, 128 KiB input cap and per-cell accounting.
-Operations 8–12 use [ordered projection handles](#ordered-projection-handles).
+Operations 8–12 and 14 use [ordered projection handles](#ordered-projection-handles).
 
 Input objects reject unknown fields. JSON numbers preserve `uint64` IDs and `int64`
 properties; clients must not route integers through floating-point decoders.
@@ -344,8 +344,15 @@ comparisons. See [initial JSON validation](NATIVE_FFI_VALIDATION.md) and the sub
 
 ## Ordered projection handles
 
-[Projection operations 8–12](ORDERED_PROJECTIONS.md) open a dedicated handle,
+[Projection operations 8–12 and 14](ORDERED_PROJECTIONS.md) open a dedicated handle,
 publish a local view version, read an ordered row, page through row IDs and
 check membership for a batch of IDs. The membership operations select a
 publication version and preserve rows whose entries all fall outside a point
 read's effective time.
+
+`VG_PROJECTION_POINTS` (14) reads up to 256 ordered rows across pairs and views
+on a single local snapshot at one effective time. Go exposes this operation
+as `BatchPoints`. A conflicting version within one pair/view or more than
+16,384 visible ID occurrences fails the entire call. See the
+[batch contract](ORDERED_PROJECTIONS.md#reading-several-ordered-rows) for
+the wire format and the difference between empty and missing rows.

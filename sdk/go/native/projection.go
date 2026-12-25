@@ -31,6 +31,18 @@ type ProjectionPoint struct {
 	IDs     []uint64 `json:"ids"`
 }
 
+// MaxProjectionPoints bounds the number of row lookups per BatchPoints call.
+const MaxProjectionPoints = 256
+
+// ProjectionPointRequest selects a row. A nil Version selects the view head
+// at the batch snapshot. An explicit zero selects the empty initial version.
+type ProjectionPointRequest struct {
+	Pair    uint64         `json:"pair"`
+	View    ProjectionView `json:"view"`
+	Version *uint64        `json:"version,omitempty"`
+	ID      uint64         `json:"id"`
+}
+
 // ProjectionRowCursor pins the scope and publication across ScanRowIDs calls.
 type ProjectionRowCursor struct {
 	Pair    uint64         `json:"pair"`

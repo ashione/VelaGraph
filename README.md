@@ -47,6 +47,8 @@ Go applications can also embed the local engine through the optional
 ordinary memory graphs, temporal RocksDB, prepared queries and controlled batches
 without a server. [Prepared ID batches](docs/NATIVE_FFI.md#reusing-queries-across-ids-in-go)
 reuse the same queries for multiple IDs in one read view.
+For local [ordered projections](docs/ORDERED_PROJECTIONS.md#reading-several-ordered-rows),
+`BatchPoints` reads up to 256 rows across pairs and views on one snapshot.
 Packed results support owned Go objects or explicitly closed
 views with zero-copy result access. Its Go package includes the ABI header for
 module/vendor consumers; the matching native library is supplied separately.

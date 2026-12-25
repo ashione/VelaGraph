@@ -201,3 +201,79 @@ func TestPreparedIDBatchConcurrentClose(t *testing.T) {
 		t.Fatalf("query after close: %v", err)
 	}
 }
+
+func TestPreparedIDBatchTemporalLabeledPaths(t *testing.T) {
+	ctx := context.Background()
+	plans, err := PrepareIDBatch(ctx, []string{
+		"g.V(1).out('red').path()", "g.V(1).in('red').path()",
+		"g.V(1).out('blue').path()", "g.V(1).in('blue').path()",
+		"g.V(1).out('green').path()", "g.V(1).in('green').path()",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plans.Close()
+	dir := t.TempDir()
+	s, err := OpenTemporal(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seed := []Mutation{
+		PutVertex(Vertex{ID: 7}), PutVertex(Vertex{ID: 9}),
+		PutEdge(Edge{ID: 11, From: 7, To: 9, Label: "red"}),
+		PutEdge(Edge{ID: 10, From: 7, To: 9, Label: "red"}),
+		PutEdge(Edge{ID: 12, From: 9, To: 7, Label: "blue"}),
+		PutEdge(Edge{ID: 13, From: 7, To: 9, Label: "blue"}),
+	}
+	for i := range seed {
+		seed[i].Valid = &Interval{From: 0}
+	}
+	if v, err := s.Apply(ctx, WriteBatch{Mutations: seed}); err != nil || v != 1 {
+		t.Fatal(v, err)
+	}
+	until := int64(20)
+	remove := DeleteEdge(10)
+	remove.Valid = &Interval{From: 10, To: &until}
+	if v, err := s.Apply(ctx, WriteBatch{ExpectedVersion: 1, Mutations: []Mutation{remove}}); err != nil || v != 2 {
+		t.Fatal(v, err)
+	}
+	paths := func(root, end uint64, edges ...uint64) []Row {
+		var rows []Row
+		for _, edge := range edges {
+			rows = append(rows, Row{Kind: "Path", Path: []PathElement{{"Vertex", root}, {"Edge", edge}, {"Vertex", end}}})
+		}
+		return rows
+	}
+	check := func(store *Store, v uint64, at int64, red ...uint64) {
+		t.Helper()
+		got, err := plans.Query(ctx, store, []uint64{7, 9, 7, 99}, QueryOptions{Version: &v, ValidTimeMicros: &at})
+		want := [][]Row{
+			paths(7, 9, red...), {}, paths(7, 9, 13), paths(7, 9, 12), {}, {},
+			{}, paths(9, 7, red...), paths(9, 7, 12), paths(9, 7, 13), {}, {},
+			paths(7, 9, red...), {}, paths(7, 9, 13), paths(7, 9, 12), {}, {},
+			{}, {}, {}, {}, {}, {},
+		}
+		if err != nil || got.Version != v || len(got.Results) != len(want) {
+			t.Fatalf("V=%d T=%d: %+v, %v", v, at, got, err)
+		}
+		for i, rows := range want {
+			if !reflect.DeepEqual(got.Results[i].Rows, rows) {
+				t.Fatalf("V=%d T=%d slot %d: got %+v, want %+v", v, at, i, got.Results[i].Rows, rows)
+			}
+		}
+	}
+	check(s, 2, 10, 11)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenTemporal(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	check(reopened, 1, 10, 10, 11)
+	check(reopened, 2, 9, 10, 11)
+	check(reopened, 2, 10, 11)
+	check(reopened, 2, 20, 10, 11)
+}

@@ -503,6 +503,38 @@ func (s *ProjectionStore) Point(ctx context.Context, pair uint64, view Projectio
 	return result, err
 }
 
+// BatchPoints reads 1..MaxProjectionPoints rows at one valid time and RocksDB
+// snapshot. Each pair and view must resolve to a single publication version.
+// Results follow input order, including duplicates. Missing rows have nil IDs.
+// More than 16,384 visible IDs in total or any other error fails the whole call.
+func (s *ProjectionStore) BatchPoints(ctx context.Context, validTime int64, points []ProjectionPointRequest) ([]ProjectionPoint, error) {
+	if len(points) == 0 {
+		return nil, &Error{Code: CodeInvalidArgument, Message: "empty projection point batch"}
+	}
+	if len(points) > MaxProjectionPoints {
+		return nil, &Error{Code: CodeLimit, Message: "projection point count"}
+	}
+	for _, p := range points {
+		if p.View != FirstView && p.View != SecondView {
+			return nil, &Error{Code: CodeInvalidArgument, Message: "unknown projection view"}
+		}
+	}
+	var result struct {
+		Points []ProjectionPoint `json:"points"`
+	}
+	err := s.readRows(ctx, uint32(C.VG_PROJECTION_POINTS), struct {
+		Time   int64                    `json:"valid_time"`
+		Points []ProjectionPointRequest `json:"points"`
+	}{validTime, points}, &result)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.Points) != len(points) {
+		return nil, &Error{Code: CodeCorrupt, Message: "invalid projection point count"}
+	}
+	return result.Points, nil
+}
+
 // ScanRowIDs examines at most limit distinct candidates, returning existing row IDs in ascending order.
 func (s *ProjectionStore) ScanRowIDs(ctx context.Context, pair uint64, view ProjectionView, version *uint64, cursor *ProjectionRowCursor, limit uint32) (ProjectionRowPage, error) {
 	var result ProjectionRowPage
@@ -544,7 +576,12 @@ func (s *ProjectionStore) readRows(ctx context.Context, op uint32, request, resu
 	if err != nil {
 		return err
 	}
-	_, buf, err := invoke(ctx, op, id, request, 0, 128<<10)
+	maxOutput := uint64(128 << 10)
+	if op == uint32(C.VG_PROJECTION_POINTS) {
+		// Allow 16,384 decimal uint64 IDs plus 256 row envelopes.
+		maxOutput = 512 << 10
+	}
+	_, buf, err := invoke(ctx, op, id, request, 0, maxOutput)
 	if err != nil {
 		return err
 	}

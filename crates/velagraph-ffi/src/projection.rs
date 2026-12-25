@@ -10,7 +10,10 @@ use serde::{
 use serde_json::value::RawValue;
 use std::fmt;
 use velagraph::{
-    ordered_projection::{ProjectionStore, RowChange, RowCursor, View, MAX_ROW_READS},
+    ordered_projection::{
+        PointRead, PointRequest, ProjectionStore, RowChange, RowCursor, View, MAX_POINT_READS,
+        MAX_ROW_READS,
+    },
     ExecutionControl,
 };
 
@@ -60,35 +63,58 @@ struct Contains<'a> {
     ids: &'a RawValue,
 }
 
-// Borrow the JSON field before materializing IDs. Keep a typed limit outcome
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Points<'a> {
+    valid_time: i64,
+    #[serde(borrow)]
+    points: &'a RawValue,
+}
+
+#[derive(serde::Serialize)]
+struct PointResults {
+    points: Vec<PointRead>,
+}
+
+// Borrow the array before materializing items. Keep a typed limit outcome
 // across serde's decoding boundary so direct C callers receive VG_LIMIT.
-fn decode_ids(raw: &RawValue) -> Result<Vec<u64>> {
-    struct Ids<'a>(&'a mut bool);
-    impl<'de> Visitor<'de> for Ids<'_> {
-        type Value = Vec<u64>;
+fn decode_array<'de, T: Deserialize<'de>>(
+    raw: &'de RawValue,
+    max: usize,
+    label: &'static str,
+) -> Result<Vec<T>> {
+    struct Items<'a, T> {
+        values: Vec<T>,
+        max: usize,
+        over_limit: &'a mut bool,
+    }
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Items<'_, T> {
+        type Value = Vec<T>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an array of unsigned row IDs")
+            f.write_str("an array")
         }
         fn visit_seq<A: SeqAccess<'de>>(
-            self,
+            mut self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let mut ids = Vec::new();
-            while let Some(id) = seq.next_element::<u64>()? {
-                if ids.len() == MAX_ROW_READS {
-                    *self.0 = true;
-                    return Err(serde::de::Error::custom("projection membership count"));
+            while let Some(value) = seq.next_element::<T>()? {
+                if self.values.len() == self.max {
+                    *self.over_limit = true;
+                    return Err(serde::de::Error::custom("projection input limit"));
                 }
-                ids.push(id);
+                self.values.push(value);
             }
-            Ok(ids)
+            Ok(self.values)
         }
     }
     let mut over_limit = false;
-    let result =
-        serde_json::Deserializer::from_str(raw.get()).deserialize_seq(Ids(&mut over_limit));
+    let result = serde_json::Deserializer::from_str(raw.get()).deserialize_seq(Items {
+        values: Vec::new(),
+        max,
+        over_limit: &mut over_limit,
+    });
     if over_limit {
-        return Err(status::limit("projection membership count"));
+        return Err(status::limit(label));
     }
     Ok(result?)
 }
@@ -163,10 +189,18 @@ pub fn call(
         }
         12 => {
             let q: Contains = serde_json::from_slice(data)?;
+            let ids = decode_array(q.ids, MAX_ROW_READS, "projection membership count")?;
             output.encode(
-                &store.contains_rows(q.pair, q.view, q.version, &decode_ids(q.ids)?, control)?,
+                &store.contains_rows(q.pair, q.view, q.version, &ids, control)?,
                 control,
             )?
+        }
+        14 => {
+            let q: Points = serde_json::from_slice(data)?;
+            let requests =
+                decode_array::<PointRequest>(q.points, MAX_POINT_READS, "projection point count")?;
+            let points = store.points(q.valid_time, &requests, control)?;
+            output.encode(&PointResults { points }, control)?
         }
         _ => return Err(status::unsupported("unknown projection operation")),
     };

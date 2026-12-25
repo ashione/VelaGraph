@@ -17,7 +17,7 @@ enum vg_operation { VG_OPEN=1, VG_APPLY=2, VG_QUERY_BATCH=3, VG_INFO=4,
  VG_CHECKPOINT=5, VG_PREPARE=6, VG_QUERY_PACKED=7, VG_PROJECTION_OPEN=8,
  VG_PROJECTION_PUBLISH=9, VG_PROJECTION_POINT=10,
  VG_PROJECTION_SCAN_ROW_IDS=11, VG_PROJECTION_CONTAINS_ROWS=12,
- VG_VERTEX_PROPERTIES=13 };
+ VG_VERTEX_PROPERTIES=13, VG_PROJECTION_POINTS=14 };
 uint32_t vg_abi_version(void);
 uint32_t vg_call(uint32_t abi, uint32_t operation, vg_handle store,
  const uint8_t *input, uint64_t input_len, vg_handle control,
