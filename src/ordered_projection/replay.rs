@@ -8,8 +8,38 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const FORMAT_VERSION: u8 = 2;
+const BOUND_FORMAT_VERSION: u8 = 3;
 const CATALOG: &[u8] = b"graph/ordered-projection/replay-catalog-v1";
 const MAX_PARTITIONS: usize = 16_384;
+
+/// SHA-256 of the caller's canonical, versioned mapping for a complete projection set.
+/// Compute independently from trusted configuration at build and restore. This
+/// describes how to derive rows, not the source incarnation, cut or database ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionDefinitionDigest([u8; 32]);
+
+impl ProjectionDefinitionDigest {
+    /// Hash 1 byte through 1 MiB. The adapter owns canonicalization, including
+    /// which fields are ordered, null semantics and the mapping version.
+    pub fn from_canonical(bytes: &[u8]) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        if bytes.is_empty() || bytes.len() > (1 << 20) {
+            return Err(invalid("invalid projection definition size"));
+        }
+        Ok(Self(Sha256::digest(bytes).into()))
+    }
+
+    /// The persisted digest, without the database format tag.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn marker(self) -> [u8; 33] {
+        let mut marker = [BOUND_FORMAT_VERSION; 33];
+        marker[1..].copy_from_slice(&self.0);
+        marker
+    }
+}
 
 /// A source incarnation and partition bound to one projection. Change the source ID after a log reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,17 +141,30 @@ fn bound(map: &Catalog, partition: Partition) -> Result<Position> {
 
 /// Inspect an immutable builder checkpoint without opening a writable replica.
 pub fn verify_baseline(path: &Path, expected: &[Position]) -> Result<()> {
-    open_verified_baseline(path, expected).map(drop)
+    open_verified_baseline(path, expected, &[FORMAT_VERSION]).map(drop)
 }
 
-fn open_verified_baseline(path: &Path, expected: &[Position]) -> Result<(DB, Catalog)> {
+/// Verify the native definition and exact frozen roster before publishing a bound set.
+pub fn verify_baseline_with_definition(
+    path: &Path,
+    expected: &[Position],
+    definition: ProjectionDefinitionDigest,
+) -> Result<()> {
+    open_verified_baseline(path, expected, &definition.marker()).map(drop)
+}
+
+fn open_verified_baseline(
+    path: &Path,
+    expected: &[Position],
+    marker: &[u8],
+) -> Result<(DB, Catalog)> {
     let expected = catalog(expected)?;
     // The RocksDB binding creates missing directories even for a read-only open.
     if !path.join("CURRENT").is_file() {
         return Err(corrupt());
     }
     let db = DB::open_for_read_only(&Options::default(), path, false)?;
-    if db.get(FORMAT)?.as_deref() != Some(&[FORMAT_VERSION][..]) {
+    if db.get(FORMAT)?.as_deref() != Some(marker) {
         return Err(corrupt());
     }
     let cuts = read_catalog(&db)?;
@@ -146,7 +189,17 @@ pub struct BaselineReader {
 }
 impl BaselineReader {
     pub fn open(path: &Path, cut: Position) -> Result<Self> {
-        let (db, _) = open_verified_baseline(path, &[cut])?;
+        let (db, _) = open_verified_baseline(path, &[cut], &[FORMAT_VERSION])?;
+        Ok(Self { db, cut })
+    }
+
+    /// Open a single sealed partition only if its mapping and source cut match.
+    pub fn open_with_definition(
+        path: &Path,
+        cut: Position,
+        definition: ProjectionDefinitionDigest,
+    ) -> Result<Self> {
+        let (db, _) = open_verified_baseline(path, &[cut], &definition.marker())?;
         Ok(Self { db, cut })
     }
     pub fn build_position(&self) -> Result<(ProjectionLineage, QueryablePosition)> {
@@ -193,10 +246,30 @@ pub struct ReplayBuilder {
 impl ReplayBuilder {
     /// Create a new working directory, binding the full input roster before ingesting rows.
     pub fn create(path: &Path, cuts: &[Position], reuse_peer: bool) -> Result<Self> {
+        Self::create_inner(path, cuts, reuse_peer, &[FORMAT_VERSION])
+    }
+
+    /// Pin a mapping before ingest. Use the same definition for all databases
+    /// in one set. A legacy builder or reader cannot open this format.
+    pub fn create_with_definition(
+        path: &Path,
+        cuts: &[Position],
+        reuse_peer: bool,
+        definition: ProjectionDefinitionDigest,
+    ) -> Result<Self> {
+        Self::create_inner(path, cuts, reuse_peer, &definition.marker())
+    }
+
+    fn create_inner(
+        path: &Path,
+        cuts: &[Position],
+        reuse_peer: bool,
+        marker: &[u8],
+    ) -> Result<Self> {
         let cuts = catalog(cuts)?;
         std::fs::create_dir(path).map_err(|e| crate::StorageNodeError::Storage(e.to_string()))?;
         Ok(Self {
-            store: ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, true)?,
+            store: ProjectionStore::open_format(path, reuse_peer, marker, true)?,
             cuts,
             completed: HashSet::new(),
         })
@@ -260,7 +333,21 @@ pub struct ReplayReplica {
 impl ReplayReplica {
     /// Open an existing, completely restored database (or reopen the private writable copy).
     pub fn open(path: &Path, reuse_peer: bool) -> Result<Self> {
-        let store = ProjectionStore::open_format(path, reuse_peer, FORMAT_VERSION, false)?;
+        Self::open_inner(path, reuse_peer, &[FORMAT_VERSION])
+    }
+
+    /// Check the mapping before writable recovery and again on the open handle.
+    /// Admission still requires the usual source watermark checks.
+    pub fn open_with_definition(
+        path: &Path,
+        reuse_peer: bool,
+        definition: ProjectionDefinitionDigest,
+    ) -> Result<Self> {
+        Self::open_inner(path, reuse_peer, &definition.marker())
+    }
+
+    fn open_inner(path: &Path, reuse_peer: bool, marker: &[u8]) -> Result<Self> {
+        let store = ProjectionStore::open_format(path, reuse_peer, marker, false)?;
         let cuts = read_catalog(&store.db)?;
         Self::from_store(store, cuts)
     }
@@ -484,7 +571,26 @@ impl OwnedServingProjection {
         lineage: &ProjectionLineage,
         expected: QueryablePosition,
     ) -> Result<Self> {
-        let (db, cuts) = open_verified_baseline(path, &[expected.applied])?;
+        Self::open_sealed(path, lineage, expected, &[FORMAT_VERSION])
+    }
+
+    /// Open a sealed baseline with independently pinned mapping, build and position.
+    pub fn open_checkpoint_with_definition(
+        path: &Path,
+        lineage: &ProjectionLineage,
+        expected: QueryablePosition,
+        definition: ProjectionDefinitionDigest,
+    ) -> Result<Self> {
+        Self::open_sealed(path, lineage, expected, &definition.marker())
+    }
+
+    fn open_sealed(
+        path: &Path,
+        lineage: &ProjectionLineage,
+        expected: QueryablePosition,
+        marker: &[u8],
+    ) -> Result<Self> {
+        let (db, cuts) = open_verified_baseline(path, &[expected.applied], marker)?;
         let version = head(
             &db.snapshot(),
             expected.applied.partition.pair,
@@ -761,6 +867,21 @@ impl ServingProjection<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definition_marker_is_versioned_and_bounded() {
+        assert!(ProjectionDefinitionDigest::from_canonical(&[]).is_err());
+        assert!(ProjectionDefinitionDigest::from_canonical(&vec![1; (1 << 20) + 1]).is_err());
+        let digest = ProjectionDefinitionDigest::from_canonical(b"mapping-v1").unwrap();
+        assert_eq!(
+            digest.marker(),
+            [
+                3, 29, 113, 145, 182, 2, 232, 19, 30, 66, 54, 71, 51, 25, 77, 3, 13, 86, 180, 45,
+                113, 98, 247, 36, 79, 44, 77, 136, 70, 51, 232, 6, 101
+            ]
+        );
+        assert_eq!(&digest.marker()[1..], digest.as_bytes());
+    }
 
     #[test]
     fn replay_format_cursor_and_catalog_vectors() {

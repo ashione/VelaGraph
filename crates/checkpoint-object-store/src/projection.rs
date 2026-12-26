@@ -12,6 +12,9 @@ pub struct ProjectionCheckpointStore {
 pub struct ProjectionCheckpointReader {
     pub(super) inner: CheckpointStore,
     pub(super) capacity: Option<RestoreCapacity>,
+    #[cfg(feature = "projection-sets")]
+    pub(super) set_definition:
+        Option<velagraph::ordered_projection::replay::ProjectionDefinitionDigest>,
 }
 
 type SpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
@@ -100,6 +103,8 @@ impl ProjectionCheckpointReader {
         Ok(Self {
             inner: CheckpointStore::from_backend(store, prefix, limits, Layout::Projection)?,
             capacity: None,
+            #[cfg(feature = "projection-sets")]
+            set_definition: None,
         })
     }
 

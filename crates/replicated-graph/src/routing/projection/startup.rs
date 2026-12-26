@@ -54,8 +54,12 @@ impl PublishedProjection {
             .await?;
         let db = destination.join("ready").join(&self.member).join("db");
         let expected = self.target.lineage.clone();
+        let definition = reader.expected_set_definition();
         let replica = tokio::task::spawn_blocking(move || -> velagraph::Result<_> {
-            let replica = ReplayReplica::open(&db, false)?;
+            let replica = match definition {
+                Some(digest) => ReplayReplica::open_with_definition(&db, false, digest)?,
+                None => ReplayReplica::open(&db, false)?,
+            };
             replica.require_lineage(&expected)?;
             Ok(Arc::new(replica))
         })

@@ -144,8 +144,20 @@ jobs:
         run: cargo test --locked -p d2-raft --test physical_checkpoint_s3
       - name: Verify multi-database projection recovery and ordering
         run: cargo test --locked -p checkpoint-object-store --features projection-sets --lib --test projection_sets --test periodic_rebuild
-      - name: Restore and admit a graph projection from its pinned receipt
-        run: cargo test --locked -p replicated-graph --features projection-restore --test projection_bootstrap startup_requires_pinned_receipt_roster_build_and_local_admission -- --exact
+      - name: Restore and admit unbound and definition-bound graph projections
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases=(
+            startup_requires_pinned_receipt_roster_build_and_local_admission
+            startup_retains_definition_pin_through_writable_reopen
+          )
+          log="$RUNNER_TEMP/projection-bootstrap.log"
+          cargo test --locked -p replicated-graph --features projection-restore --test projection_bootstrap \
+            -- --exact "${cases[@]}" --color never | tee "$log"
+          for case_name in "${cases[@]}"; do
+            grep -Fx "test $case_name ... ok" "$log"
+          done
       - name: Verify managed projection reads and independent process startup
         run: |
           set -o pipefail

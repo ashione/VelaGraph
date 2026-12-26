@@ -4,6 +4,8 @@ mod ambiguous;
 #[cfg(unix)]
 #[path = "projection_set_support/consumer_exit.rs"]
 mod consumer_exit;
+#[path = "projection_set_support/definition.rs"]
+mod definition;
 #[path = "projection_set_support/generation_retry.rs"]
 mod generation_retry;
 #[path = "projection_set_support/manifest_cache.rs"]

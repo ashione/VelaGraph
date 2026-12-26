@@ -3,7 +3,9 @@
 use super::*;
 use std::collections::BTreeMap;
 use velagraph::ordered_projection::{
-    replay::{verify_baseline, Position},
+    replay::{
+        verify_baseline, verify_baseline_with_definition, Position, ProjectionDefinitionDigest,
+    },
     View,
 };
 
@@ -18,6 +20,8 @@ const MAX_RETAINED_MANIFEST_BYTES: usize = 1024 * 1024;
 struct Manifest {
     format: u32,
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition_sha256: Option<ProjectionDefinitionDigest>,
     roster: Roster,
     members: BTreeMap<String, Receipt>,
 }
@@ -62,13 +66,28 @@ fn set_key(store: &CheckpointStore, generation: &str) -> ObjectPath {
 fn member_id(generation: &str, member: &str) -> String {
     hash(format!("projection-set-v1/{generation}/{member}").as_bytes())
 }
-async fn check_catalog(root: &Path, cuts: &[Position]) -> Result<()> {
+fn set_format(definition: Option<ProjectionDefinitionDigest>) -> u32 {
+    if definition.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
+async fn check_catalog(
+    root: &Path,
+    cuts: &[Position],
+    definition: Option<ProjectionDefinitionDigest>,
+) -> Result<()> {
     let db = root.join("db");
     let cuts = cuts.to_vec();
-    tokio::task::spawn_blocking(move || verify_baseline(&db, &cuts))
-        .await
-        .map_err(|_| Error::Invalid("native verification task failed".into()))?
-        .map_err(|e| Error::Invalid(format!("native baseline verification: {e}")))
+    tokio::task::spawn_blocking(move || match definition {
+        Some(digest) => verify_baseline_with_definition(&db, &cuts, digest),
+        None => verify_baseline(&db, &cuts),
+    })
+    .await
+    .map_err(|_| Error::Invalid("native verification task failed".into()))?
+    .map_err(|e| Error::Invalid(format!("native baseline verification: {e}")))
 }
 
 /// Local bytes checked against one immutable set receipt. This does not admit
@@ -86,6 +105,7 @@ async fn read_set_manifest(
     store: &CheckpointStore,
     receipt: &Receipt,
     expected: &Roster,
+    definition: Option<ProjectionDefinitionDigest>,
 ) -> Result<Manifest> {
     let bytes = store
         .read_bounded(
@@ -98,12 +118,15 @@ async fn read_set_manifest(
     }
     let m: Manifest = serde_json::from_slice(&bytes)?;
     if serde_json::to_vec(&m)? != bytes
-        || m.format != 1
+        || m.format != set_format(definition)
+        || m.definition_sha256 != definition
         || m.generation != receipt.checkpoint_id
         || &m.roster != expected
         || m.members.keys().ne(expected.keys())
     {
-        return Err(Error::Invalid("set identity or roster mismatch".into()));
+        return Err(Error::Invalid(
+            "set identity, definition or roster mismatch".into(),
+        ));
     }
     if m.members
         .iter()
@@ -143,8 +166,8 @@ async fn exact_entries(
         let name = name
             .to_str()
             .ok_or_else(|| Error::Invalid("non-UTF8 restored entry".into()))?;
-        if !expected.remove(name)
-            && !(allow_info_logs && rocksdb_info_log(name) && entry.file_type().await?.is_file())
+        if !(expected.remove(name)
+            || allow_info_logs && rocksdb_info_log(name) && entry.file_type().await?.is_file())
         {
             return Err(Error::Invalid(format!("unexpected restored entry {name}")));
         }
@@ -186,6 +209,13 @@ async fn verify_local_file(
 }
 
 impl ProjectionCheckpointStore {
+    /// Require this mapping in every native member and bind it to set publications
+    /// and retries. Single-database byte transport is unchanged.
+    pub fn with_set_definition(mut self, definition: ProjectionDefinitionDigest) -> Self {
+        self.reader.set_definition = Some(definition);
+        self
+    }
+
     /// Publish a set receipt last. Retry the same generation only with the same sealed input.
     pub async fn upload_set(
         &self,
@@ -229,7 +259,7 @@ impl ProjectionCheckpointStore {
             for (name, cuts) in &roster {
                 let member = root.join(name);
                 let inventory = self.member_inventory(&member, &mut budget).await?;
-                check_catalog(&member, cuts).await?;
+                check_catalog(&member, cuts, self.reader.set_definition).await?;
                 let receipt = store
                     .upload_inventory(
                         &member,
@@ -243,7 +273,8 @@ impl ProjectionCheckpointStore {
                 members.insert(name.clone(), receipt);
             }
             let data = serde_json::to_vec(&Manifest {
-                format: 1,
+                format: set_format(self.reader.set_definition),
+                definition_sha256: self.reader.set_definition,
                 generation: generation.into(),
                 roster,
                 members,
@@ -266,6 +297,19 @@ impl ProjectionCheckpointStore {
 }
 
 impl ProjectionCheckpointReader {
+    /// Pin the expected set definition independently of the remote receipt.
+    /// Applies to set download and offline audit, not single-database transport.
+    pub fn with_set_definition(mut self, definition: ProjectionDefinitionDigest) -> Self {
+        self.set_definition = Some(definition);
+        self
+    }
+
+    /// Return the caller's expected mapping for reopening a downloaded set member.
+    /// This value is never derived from the remote envelope.
+    pub fn expected_set_definition(&self) -> Option<ProjectionDefinitionDigest> {
+        self.set_definition
+    }
+
     /// Audit an already published, offline `destination/ready` against the
     /// trusted set receipt and independently supplied roster. Useful when a
     /// caller lost the result of a completed download. Fetches the set and
@@ -295,7 +339,8 @@ impl ProjectionCheckpointReader {
                 expected.len(),
             )
             .await?;
-            let manifest = read_set_manifest(store, receipt, &expected).await?;
+            let manifest =
+                read_set_manifest(store, receipt, &expected, self.set_definition).await?;
             let mut report = RestoredSetVerification {
                 members: manifest.members.len(),
                 files: 0,
@@ -379,7 +424,7 @@ impl ProjectionCheckpointReader {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            let m = read_set_manifest(store, receipt, &expected).await?;
+            let m = read_set_manifest(store, receipt, &expected, self.set_definition).await?;
             let mut verified = BTreeMap::new();
             if let Some(capacity) = &self.capacity {
                 // Hold only bounded raw bytes, never the whole decoded set.
@@ -413,7 +458,7 @@ impl ProjectionCheckpointReader {
                 };
                 let root = pending.join(&name);
                 store.write_download(manifest, &root).await?;
-                check_catalog(&root, &expected[&name]).await?;
+                check_catalog(&root, &expected[&name], self.set_definition).await?;
             }
             tokio::fs::File::open(&pending).await?.sync_all().await?;
             tokio::fs::rename(pending, destination.join("ready")).await?;
@@ -455,6 +500,7 @@ mod tests {
         );
         let manifest = Manifest {
             format: 1,
+            definition_sha256: None,
             generation: "g".into(),
             roster: Roster::from([("m".into(), vec![position])]),
             members: BTreeMap::from([("m".into(), member)]),
@@ -462,6 +508,17 @@ mod tests {
         assert_eq!(
             hash(&serde_json::to_vec(&manifest).unwrap()),
             "7621c9e59e188f3c4847997b2eabcf978ffdc01e5b51f80fc0931f74906331b8"
+        );
+        let bound = Manifest {
+            format: 2,
+            definition_sha256: Some(
+                ProjectionDefinitionDigest::from_canonical(b"mapping-v1").unwrap(),
+            ),
+            ..manifest
+        };
+        assert_eq!(
+            hash(&serde_json::to_vec(&bound).unwrap()),
+            "e13ec1476e9e3c61552b85cc637ad7cb000f0588cdf7a551064648f4a5ae0bf9"
         );
     }
 }

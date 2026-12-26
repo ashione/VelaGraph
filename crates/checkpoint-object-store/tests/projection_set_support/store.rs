@@ -3,7 +3,7 @@ use futures::stream::BoxStream;
 use object_store::{path::Path, *};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Mutex,
+    Mutex, OnceLock,
 };
 pub type Meter = ObservedStore<memory::InMemory>;
 
@@ -16,6 +16,8 @@ pub struct ObservedStore<S> {
     puts: AtomicU64,
     gets: AtomicU64,
     pub blob_gets: AtomicU64,
+    // Opt in only for small fixtures that check the exact requested keys.
+    pub get_keys: OnceLock<Mutex<Vec<Path>>>,
     pub deny_blob_get: AtomicBool,
     pub created_blobs: AtomicU64,
     pub obstruct_during_blob: Mutex<Option<std::path::PathBuf>>,
@@ -44,6 +46,7 @@ impl<S> ObservedStore<S> {
             puts: 0.into(),
             gets: 0.into(),
             blob_gets: 0.into(),
+            get_keys: OnceLock::new(),
             deny_blob_get: false.into(),
             created_blobs: 0.into(),
             obstruct_during_blob: Mutex::default(),
@@ -103,6 +106,9 @@ impl<S: ObjectStore> ObjectStore for ObservedStore<S> {
         self.inner.put_multipart_opts(p, o).await
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
+        if let Some(keys) = self.get_keys.get() {
+            keys.lock().unwrap().push(p.clone());
+        }
         if p.as_ref().contains("/blobs/") {
             self.blob_gets.fetch_add(1, Ordering::Relaxed);
             if self.deny_blob_get.load(Ordering::Relaxed) {
