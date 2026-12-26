@@ -21,9 +21,11 @@ struct Writer<'a> {
 }
 impl Write for Writer<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        // write_all retries Interrupted. Cancellation and expiry are permanent,
+        // and encode rechecks the control to recover the exact status.
         self.control
             .check()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "execution stopped"))?;
+            .map_err(|_| io::Error::other("execution stopped"))?;
         let Some(needed) = self
             .bytes
             .len()
@@ -124,4 +126,25 @@ impl Output {
             _permit: self.permit,
         }))
     }
+}
+
+#[test]
+fn cancelled_json_write_is_not_retryable() {
+    let token = velagraph::CancellationToken::default();
+    let control = ExecutionControl::new(token.clone(), std::time::Duration::from_secs(5)).unwrap();
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        limit: 64,
+        control: &control,
+        full: false,
+        allocation_failed: false,
+    };
+    writer.write_all(b"[").unwrap();
+    token.cancel();
+    // Check one write directly so a regression fails without hanging the test.
+    assert_ne!(
+        writer.write(b"]").unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(writer.bytes, b"[");
 }

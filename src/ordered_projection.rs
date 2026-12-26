@@ -3,7 +3,9 @@
 mod codec;
 pub mod replay;
 mod row_reads;
-pub use row_reads::{RowCursor, RowMembership, RowPage, MAX_ROW_READS};
+pub use row_reads::{
+    PointRequest, RowCursor, RowMembership, RowPage, MAX_POINT_IDS, MAX_POINT_READS, MAX_ROW_READS,
+};
 
 use crate::{Error, ExecutionControl, Result};
 use rocksdb::{Options, Snapshot, WriteBatch, WriteOptions, DB};
@@ -271,11 +273,7 @@ impl ProjectionStore {
     ) -> Result<PointRead> {
         control.check()?;
         let snap = self.db.snapshot();
-        let latest = head(&snap, pair, view)?;
-        let version = version.unwrap_or(latest);
-        if version > latest {
-            return Err(Error::TransactionConflict);
-        }
+        let version = row_reads::selected_version(&snap, pair, view, version)?;
         point_at_version(&snap, pair, view, version, time, id, control)
     }
 }

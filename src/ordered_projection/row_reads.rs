@@ -1,5 +1,21 @@
 use super::*;
 use rocksdb::{DBRawIterator, PrefixRange, ReadOptions};
+use std::collections::{btree_map::Entry as MapEntry, BTreeMap};
+
+/// Maximum input rows in one adjacency point batch, counting repeated rows.
+pub const MAX_POINT_READS: usize = 256;
+/// Maximum visible adjacency occurrences across all returned rows, including duplicates.
+pub const MAX_POINT_IDS: usize = 16_384;
+
+/// One row in a point batch. A missing version selects this view's head on the batch snapshot.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointRequest {
+    pub pair: u64,
+    pub view: View,
+    pub version: Option<u64>,
+    pub id: u64,
+}
 
 /// Maximum candidate rows per page or input IDs per membership call.
 pub const MAX_ROW_READS: usize = 4096;
@@ -26,13 +42,16 @@ pub struct RowMembership {
     pub present: Vec<bool>,
 }
 
-fn selected_version(
+pub(super) fn selected_version(
     snap: &Snapshot<'_>,
     pair: u64,
     view: View,
     version: Option<u64>,
 ) -> Result<u64> {
-    let latest = head(snap, pair, view)?;
+    resolve(head(snap, pair, view)?, version)
+}
+
+fn resolve(latest: u64, version: Option<u64>) -> Result<u64> {
     let v = version.unwrap_or(latest);
     if v > latest {
         return Err(Error::TransactionConflict);
@@ -71,6 +90,67 @@ fn present_at(cursor: &DBRawIterator<'_>, id: u64) -> Result<bool> {
 }
 
 impl ProjectionStore {
+    /// Read 1..=MAX_POINT_READS rows on one local snapshot at a common valid time.
+    /// Input order and duplicate rows are preserved. A future version, inconsistent
+    /// resolved versions for one (pair, view), or more than MAX_POINT_IDS visible
+    /// occurrences fails the whole call.
+    pub fn points(
+        &self,
+        valid_time: i64,
+        points: &[PointRequest],
+        control: &ExecutionControl,
+    ) -> Result<Vec<PointRead>> {
+        control.check()?;
+        if points.is_empty() {
+            return Err(Error::InvalidTraversal(
+                "empty projection point batch".into(),
+            ));
+        }
+        if points.len() > MAX_POINT_READS {
+            return Err(Error::TransactionTooLarge("projection point count".into()));
+        }
+        let snap = self.db.snapshot();
+        let mut versions = BTreeMap::new();
+        let mut remaining = MAX_POINT_IDS;
+        let mut results = Vec::with_capacity(points.len());
+        for point in points {
+            let (pair, view, version) = (point.pair, point.view, point.version);
+            control.check()?;
+            // Keep the actual head as well as the selected version: a later
+            // implicit request must never inherit an earlier historical pin.
+            let selected = match versions.entry(head_key(pair, view)) {
+                MapEntry::Vacant(slot) => {
+                    let latest = head(&snap, pair, view)?;
+                    let selected = resolve(latest, version)?;
+                    slot.insert((latest, selected));
+                    selected
+                }
+                MapEntry::Occupied(slot) => {
+                    let &(latest, selected) = slot.get();
+                    if version.unwrap_or(latest) != selected {
+                        return Err(Error::TransactionConflict);
+                    }
+                    selected
+                }
+            };
+            let mut row =
+                point_at_version(&snap, pair, view, selected, valid_time, point.id, control)?;
+            if let Some(ids) = &mut row.ids {
+                if ids.len() > remaining {
+                    return Err(Error::TransactionTooLarge(
+                        "projection point result count".into(),
+                    ));
+                }
+                remaining -= ids.len();
+                // A filtered row may still own the full decoded record's allocation.
+                ids.shrink_to_fit();
+            }
+            results.push(row);
+        }
+        control.check()?;
+        Ok(results)
+    }
+
     /// Report row membership in input order (including duplicates) on one snapshot.
     pub fn contains_rows(
         &self,

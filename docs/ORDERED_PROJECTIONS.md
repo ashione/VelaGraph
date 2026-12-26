@@ -9,8 +9,9 @@ the ordering of entries, and their half-open signed time intervals. Duplicate ID
 remain distinct occurrences.
 
 Rust exposes `ordered_projection::ProjectionStore`. The Go binding exposes
-`native.OpenOrderedProjections`, `Publish`, `Point`, `ScanRowIDs`, `ContainsRows` and `Close`. A successful
-publication checks the expected view head and syncs one RocksDB WriteBatch
+`native.OpenOrderedProjections`, `Publish`, `Point`, `BatchPoints`, `ScanRowIDs`,
+`ContainsRows` and `Close`. A successful publication checks the expected view
+head and syncs one RocksDB WriteBatch
 containing all row changes and the next head. A stale expected version conflicts.
 Each read pins one RocksDB snapshot. Requesting a future version conflicts.
 Version zero is empty. At a selected version, missing or removed rows return
@@ -30,6 +31,7 @@ these operation numbers. Each request accepts up to 2 MiB of JSON input.
 | 10, point | `{"pair":3,"view":"first","id":8,"valid_time":5,"version":1}` | JSON buffer with `{"version":1,"ids":[2]}` |
 | 11, scan row IDs | `{"pair":3,"view":"first","limit":128}` | JSON buffer with `version`, ascending `ids`, and `next` (cursor or null) |
 | 12, contains rows | `{"pair":3,"view":"first","ids":[8,4,8]}` | JSON buffer with `version` and input-aligned `present` booleans |
+| 14, batch points | `{"valid_time":5,"points":[{"pair":3,"view":"first","version":1,"id":8}]}` | JSON buffer with `{"points":[{"version":1,"ids":[2]}]}` |
 
 Open takes a zero input handle. Views are `first` and `second`. Omit the point
 version to select the current head. To remove a row publish
@@ -38,6 +40,37 @@ are 256 distinct row changes, 4,096 entries per row and 16,384 input entries per
 publication. The current writer lock serializes publications in the same view
 lane across pairs. Opposite lanes may publish concurrently. An uncertain sync
 outcome requires inspecting the durable head before retrying.
+
+## Reading several ordered rows
+
+Rust `ProjectionStore::points` and Go `ProjectionStore.BatchPoints` read 1–256
+rows at one valid time on a single local RocksDB snapshot. A request may mix
+pairs and views. Each distinct (pair, view) has its own publication counter.
+Within that scope every request must resolve to the same version. A request
+without a version selects the snapshot head, so it can accompany an explicit
+version only if that version equals the head.
+
+```go
+v := uint64(1)
+rows, err := store.BatchPoints(ctx, 5, []native.ProjectionPointRequest{
+    {Pair: 3, View: native.FirstView, Version: &v, ID: 8},
+    {Pair: 3, View: native.SecondView, ID: 8},
+    {Pair: 3, View: native.FirstView, Version: &v, ID: 8},
+})
+if err != nil { return err }
+// rows[0] and rows[2] hold independent copies in the published order.
+fmt.Println(rows[0].Version, rows[0].IDs)
+```
+
+Results preserve request order and repeated rows. Each result has the same
+shape as `Point`, including the distinction between a missing row (`null`,
+Go `nil`) and a present row with no visible entries (`[]`). The batch allows
+16,384 visible ID occurrences in total, counting duplicate IDs and rows.
+Conflicting versions, limits, cancellation or any read error fail the entire
+call. The binding never splits a batch. Separate calls pin separate snapshots.
+
+See the [local Go benchmark](benchmarks/projection-points.md) for costs by
+number of IDs and projections.
 
 ## Row membership
 
