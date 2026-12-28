@@ -96,6 +96,7 @@ async fn scenario_with_one_side(side: Majority) -> anyhow::Result<()> {
             leader: id(old),
             term,
             desired: desired.clone(),
+            release: None,
         })
         .ok()
         .context("double arm")?;
