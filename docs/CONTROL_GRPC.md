@@ -191,6 +191,27 @@ same client to attempt a fresh open after both surviving nodes apply the
 final membership. The old address is down and this open is unavailable.
 The verified V1 view on the successor is newly captured there.
 
+### A pinned page while promotion and a graph write overlap (Unix)
+
+```sh
+cargo test --locked -p replicated-graph --test grpc_shard_operations_process \
+  typed_membership::joint_interruption::joint_overlap::retained_page_while_promotion_and_write_are_pending \
+  -- --exact --nocapture
+```
+
+Two local graph-node processes expand from voter 1 to voters 1 and 2.
+A test relay delays the stable entry after the joint entry commits. A
+prepared vertex write then reaches the leader log behind that entry.
+Before releasing the relay, the client must read the full original V1
+page while both the change and the write are outstanding. The leader
+must still report application through the joint entry only.
+
+After release the typed change and the write must both succeed. Check
+V2 before and after replay of the same request, the retained V1 page,
+and both closed RocksDB logs and state machines. The retained page
+does not grant a fresh read or prove that either pending operation
+has committed. This case covers one build and a live leader on loopback.
+
 ### A single majority on the successor (Unix)
 
 ```sh

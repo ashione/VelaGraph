@@ -12,6 +12,7 @@ struct Cut {
     leader: u64,
     term: u64,
     desired: BTreeSet<u64>,
+    release: Option<watch::Receiver<bool>>,
 }
 
 struct HeartbeatProbe {
@@ -57,6 +58,12 @@ impl RaftService for Relay {
                         {
                             if let (Some(id), Some(committed)) = (e.log_id, a.committed) {
                                 self.held.send_replace(Some((id, committed)));
+                            }
+                            if let Some(mut gate) = cut.release.clone() {
+                                gate.wait_for(|open| *open).await.map_err(|_| {
+                                    Status::unavailable("promotion fixture dropped")
+                                })?;
+                                break;
                             }
                             // Fence every attempt, including retries to other destinations.
                             return Err(Status::unavailable(
@@ -151,6 +158,9 @@ async fn pre423_voter_survives_joint_leader_exit() -> anyhow::Result<()> {
         std::env::var_os("VELA_PRE423_GRAPH_NODE").context("set VELA_PRE423_GRAPH_NODE")?;
     timeout(Duration::from_secs(90), scenario(Some(binary.as_ref()))).await?
 }
+
+#[path = "joint_overlap.rs"]
+mod joint_overlap;
 
 #[path = "joint_quorum.rs"]
 mod joint_quorum;
@@ -300,6 +310,7 @@ async fn scenario(legacy: Option<&std::path::Path>) -> anyhow::Result<()> {
         leader: old_id,
         term,
         desired: desired.clone(),
+        release: None,
     })
     .ok()
     .context("double arm")?;
