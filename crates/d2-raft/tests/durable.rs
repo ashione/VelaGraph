@@ -255,16 +255,28 @@ async fn startup_validates_the_purged_identity_before_replaying_a_committed_suff
             logs.blocking_append(suffix.clone()).await?;
             logs.save_committed(Some(committed)).await?;
         }
-        let cluster = Cluster::new();
-        let start = cluster.start_durable(1, dir.path()).await;
+        // OpenRaft shutdown joins the core and tick, but its state-machine
+        // worker may still own state.db. Give the node a scoped runtime and
+        // join its teardown before dropping the last state handle ourselves.
+        let path = dir.path().to_owned();
+        let start = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                let cluster = Cluster::new();
+                let node = cluster.start_durable(1, path).await?;
+                cluster.shutdown(&node).await;
+                anyhow::Ok(node.state_machine)
+            })
+        })
+        .await?;
         let expected_value = if purged == applied {
-            let node = start?;
-            cluster.shutdown(&node).await;
+            drop(Arc::try_unwrap(start?).expect("state still shared after runtime shutdown"));
             "replayed"
         } else {
-            let error = start
-                .err()
-                .expect("committed suffix cannot authorize a mismatched cut");
+            let error = start.expect_err("committed suffix cannot authorize a mismatched cut");
             assert!(
                 error
                     .to_string()
