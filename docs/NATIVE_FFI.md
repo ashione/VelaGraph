@@ -322,9 +322,16 @@ python3 scripts/test_native_ffi.py --lib-dir target/debug
 cargo clippy --locked -p velagraph-ffi --all-targets -- -D warnings
 ```
 
-The native workflow runs C interop (including independent leases), Go race tests
-and non-cgo SDK checks on Linux
-and macOS. Default/core profiling CI remains enabled separately. Core tests inject
+On pull requests and pushes to `main`, the [CI workflow](../.github/workflows/ci.yml)
+runs the macOS native checks after compilation, offline restore checks and
+Clippy on the same runner. Both suites must pass. The
+[Native FFI workflow](../.github/workflows/native-ffi.yml) runs the Linux checks
+independently. For a manual run of the native checks on both platforms, select
+**Native FFI**. A manual **CI** run keeps its existing scope.
+
+Both platforms use the [same steps](../.github/actions/native-ffi/action.yml)
+for C interop (including independent leases), Go race tests and non-cgo SDK
+checks. Default/core profiling CI remains enabled separately. Core tests inject
 cancellation before publication and during a later batch query; ABI tests exercise
 exhaustion, retired ownership, uncertain initialization and allocation failure.
 Go tests cover concurrent close/query/write, context errors and lossless scalars.

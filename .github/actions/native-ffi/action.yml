@@ -1,0 +1,28 @@
+name: Native C and Go checks
+description: Build and validate the native ABI and SDK using the prepared Rust toolchain and libclang.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: sdk/go/go.mod
+        cache-dependency-path: sdk/go/go.sum
+    - name: Test and lint native ABI
+      shell: bash
+      run: |
+        cargo test --locked -p velagraph-ffi
+        cargo clippy --locked -p velagraph-ffi --all-targets -- -D warnings
+        cargo build --locked -p velagraph-ffi
+    - name: C, module/vendor consumers, Go race and portable SDK
+      shell: bash
+      run: python3 scripts/test_native_ffi.py --lib-dir target/debug
+    - name: Go native example and direct tree fixture (correctness only)
+      working-directory: sdk/go
+      env:
+        CGO_LDFLAGS: -L${{ github.workspace }}/target/debug
+        LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+        DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
+      shell: bash
+      run: |
+        go run -tags velagraph_native ./native/example
+        go test -tags velagraph_native -run '^$' -bench '^BenchmarkNativeTemporalTree$' -benchtime=1x ./native

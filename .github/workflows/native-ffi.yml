@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        # CI already runs the macOS checks on PRs and main pushes.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","macos-15"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -27,10 +28,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: sdk/go/go.mod
-          cache-dependency-path: sdk/go/go.sum
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: |
@@ -52,19 +49,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: native-ffi-v1
-      - name: Test and lint native ABI
-        run: |
-          cargo test --locked -p velagraph-ffi
-          cargo clippy --locked -p velagraph-ffi --all-targets -- -D warnings
-          cargo build --locked -p velagraph-ffi
-      - name: C, module/vendor consumers, Go race and portable SDK
-        run: python3 scripts/test_native_ffi.py --lib-dir target/debug
-      - name: Go native example and direct tree fixture (correctness only)
-        working-directory: sdk/go
-        env:
-          CGO_LDFLAGS: -L${{ github.workspace }}/target/debug
-          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
-          DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
-        run: |
-          go run -tags velagraph_native ./native/example
-          go test -tags velagraph_native -run '^$' -bench '^BenchmarkNativeTemporalTree$' -benchtime=1x ./native
+      - name: Run native C and Go checks
+        uses: ./.github/actions/native-ffi
