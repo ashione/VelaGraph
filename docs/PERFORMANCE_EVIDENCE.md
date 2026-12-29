@@ -10,7 +10,7 @@ actually measures. Passing correctness CI is not a comparative speed result.
 | Ordered projection row reads | [Local Rust benchmark](benchmarks/projection-row-reads.md) compares paged row-ID scans and 128-ID membership batches with point reads across dense and sparse historical fixtures. | Replay catch-up latency, RPC costs or distributed query throughput. |
 | Local temporal reads and native embedding | [Query reuse](TEMPORAL_STORE.md#query-reuse-and-typed-bindings), [revision cache](TEMPORAL_REVISION_CACHE.md), [materialized reads](MATERIALIZED_TEMPORAL_READS.md), [native validation](NATIVE_FFI_VALIDATION.md). These have different read, construction and memory boundaries. | Public service throughput or a cross-system performance claim. |
 | CoreHR correctness and regression | [CoreHR CI](COREHR_CI.md) records full observed scenario measurements and a separate event-specific managed lifecycle gate. | Full-scale certified managed performance or multi-machine HA. |
-| Public mixed reads and writes | [Mixed temporal benchmark](benchmarks/temporal-mixed.md) (#368) runs the Go SDK against a loopback Rust service and pairs timings by request. | Managed or multi-host throughput, capacity or availability. |
+| Public mixed reads and writes | [Mixed temporal benchmark](benchmarks/temporal-mixed.md) (#368) separates open-loop scheduling, Go SDK timings and paired Rust execution, with stall controls and a sustained load check. | Managed or multi-host throughput, capacity or availability. |
 
 ## External benchmark plan
 

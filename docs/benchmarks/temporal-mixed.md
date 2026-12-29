@@ -83,8 +83,13 @@ scheduled arrivals across both phases, or an invalid shape or rate.
 Open-loop schedules use independent read and update rates. Each starts at
 offset zero with subsequent offsets spaced by the inverse target rate.
 Warm-up runs the same mix and retains its writes. It has a separate summary.
-Each phase drains its own queues. The reader queue holds twice the configured
-worker count, the writer queue two. A full queue records an unserved arrival.
+Each phase drains its own queues. Each stream has a nonblocking queue with
+the larger of two slots per worker and ceil(rate × queue window) slots.
+The default `-queue-window 250ms` permits short bursts but rejects work aged
+at least that long since its planned due time at release or worker pickup.
+The maximum window is 1 s. Zero restores the original two slots per worker
+and disables age checks. Full and expired arrivals count as unserved.
+The SDK timeout remains separate and starts in the worker.
 `peak_read_workers` includes reference checking. Configured concurrency is a
 ceiling. Seeded choices are reproducible, actual interleavings can vary.
 
@@ -111,6 +116,80 @@ ceiling. Seeded choices are reproducible, actual interleavings can vary.
   system CPU seconds, average CPU cores and peak RSS bytes over each process
   lifetime, including ingestion and warm-up. Normal runner shutdown sends
   SIGTERM to the example server. Unknown machine details are null.
+
+## Separating load-generator delay from service time
+
+Use the same release server binary for every comparison. For example, use
+the workload below with the default queue and then with `-queue-window 0`.
+Keep the seed, counts, concurrency, timeout and workload mix fixed.
+
+```sh
+for window in 0 250ms; do
+  python3 scripts/bench_temporal_mixed.py -- -seed 364 -roots 32 \
+    -fanout 64 -selectivity 50 -filtered-pct 80 -historical-pct 20 \
+    -concurrency 8 -read-rate 3000 -update-rate 50 -warmup 1s \
+    -duration 3s -queue-window "$window" > "target/queue-$window.json"
+  echo "$?"
+done
+(cd sdk/go && go test ./native -run '^$' -bench '^BenchmarkValueDecode$' \
+  -benchmem -benchtime=400ms -count=3)
+```
+
+For a positive control, repeat the command with `--pause-process client`
+or `--pause-process server` **before** `--`. The runner suspends only its
+own selected child once using SIGSTOP/SIGCONT. The default hold is 40 ms,
+2 seconds from Go process start including ingestion. Check the recorded
+`pause` against the actual phase times. Exclude these diagnostics from
+capacity runs. Client stalls delay releases. A server stall can occupy all
+readers and fill the same queue while releases stay on time. Neither a full
+queue nor the Go/Rust difference alone identifies which process stalled.
+
+* `ReleaseLagNS` covers every planned arrival up to the enqueue attempt.
+  For attempted calls, `QueueWaitNS` includes waiting and worker setup,
+  `ScheduleLagNS` spans due time to SDK start, and `ArrivalToResponseNS`
+  spans due time to SDK return (Commit only for writes). A rejected arrival
+  contributes to failure counts, never a zero-latency response.
+* `Schedule` splits unserved arrivals into `QueueFull`, `ExpiredAtRelease`,
+  `ExpiredInQueue` and `StoppedWriter`. `FullWhileBehind` counts the subset
+  of full rejections released at least one target interval late.
+  `PeakQueued` samples after sends and on full rejections. Concurrent
+  dequeues can make this a lower bound. First and last quarter lags group
+  attempted calls by **scheduled** time. `CompletedAfterWindow` counts
+  successes whose response (including the update probe) crossed the phase
+  end. `drain_ns` measures all elapsed time beyond the requested duration.
+* For verified reads, `EncodeNS` covers request construction, `RoundTripNS`
+  covers HTTP through body download (including Rust execution), `DecodeNS`
+  covers decoding, response validation and row assembly, and `VerifyNS`
+  times the independent check outside the call. `ReadTotals` sums paired
+  wall times. Concurrent calls overlap. Compare sums on the same population
+  for average cost shares, and never subtract independently ranked p99s.
+  The residual round trip includes transport, dispatch and serialization.
+
+## Sustained load check
+
+Run each rate at least twice with the same graph and worker count. Keep
+failed samples. For example, using the 500,000 arrival limit per invocation:
+
+```sh
+for rate in 10000 11000 12000; do
+  for round in 1 2; do
+    python3 scripts/bench_temporal_mixed.py -- -seed 364 -roots 32 \
+      -fanout 64 -selectivity 50 -filtered-pct 80 -historical-pct 20 \
+      -concurrency 8 -read-rate "$rate" -update-rate 50 -warmup 3s \
+      -duration 30s -queue-window 250ms > "target/load-$rate-$round.json"
+    echo "$?"
+  done
+done
+```
+
+An example qualification rule requires zero failures, full checks in both
+phases and at least 99% of offered rate including drain in every measurement.
+Require last-quarter schedule lag p50 ≤ 5 ms and p99 ≤ 50 ms independently
+for reads and writes to catch lingering backlog. Report the lower achieved
+rate across repeats, the worst full-window arrival-to-response p99 and the
+next failed rate. These thresholds are experiment choices. A short clean
+run can still include long queue spikes. Check a longer window separately
+and apply any workload-specific latency objective before sizing a system.
 
 ## Service and verification boundary
 

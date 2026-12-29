@@ -74,6 +74,12 @@ type TemporalRead struct {
 	Filter    *TemporalFilter `json:"filter"`
 }
 
+// TemporalReadTiming splits local SDK wall time. RoundTrip includes RustNS,
+// transport and body download. Decode includes validation and row assembly.
+type TemporalReadTiming struct {
+	Encode, RoundTrip, Decode time.Duration
+}
+
 // TemporalResult carries the execution time of this exact read in nanoseconds.
 type TemporalResult struct {
 	RequestID uint64             `json:"request_id"`
@@ -81,6 +87,7 @@ type TemporalResult struct {
 	ValidTime int64              `json:"valid_time"`
 	RustNS    int64              `json:"rust_ns"`
 	Rows      []TemporalNeighbor `json:"rows"`
+	Timing    TemporalReadTiming `json:"-"`
 }
 
 // TemporalNeighbor preserves one walk occurrence. Values follow the requested
@@ -104,7 +111,7 @@ func (c *TemporalClient) Commit(ctx context.Context, batch native.WriteBatch) (u
 	var reply struct {
 		Version *uint64 `json:"version"`
 	}
-	if err := c.post(ctx, "/v1/temporal/commit", batch, &reply); err != nil {
+	if err := c.post(ctx, "/v1/temporal/commit", batch, &reply, nil); err != nil {
 		return 0, err
 	}
 	if reply.Version == nil || *reply.Version == 0 || *reply.Version-1 != batch.ExpectedVersion {
@@ -132,9 +139,11 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 			Values     []*native.Value `json:"values"`
 		} `json:"rows"`
 	}
-	if err := c.post(ctx, "/v1/temporal/read", q, &reply); err != nil {
+	var timing TemporalReadTiming
+	if err := c.post(ctx, "/v1/temporal/read", q, &reply, &timing); err != nil {
 		return TemporalResult{}, err
 	}
+	assembly := time.Now()
 	if reply.RequestID == nil || *reply.RequestID != q.RequestID ||
 		reply.Version == nil || (q.Version != nil && *reply.Version != *q.Version) ||
 		reply.ValidTime == nil || *reply.ValidTime != q.ValidTime ||
@@ -154,14 +163,16 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 	if err := ctx.Err(); err != nil {
 		return TemporalResult{}, err
 	}
-	return TemporalResult{RequestID: *reply.RequestID, Version: *reply.Version, ValidTime: *reply.ValidTime,
+	timing.Decode += time.Since(assembly)
+	return TemporalResult{Timing: timing, RequestID: *reply.RequestID, Version: *reply.Version, ValidTime: *reply.ValidTime,
 		RustNS: *reply.RustNS, Rows: rows}, nil
 }
 
-func (c *TemporalClient) post(ctx context.Context, path string, input, output any) error {
+func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalReadTiming) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	start := time.Now()
 	data, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -176,6 +187,7 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	// bytes.Reader normally enables transparent body replay on a stale connection.
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
+	sending := time.Now()
 	res, err := c.client.Do(req)
 	if err != nil {
 		return err
@@ -191,6 +203,7 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	if err != nil {
 		return err
 	}
+	received := time.Now()
 	if len(body) > temporalResponseLimit || !utf8.Valid(body) {
 		return errors.New("oversized or invalid temporal response")
 	}
@@ -201,6 +214,11 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	}
 	if dec.Decode(new(json.RawMessage)) != io.EOF {
 		return errors.New("trailing temporal response data")
+	}
+	if timing != nil {
+		timing.Encode = sending.Sub(start)
+		timing.RoundTrip = received.Sub(sending)
+		timing.Decode = time.Since(received)
 	}
 	return nil
 }

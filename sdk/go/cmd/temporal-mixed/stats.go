@@ -22,7 +22,16 @@ func percentiles(xs []int64) *quantiles {
 	return &quantiles{len(xs), rank(50), rank(95), rank(99)}
 }
 
+// Sums over the same verified reads. Rust execution is nested inside
+// RoundTrip. Concurrent durations overlap, so these are not CPU times.
+type readTotals struct {
+	GoNS, RustNS, EncodeNS, RoundTripNS, DecodeNS, VerifyNS int64
+}
 type summary struct {
+	ReadTotals                                                                              readTotals
+	Schedule                                                                                scheduleStats
+	ReleaseLagNS, QueueWaitNS, ArrivalToResponseNS                                          *quantiles
+	EncodeNS, RoundTripNS, DecodeNS, VerifyNS                                               *quantiles
 	Offered, Attempted, Successful, Failed, Unserved, Errors, Timeouts, Mismatches, Checked int
 	Filtered, Historical, CommitsAcknowledged, VisibilityProbes                             int
 	OfferedPerS, AchievedPerS, FailureRate                                                  float64
@@ -36,7 +45,9 @@ type summary struct {
 func summarize(samples []observation, window, elapsed time.Duration, reads bool) summary {
 	s := summary{Offered: len(samples)}
 	var calls, lag, goNS, rustNS, diffs, visible []int64
+	var release, queue, arrival, encode, roundTrip, decode, verify []int64
 	for _, o := range samples {
+		release = append(release, o.release)
 		if !o.started {
 			s.Unserved++
 			continue
@@ -44,6 +55,8 @@ func summarize(samples []observation, window, elapsed time.Duration, reads bool)
 		s.Attempted++
 		calls = append(calls, o.ns)
 		lag = append(lag, o.lag)
+		queue = append(queue, o.lag-o.release)
+		arrival = append(arrival, o.lag+o.ns)
 		if o.checked {
 			s.Checked++
 		}
@@ -76,7 +89,17 @@ func summarize(samples []observation, window, elapsed time.Duration, reads bool)
 		}
 		s.Successful++
 		if reads {
+			encode = append(encode, o.timing.Encode.Nanoseconds())
+			roundTrip = append(roundTrip, o.timing.RoundTrip.Nanoseconds())
+			decode = append(decode, o.timing.Decode.Nanoseconds())
+			verify = append(verify, o.verify)
 			p := o.pair
+			s.ReadTotals.GoNS += p.GoNS
+			s.ReadTotals.RustNS += p.RustNS
+			s.ReadTotals.DecodeNS += o.timing.Decode.Nanoseconds()
+			s.ReadTotals.RoundTripNS += o.timing.RoundTrip.Nanoseconds()
+			s.ReadTotals.EncodeNS += o.timing.Encode.Nanoseconds()
+			s.ReadTotals.VerifyNS += o.verify
 			goNS = append(goNS, p.GoNS)
 			rustNS = append(rustNS, p.RustNS)
 			diffs = append(diffs, p.DifferenceNS)
@@ -96,5 +119,7 @@ func summarize(samples []observation, window, elapsed time.Duration, reads bool)
 	s.CallNS, s.ScheduleLagNS = percentiles(calls), percentiles(lag)
 	s.PairedGoNS, s.PairedRustNS, s.PairedDifferenceNS = percentiles(goNS), percentiles(rustNS), percentiles(diffs)
 	s.VisibilityNS = percentiles(visible)
+	s.ReleaseLagNS, s.QueueWaitNS, s.ArrivalToResponseNS = percentiles(release), percentiles(queue), percentiles(arrival)
+	s.EncodeNS, s.RoundTripNS, s.DecodeNS, s.VerifyNS = percentiles(encode), percentiles(roundTrip), percentiles(decode), percentiles(verify)
 	return s
 }

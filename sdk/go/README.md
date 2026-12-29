@@ -179,6 +179,11 @@ if err != nil { return err }
 fmt.Println(result.Version, result.RustNS, result.Rows)
 ```
 
+On success, `result.Timing` reports local request encoding, HTTP round trip
+through body download and response decoding as Go durations. The round trip
+includes `result.RustNS` (server execution in nanoseconds). Local timing is
+excluded from JSON. See the [timing boundaries](../../docs/benchmarks/temporal-mixed.md#separating-load-generator-delay-from-service-time).
+
 A nil Version resolves the head once. Pass a pointer to a local version for
 a historical read. Each call returns the full bounded result in
 [walk order](../../docs/TEMPORAL_WALKS.md). Missing cells are nil. A stored

@@ -69,6 +69,16 @@ class Child:
                 peak_rss_bytes=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
         return True
 
+    def pause(self, milliseconds):
+        """Positive control on just this runner's child, before wait4 reaps it."""
+        start = time.monotonic()
+        try:
+            os.kill(self.proc.pid, signal.SIGSTOP)
+            time.sleep(milliseconds / 1000)
+        finally:
+            os.kill(self.proc.pid, signal.SIGCONT)
+        return time.monotonic() - start
+
     def stop(self):
         if self.finished():
             return
@@ -113,7 +123,15 @@ def run(args, directory, report):
                     report["workload"] = workload
                 except ValueError as exc:
                     report["error"] = str(exc)
+                if args.pause_process and "pause" not in report:
+                    report["error"] = "client finished before the requested pause"
                 return client.proc.returncode or int("error" in report)
+            elif args.pause_process and "pause" not in report:
+                since_start = time.monotonic() - client.start
+                if since_start >= args.pause_at_ms / 1000:
+                    child = client if args.pause_process == "client" else server
+                    report["pause"] = dict(process=child.name, after_client_start_s=since_start,
+                                           requested_ms=args.pause_ms, elapsed_s=child.pause(args.pause_ms))
             time.sleep(0.005)
         report["error"] = "service exited before workload completion"
         return server.proc.returncode or 1
@@ -129,6 +147,11 @@ def main():
     parser.add_argument("--client", type=Path, default=ROOT / "target/temporal-mixed")
     parser.add_argument("--build-profile", default="release")
     parser.add_argument("--timeout", type=int, default=180, help="total run deadline in seconds")
+    parser.add_argument("--pause-process", choices=("client", "server"),
+                        help="diagnostic only: suspend this child once, then resume it")
+    parser.add_argument("--pause-at-ms", type=int, default=2000,
+                        help="pause offset from Go process start, including ingestion")
+    parser.add_argument("--pause-ms", type=int, default=40, help="diagnostic hold time (1..1000 ms)")
     parser.add_argument("flags", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.flags[:1] == ["--"]:
@@ -137,6 +160,9 @@ def main():
         parser.error("the runner supplies the fresh loopback endpoint")
     if sys.platform not in ("linux", "darwin") or args.timeout < 1:
         parser.error("requires Linux or macOS and a positive timeout")
+    if args.pause_process and (args.pause_at_ms < 0 or not 1 <= args.pause_ms <= 1000 or
+                               args.pause_at_ms + args.pause_ms >= args.timeout * 1000):
+        parser.error("invalid diagnostic pause or pause exceeds runner deadline")
     args.server, args.client = args.server.resolve(), args.client.resolve()
     with tempfile.TemporaryDirectory(prefix="temporal-mixed-") as directory:
         report = dict(environment=environment(args, directory), workload=None, resources=dict(

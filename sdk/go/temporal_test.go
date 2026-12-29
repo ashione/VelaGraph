@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	vg "github.com/ashione/VelaGraph/sdk/go"
 	"github.com/ashione/VelaGraph/sdk/go/native"
@@ -182,5 +183,22 @@ func TestTemporalServerTimeoutIsCountable(t *testing.T) {
 	})
 	if _, err := c.Read(context.Background(), vg.TemporalRead{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected an execution timeout, got %v", err)
+	}
+}
+
+func TestReadTimingIsLocalAndContainedInCall(t *testing.T) {
+	c := temporalServer(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"request_id":0,"version":0,"valid_time":0,"rust_ns":1,"rows":[]}`)
+	})
+	start := time.Now()
+	result, err := c.Read(context.Background(), vg.TemporalRead{Starts: []uint64{1}, Direction: "out"})
+	elapsed := time.Since(start)
+	times := result.Timing
+	if err != nil || times.Encode < 0 || times.Decode < 0 || times.RoundTrip <= 0 || times.Encode+times.Decode+times.RoundTrip > elapsed {
+		t.Fatalf("bad local timing %+v for %v: %v", times, elapsed, err)
+	}
+	b, err := json.Marshal(result)
+	if err != nil || strings.Contains(string(b), "Timing") {
+		t.Fatalf("local times on the wire: %s %v", b, err)
 	}
 }

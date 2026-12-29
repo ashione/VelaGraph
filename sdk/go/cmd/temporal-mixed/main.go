@@ -22,7 +22,7 @@ type config struct {
 	Seed                                                   int64
 	Roots, Fanout, Selectivity, FilteredPct, HistoricalPct int
 	ReadRate, UpdateRate, Concurrency                      int
-	Duration, Warmup, Timeout                              time.Duration
+	Duration, Warmup, Timeout, QueueWindow                 time.Duration
 }
 
 func (c config) matches() int { return (c.Selectivity*c.Fanout + 50) / 100 }
@@ -33,7 +33,7 @@ func (c config) valid() bool {
 		c.HistoricalPct >= 0 && c.HistoricalPct <= 100 && c.ReadRate > 0 && c.ReadRate <= 100000 &&
 		c.UpdateRate >= 0 && c.UpdateRate <= 10000 && c.Concurrency > 0 && c.Concurrency <= 63 &&
 		c.Duration > 0 && c.Duration <= time.Hour && c.Warmup >= 0 && c.Warmup <= time.Hour &&
-		c.Timeout > 0 && c.Timeout <= time.Minute &&
+		c.Timeout > 0 && c.Timeout <= time.Minute && c.QueueWindow >= 0 && c.QueueWindow <= time.Second &&
 		arrivals(c.ReadRate, c.Warmup)+arrivals(c.UpdateRate, c.Warmup)+
 			arrivals(c.ReadRate, c.Duration)+arrivals(c.UpdateRate, c.Duration) <= 500000
 }
@@ -52,6 +52,9 @@ type observation struct {
 	err                                    error
 	ns, lag, visible                       int64
 	pair                                   *pair
+	rejected                               rejection
+	release, verify                        int64
+	timing                                 vg.TemporalReadTiming
 }
 
 type pair struct {
@@ -70,7 +73,10 @@ func (d *driver) read(q vg.TemporalRead, due time.Time) observation {
 		filtered: q.Filter != nil, historical: q.ValidTime < effective}
 	if err == nil {
 		o.checked = true
+		checking := time.Now()
 		o.err = d.verify(q, result, floor, d.issued.Load())
+		o.verify = time.Since(checking).Nanoseconds()
+		o.timing = result.Timing
 		o.mismatch = o.err != nil
 		o.pair = &pair{q.RequestID, result.Version, elapsed, result.RustNS, elapsed - result.RustNS}
 	}
@@ -79,7 +85,7 @@ func (d *driver) read(q vg.TemporalRead, due time.Time) observation {
 
 func (d *driver) update(id uint64, due time.Time) observation {
 	if d.uncertain {
-		return observation{}
+		return observation{rejected: stoppedWriter}
 	}
 	version := d.committed.Load()
 	epoch := version + 1 - d.base
@@ -123,29 +129,22 @@ func arrivals(rate int, duration time.Duration) int {
 	return int((int64(rate)*duration.Nanoseconds() + 1e9 - 1) / 1e9)
 }
 
-type job struct {
-	i     int
-	due   time.Time
-	query vg.TemporalRead
-}
-
 func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[string]any, bool) {
-	reads := make([]observation, arrivals(d.ReadRate, duration))
-	updates := make([]observation, arrivals(d.UpdateRate, duration))
+	reads := newStream(d.ReadRate, d.Concurrency, duration, d.QueueWindow)
+	updates := newStream(d.UpdateRate, 1, duration, d.QueueWindow)
 	random := rand.New(rand.NewSource(seed))
-	readJobs := make(chan job, d.Concurrency*2)
-	writeJobs := make(chan job, 2)
+
 	var wg sync.WaitGroup
 	var active, peak atomic.Int32
 	for w := 0; w < d.Concurrency; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := range readJobs {
+			for j := range reads.jobs {
 				n := active.Add(1)
 				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 				}
-				reads[j.i] = d.read(j.query, j.due)
+				reads.record(j, time.Now(), func() observation { return d.read(j.query, j.due) })
 				active.Add(-1)
 			}
 		}()
@@ -153,43 +152,28 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for j := range writeJobs {
-			updates[j.i] = d.update(offset+uint64(len(reads)+j.i+1), j.due)
+		for j := range updates.jobs {
+			updates.record(j, time.Now(), func() observation { return d.update(offset+uint64(len(reads.samples)+j.i+1), j.due) })
 		}
 	}()
 	start := time.Now()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer close(writeJobs)
-		for i := range updates {
-			due := start.Add(time.Duration(i) * time.Second / time.Duration(d.UpdateRate))
-			time.Sleep(time.Until(due))
-			select {
-			case writeJobs <- job{i: i, due: due}:
-			default:
-			}
-		}
+		updates.produce(start, nil)
 	}()
-	for i := range reads {
-		q := d.query(random, offset+uint64(i+1))
-		due := start.Add(time.Duration(i) * time.Second / time.Duration(d.ReadRate))
-		time.Sleep(time.Until(due))
-		select {
-		case readJobs <- job{i: i, due: due, query: q}:
-		default:
-		}
-	}
-	close(readJobs)
+	reads.produce(start, func(i int) vg.TemporalRead { return d.query(random, offset+uint64(i+1)) })
 	time.Sleep(time.Until(start.Add(duration)))
 	wg.Wait()
 	elapsed := time.Since(start)
-	r := summarize(reads, duration, elapsed, true)
-	u := summarize(updates, duration, elapsed, false)
+	r := summarize(reads.samples, duration, elapsed, true)
+	r.Schedule = reads.scheduleStats(duration)
+	u := summarize(updates.samples, duration, elapsed, false)
+	u.Schedule = updates.scheduleStats(duration)
 	failed := r.Failed + u.Failed
-	offered := len(reads) + len(updates)
+	offered := r.Offered + u.Offered
 	return map[string]any{
-		"elapsed_s": elapsed.Seconds(), "offered": offered, "failed": failed,
+		"elapsed_s": elapsed.Seconds(), "drain_ns": (elapsed - duration).Nanoseconds(), "offered": offered, "failed": failed,
 		"offered_per_s":  float64(offered) / duration.Seconds(),
 		"achieved_per_s": float64(offered-failed) / elapsed.Seconds(),
 		"failure_rate":   float64(failed) / float64(offered),
@@ -212,6 +196,7 @@ func run() error {
 	flag.DurationVar(&c.Warmup, "warmup", time.Second, "separate mixed warm-up")
 	flag.DurationVar(&c.Duration, "duration", 5*time.Second, "measurement window")
 	flag.DurationVar(&c.Timeout, "timeout", 2*time.Second, "deadline per read or update including visibility")
+	flag.DurationVar(&c.QueueWindow, "queue-window", 250*time.Millisecond, "maximum age at dispatch (0: original two slots per worker, no age limit)")
 	flag.Parse()
 	if !c.valid() || flag.NArg() != 0 {
 		return errors.New("invalid parameters or over 500000 arrivals")
