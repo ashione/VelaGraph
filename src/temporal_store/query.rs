@@ -4,6 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod neighborhood;
+pub use neighborhood::*;
 mod paths;
 pub use paths::TemporalPath;
 mod properties;

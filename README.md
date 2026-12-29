@@ -143,6 +143,8 @@ When the IDs and keys are known, [vertex property projection](docs/TEMPORAL_VERT
 reads multiple keys per vertex in one temporal view and preserves missing cells.
 [Bounded temporal walks](docs/TEMPORAL_WALKS.md) preserve directed paths
 and duplicate start positions at one local version and valid time.
+[Neighborhood pages](docs/TEMPORAL_WALKS.md#filtered-neighborhood-pages)
+filter and project matching endpoints before pagination.
 For repeated local reads at a fixed version, [materialized temporal reads](docs/MATERIALIZED_TEMPORAL_READS.md)
 trade explicit construction and memory costs for in-memory queries. These models
 do not refresh themselves. See [performance evidence](docs/PERFORMANCE_EVIDENCE.md)

@@ -85,3 +85,6 @@ Go measures the public store calls including request encoding, view acquisition,
 result decoding and cleanup. `calls/op` counts query submissions, excluding
 buffer and lease management. Compare within each layer. These warm in-process
 checks make no prediction for cold I/O, sparse workloads or network latency.
+
+For endpoint projection after an indexed traversal, see
+[filtered neighborhood pages](TEMPORAL_WALKS.md#filtered-neighborhood-pages).

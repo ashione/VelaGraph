@@ -986,7 +986,10 @@ mod tests {
 
 mod query;
 pub use crate::gremlin::BoundedWalk;
-pub use query::{TemporalPath, VertexPropertyRow};
+pub use query::{
+    NeighborRow, NeighborhoodCursor, NeighborhoodPage, NeighborhoodPageError, NeighborhoodPages,
+    NeighborhoodQuery, TemporalPath, VertexPropertyRow,
+};
 
 /// Temporal records inside the existing D1/managed state-machine database.
 pub mod managed;

@@ -719,7 +719,9 @@ jobs, global starts, filters or other currently unsupported local syntax.
 
 [Bounded walks](TEMPORAL_WALKS.md) reuse the expansion order and path
 elements above. Their explicit depth interval and shared limits govern
-complete typed results. The Gremlin text result cap is unchanged.
+complete typed results. Neighborhood pages filter endpoints before projection
+and preserve the ordered walk multiplicity at the same V/T. The Gremlin
+text result cap is unchanged.
 
 ## Owned materialized temporal entrypoint
 
