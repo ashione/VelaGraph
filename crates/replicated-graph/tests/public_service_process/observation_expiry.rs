@@ -408,3 +408,6 @@ async fn graph_outage() -> anyhow::Result<()> {
     gateway.graceful_stop().await?;
     Ok(())
 }
+
+#[path = "observation_backoff.rs"]
+mod backoff;

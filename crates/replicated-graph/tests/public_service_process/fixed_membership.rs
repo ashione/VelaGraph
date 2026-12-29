@@ -24,6 +24,8 @@ type Fixed = pb::fixed_session_service_client::FixedSessionServiceClient<tonic::
 struct Forward {
     upstream: ManagedServiceClient<tonic::transport::Channel>,
     calls: Arc<AtomicUsize>,
+    probes: Arc<AtomicUsize>,
+    visibility: Arc<AtomicUsize>,
     request_lookups: Arc<Mutex<Vec<Vec<u8>>>>,
     next_reply: Arc<Mutex<Option<Gate>>>,
     next_snapshot: Arc<Mutex<Option<SnapshotGate>>>,
@@ -52,13 +54,22 @@ impl ManagedService for Forward {
                 "test fixture paused retained consumption",
             ));
         }
-        if let Some(wire::operation::Kind::LookupRequest(lookup)) = request
+        match request
             .get_ref()
             .operation
             .as_ref()
             .and_then(|op| op.kind.as_ref())
         {
-            self.request_lookups.lock().unwrap().push(lookup.id.clone());
+            Some(wire::operation::Kind::LookupRequest(lookup)) => {
+                self.request_lookups.lock().unwrap().push(lookup.id.clone());
+            }
+            Some(wire::operation::Kind::ObserveReplica(_)) => {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(wire::operation::Kind::Visibility(_)) => {
+                self.visibility.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.next_reply.lock().unwrap().take();
@@ -120,6 +131,8 @@ impl Proxy {
         let forward = Forward {
             upstream: ManagedServiceClient::new(grpc_channel(upstream).await?),
             calls: Arc::default(),
+            probes: Arc::default(),
+            visibility: Arc::default(),
             request_lookups: Arc::default(),
             next_reply: Arc::default(),
             next_snapshot: Arc::default(),
@@ -166,6 +179,14 @@ impl Proxy {
         let (resume, gate) = oneshot::channel();
         *self.forward.next_reply.lock().unwrap() = Some((ready, gate, expected));
         (entered, resume)
+    }
+    // Read only at a quiescent boundary on a dedicated observer channel.
+    pub(super) fn observation_counts(&self) -> (usize, usize, usize) {
+        (
+            self.forward.probes.load(Ordering::SeqCst),
+            self.forward.visibility.load(Ordering::SeqCst),
+            self.count(),
+        )
     }
     fn count(&self) -> usize {
         self.forward.calls.load(Ordering::SeqCst)
