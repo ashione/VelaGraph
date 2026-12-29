@@ -100,6 +100,62 @@ cohort or memory limits. Caller-provided input memory and RocksDB allocations ar
 not a total RSS guarantee. Temporal indexed adjacency uses the candidate contract below. The explicit-ID Gremlin
 backend described below already uses cooperative deadline and memory accounting.
 
+## Optional interval index for long histories
+
+`TemporalStore::open_with_interval_index` enables a volatile index for a single
+store. The standalone `temporal_http` example uses this constructor. Ordinary
+`TemporalStore::open` retains the original scan behavior. Both constructors
+use format 2, the same validation and the same atomic, synchronous writes.
+
+After each successful commit the writer records the first version of the
+latest consecutive run of equal valid intervals for each changed identity.
+Commits to other identities leave that run intact. A different interval
+starts a new run. A batch containing several intervals for one identity
+discards that identity's entry. This works for corrections, endpoint changes
+and explicit absence. A RocksDB sequence gap invalidates the old table.
+
+Each read view pins one RocksDB snapshot and its exact index generation.
+A reader that sees a newly written sequence before publication waits for the
+writer to publish, keeping the original snapshot. It uses a matching successor
+or falls back to that snapshot's ordinary lookup. The publication lock is
+released before waiting and is never held over WAL I/O. The writer copies
+only changed shards of the index, sharing unaffected shards and immutable
+record bytes with earlier views.
+
+For a requested version V at or after the run's start S, all revisions of
+that identity from S through V have the same valid interval. If T lies
+outside that interval, the lookup seeks at S−1. The bounded revision cache
+uses this reduced seek bound as well. The externally visible V, T, adjacency
+candidate order and endpoint checks remain unchanged. If T lies inside the
+interval and the newest assertion is at or before V, an indexed canonical
+record can satisfy the read. Other cases use the original lookup at V.
+The head retains the encoded assertion, including the absence flag, and
+its key coordinates. Reads still decode and validate the selected record.
+
+The table admits up to 8,192 identities across 128 shards and at most
+2,048 bytes of encoded head data per identity. A larger assertion retains
+only interval metadata. At capacity new identities use storage, while
+already admitted identities continue to track their latest interval.
+A generation retains at most 16 MiB of payloads plus map and entry overhead.
+Pinned views can retain older generations until drop. The index holds no
+history chain or query results. This bound applies per generation.
+
+Each index hit costs one operation and the logical size of a key and run
+entry. An indexed head additionally costs one operation and its complete
+revision key and encoded bytes. A seek before a run charges the actual
+earlier records it visits. The query backend also reserves the corresponding
+temporary live bytes. The existing 4,096-operation and 64 MiB ceilings, caller
+limits, cancellation and deadline checks remain in force. Small work limits
+can therefore distinguish an indexed head from a one-row ordinary lookup.
+A reopened database starts with an empty table. Older history can still
+exceed the scan limit, including after subsequent writes to that identity.
+No data is trimmed, rewritten or inferred at open.
+
+The regression suite in `tests/temporal_interval_index.rs` exercises long
+histories, concurrent pinned snapshots, interval boundaries, multiple
+assertions in one commit, oversized heads, saturation, cold reopen and
+tight work and memory limits.
+
 ## Recovery, retention and migration
 
 Each acknowledged commit requests a synced WAL batch. Reopen recovers the version

@@ -1,0 +1,194 @@
+//! Opt-in, volatile index over the final single-interval run of each identity.
+//! No data is inferred from before open, from a sequence gap, or across a batch
+//! with multiple assertions for the same key.
+use super::*;
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, OnceLock};
+
+const MAX_KEYS: usize = 8192;
+const MAX_HEAD_BYTES: usize = 2048;
+const SHARDS: usize = 128;
+pub(super) const ENTRY_BYTES: usize = size_of::<Key>() + size_of::<Run>();
+
+#[derive(Clone)]
+pub(super) struct Head {
+    version: u64,
+    ordinal: u32,
+    bytes: Arc<[u8]>,
+}
+impl Head {
+    pub fn cost(&self) -> usize {
+        REVISION_KEY_LEN + self.bytes.len()
+    }
+    pub fn payload(&self, key: Key, version: u64) -> Result<Option<&[u8]>> {
+        let bytes = revision_key_bytes(key, self.version, self.ordinal);
+        decode_revision(&bytes, &self.bytes, version).map(|(_, payload)| payload)
+    }
+}
+
+#[derive(Clone)]
+struct Run {
+    start: u64,
+    valid: Interval,
+    head: Option<Head>,
+}
+
+pub(super) enum Access<'a> {
+    Head(&'a Head),
+    Before(u64),
+}
+
+#[derive(Clone)]
+pub(super) struct Table {
+    shards: [Arc<BTreeMap<Key, Run>>; SHARDS],
+    hash: RandomState,
+    len: usize,
+}
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::default()),
+            hash: RandomState::new(),
+            len: 0,
+        }
+    }
+}
+impl Table {
+    fn shard(&self, key: Key) -> usize {
+        self.hash.hash_one(match key {
+            Key::Vertex(id) => (0_u8, id),
+            Key::Edge(id) => (1_u8, id),
+        }) as usize
+            % SHARDS
+    }
+
+    pub fn lookup(&self, key: Key, version: u64, time: i64) -> Option<Access<'_>> {
+        let run = self.shards[self.shard(key)].get(&key)?;
+        if version < run.start {
+            return None;
+        }
+        // Every revision of this key in [start, version] has the same
+        // interval. Seeking strictly before start excludes exactly that run.
+        if !run.valid.contains(time) {
+            return Some(Access::Before(run.start - 1));
+        }
+        run.head
+            .as_ref()
+            .filter(|h| h.version <= version)
+            .map(Access::Head)
+    }
+
+    fn apply(&mut self, version: u64, mutations: &[TemporalMutation], encoded: &[Vec<u8>]) {
+        let mut entries = [0usize; MAX_BATCH];
+        for (i, pos) in entries[..mutations.len()].iter_mut().enumerate() {
+            *pos = i;
+        }
+        let entries = &mut entries[..mutations.len()];
+        entries.sort_unstable_by_key(|&i| mutations[i].key());
+        for group in entries.chunk_by(|&i, &j| mutations[i].key() == mutations[j].key()) {
+            let i = group[0];
+            let key = mutations[i].key();
+            let slot = self.shard(key);
+            let map = Arc::make_mut(&mut self.shards[slot]);
+            if group.len() != 1 {
+                self.len -= usize::from(map.remove(&key).is_some());
+                continue;
+            }
+            let valid = mutations[i].interval();
+            let start = match map.get(&key) {
+                Some(old) if old.valid == valid => old.start,
+                Some(_) => version,
+                None if self.len == MAX_KEYS => continue,
+                None => {
+                    self.len += 1;
+                    version
+                }
+            };
+            let head = (encoded[i].len() <= MAX_HEAD_BYTES).then(|| Head {
+                version,
+                ordinal: i as u32,
+                bytes: Arc::from(encoded[i].as_slice()),
+            });
+            map.insert(key, Run { start, valid, head });
+        }
+    }
+}
+
+type Generation = (u64, Arc<Table>);
+struct Published {
+    current: Generation,
+    // Only one successor, not a chain. A reader that sees the just-written
+    // sequence can retrieve this exact generation even if more writes finish.
+    successor: Arc<OnceLock<Generation>>,
+}
+pub(super) struct Index(RwLock<Published>);
+impl Index {
+    pub fn new(sequence: u64) -> Self {
+        Self(RwLock::new(Published {
+            current: (sequence, Arc::default()),
+            successor: Arc::default(),
+        }))
+    }
+
+    pub fn snapshot<'a>(
+        &self,
+        db: &'a DB,
+        writer: &Mutex<()>,
+    ) -> (Snapshot<'a>, Option<Arc<Table>>) {
+        let Ok(state) = self.0.read() else {
+            return (db.snapshot(), None);
+        };
+        let snapshot = db.snapshot();
+        let sequence = snapshot.sequence_number();
+        if sequence == state.current.0 {
+            return (snapshot, Some(state.current.1.clone()));
+        }
+        // The DB write became visible before publication. Do not repin or
+        // hold the publication lock while waiting for the serial writer.
+        let successor = state.successor.clone();
+        drop(state);
+        let _writer = writer.lock().ok();
+        let table = successor
+            .get()
+            .filter(|(s, _)| *s == sequence)
+            .map(|(_, t)| t.clone());
+        (snapshot, table)
+    }
+
+    // Called under the existing writer mutex only after a successful sync.
+    // Copy touched shards outside the publication lock, never across WAL I/O.
+    pub fn committed(
+        &self,
+        base: u64,
+        seq: u64,
+        version: u64,
+        mutations: &[TemporalMutation],
+        encoded: &[Vec<u8>],
+    ) {
+        let mut table = {
+            let Ok(state) = self.0.read() else { return };
+            if state.current.0 == base {
+                (*state.current.1).clone()
+            } else {
+                Table::default()
+            }
+        };
+        table.apply(version, mutations, encoded);
+        let current = (seq, Arc::new(table));
+        let old = {
+            let Ok(mut state) = self.0.write() else {
+                return;
+            };
+            let _ = state.successor.set(current.clone());
+            std::mem::replace(
+                &mut *state,
+                Published {
+                    current,
+                    successor: Arc::default(),
+                },
+            )
+        };
+        drop(old);
+    }
+}

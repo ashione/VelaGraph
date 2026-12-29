@@ -242,7 +242,7 @@ async fn main() -> anyhow::Result<()> {
     );
     std::fs::create_dir(&dir)?;
     let service = Service {
-        db: Arc::new(TemporalStore::open(dir)?),
+        db: Arc::new(TemporalStore::open_with_interval_index(dir)?),
         workers: Arc::new(Semaphore::new(64)),
     };
     let app = Router::new()

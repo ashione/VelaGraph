@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
+mod interval_index;
 pub mod materialized;
 mod plan_cache;
 mod query_memo;
@@ -98,8 +99,20 @@ pub struct TemporalStore {
     snapshot_head: RwLock<Option<(u64, u64)>>,
     plan_cache: Mutex<plan_cache::PlanCache>,
     revision_cache: revision_cache::RevisionCache,
+    interval_index: Option<interval_index::Index>,
 }
 impl TemporalStore {
+    /// Open the same database with a volatile, bounded index of recent
+    /// intervals. Only subsequent successful commits populate it. A reopen
+    /// starts cold and can still hit the ordinary scan limits on old history.
+    pub fn open_with_interval_index(path: impl AsRef<Path>) -> Result<Self> {
+        let mut store = Self::open(path)?;
+        store.interval_index = Some(interval_index::Index::new(
+            store.db.latest_sequence_number(),
+        ));
+        Ok(store)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
@@ -128,6 +141,7 @@ impl TemporalStore {
             snapshot_head: RwLock::new(None),
             plan_cache: Mutex::new(plan_cache::PlanCache::default()),
             revision_cache: revision_cache::RevisionCache::default(),
+            interval_index: None,
         })
     }
 
@@ -166,7 +180,7 @@ impl TemporalStore {
         }
         let version = head.checked_add(1).ok_or(TemporalStoreError::Limit)?;
         let mut batch = WriteBatch::default();
-        for (i, (mutation, value)) in mutations.iter().zip(encoded).enumerate() {
+        for (i, (mutation, value)) in mutations.iter().zip(&encoded).enumerate() {
             check()?;
             batch.put(revision_key(mutation.key(), version, i as u32), value);
             if let TemporalMutation::Edge { edge, .. } = mutation {
@@ -186,6 +200,15 @@ impl TemporalStore {
         check()?;
         let base_sequence = self.db.latest_sequence_number();
         self.db.write_opt(batch, &write)?;
+        if let Some(index) = &self.interval_index {
+            index.committed(
+                base_sequence,
+                self.db.latest_sequence_number(),
+                version,
+                mutations,
+                &encoded,
+            );
+        }
         self.revision_cache.committed(
             head,
             version,
@@ -199,7 +222,10 @@ impl TemporalStore {
     /// Pin RocksDB and both temporal coordinates once. None selects this local
     /// store's latest synced prefix, not a distributed latest/linearizable read.
     pub fn view(&self, version: Option<u64>, valid_time: i64) -> Result<TemporalStoreView<'_>> {
-        let snapshot = self.db.snapshot();
+        let (snapshot, interval_index) = match &self.interval_index {
+            Some(index) => index.snapshot(&self.db, &self.write),
+            None => (self.db.snapshot(), None),
+        };
         let head = self.head_at(&snapshot)?;
         let version = version.unwrap_or(head);
         if version > head {
@@ -212,6 +238,7 @@ impl TemporalStore {
             valid_time,
             plan_cache: &self.plan_cache,
             revision_cache: &self.revision_cache,
+            interval_index,
         })
     }
 
@@ -293,6 +320,7 @@ pub struct TemporalStoreView<'a> {
     valid_time: i64,
     plan_cache: &'a Mutex<plan_cache::PlanCache>,
     revision_cache: &'a revision_cache::RevisionCache,
+    interval_index: Option<std::sync::Arc<interval_index::Table>>,
 }
 impl TemporalStoreView<'_> {
     pub fn version(&self) -> u64 {
@@ -301,26 +329,45 @@ impl TemporalStoreView<'_> {
     pub fn valid_time(&self) -> i64 {
         self.valid_time
     }
+    fn indexed(&self, key: Key) -> Option<interval_index::Access<'_>> {
+        self.interval_index
+            .as_ref()?
+            .lookup(key, self.version, self.valid_time)
+    }
     fn read_assertion<'a, T>(
         &'a self,
         cursor: &mut Option<DBRawIterator<'a>>,
         key: Key,
         decode: fn(&[u8]) -> crate::Result<T>,
     ) -> Result<Option<T>> {
-        if let Some(block) =
-            self.revision_cache
-                .get(key, self.version, self.snapshot.sequence_number())
+        let (bound, mut rows, mut bytes) = match self.indexed(key) {
+            Some(interval_index::Access::Head(head)) => {
+                // The fixed index entry and one bounded row fit both limits.
+                return head
+                    .payload(key, self.version)?
+                    .map(decode)
+                    .transpose()
+                    .map_err(Into::into);
+            }
+            Some(interval_index::Access::Before(v)) => (v, 1, interval_index::ENTRY_BYTES),
+            None => (self.version, 0, 0),
+        };
+        // Cache prefixes at their actual seek bound, never at a newer V.
+        if let Some(block) = self
+            .revision_cache
+            .get(key, bound, self.snapshot.sequence_number())
         {
             if let Some(hit) = block.lookup(self.valid_time) {
+                if rows + hit.rows > MAX_READ_REVISIONS || bytes + hit.bytes > MAX_READ_BYTES {
+                    return Err(TemporalStoreError::Limit);
+                }
                 return hit.payload.map(decode).transpose().map_err(Into::into);
             }
         }
         let mut builder = self.revision_cache.builder();
         let cursor = cursor.get_or_insert_with(|| self.snapshot.raw_iterator());
-        let start = revision_key_bytes(key, self.version, 0);
+        let start = revision_key_bytes(key, bound, 0);
         let prefix = &start[..IDENTITY_PREFIX_LEN];
-        let mut rows = 0;
-        let mut bytes = 0usize;
         cursor.seek(start);
         while let Some((row_key, value)) = cursor.item() {
             if !row_key.starts_with(prefix) {
@@ -330,7 +377,7 @@ impl TemporalStoreView<'_> {
                 return Err(TemporalStoreError::Limit);
             }
             rows += 1;
-            let (valid, payload) = decode_revision(row_key, value, self.version)?;
+            let (valid, payload) = decode_revision(row_key, value, bound)?;
             bytes = bytes
                 .checked_add(row_key.len() + value.len())
                 .ok_or(TemporalStoreError::Limit)?;
@@ -343,7 +390,7 @@ impl TemporalStoreView<'_> {
                 if let Some(builder) = builder {
                     self.revision_cache.insert(
                         key,
-                        self.version,
+                        bound,
                         self.snapshot.sequence_number(),
                         builder,
                         false,
@@ -355,13 +402,8 @@ impl TemporalStoreView<'_> {
         }
         cursor.status()?;
         if let Some(builder) = builder {
-            self.revision_cache.insert(
-                key,
-                self.version,
-                self.snapshot.sequence_number(),
-                builder,
-                true,
-            );
+            self.revision_cache
+                .insert(key, bound, self.snapshot.sequence_number(), builder, true);
         }
         Ok(None)
     }

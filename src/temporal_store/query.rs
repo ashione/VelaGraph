@@ -216,11 +216,35 @@ impl<'a, 'db> Backend<'a, 'db> {
             use crate::query_profile::{read_event, ReadEvent};
             read_event(ReadEvent::Read);
         }
-        if let Some(block) = self.view.revision_cache.get(
-            identity,
-            self.view.version,
-            self.view.snapshot.sequence_number(),
-        ) {
+        let mut bound = self.view.version;
+        if let Some(access) = self.view.indexed(identity) {
+            self.charge(interval_index::ENTRY_BYTES)?;
+            let _metadata = budget.reserve(interval_index::ENTRY_BYTES)?;
+            match access {
+                interval_index::Access::Head(head) => {
+                    self.charge(head.cost())?;
+                    let _raw = budget.reserve(head.cost())?;
+                    let payload = head.payload(identity, bound).map_err(error)?;
+                    self.check()?;
+                    return payload
+                        .map(|bytes| {
+                            #[cfg(feature = "query-profiling")]
+                            crate::query_profile::read_event(
+                                crate::query_profile::ReadEvent::Decode,
+                            );
+                            decode(bytes, budget)
+                        })
+                        .transpose();
+                }
+                interval_index::Access::Before(v) => bound = v,
+            }
+        }
+        // A skipped suffix must never populate the original V's prefix.
+        if let Some(block) =
+            self.view
+                .revision_cache
+                .get(identity, bound, self.view.snapshot.sequence_number())
+        {
             if let Some(hit) = block.lookup(self.view.valid_time) {
                 // If any prefix admission might fail, replay storage in original
                 // row order so competing memory/work errors keep their precedence.
@@ -256,7 +280,7 @@ impl<'a, 'db> Backend<'a, 'db> {
             self.cache_fills_left.set(left);
             self.view.revision_cache.builder()
         });
-        let start = revision_key_bytes(identity, self.view.version, 0);
+        let start = revision_key_bytes(identity, bound, 0);
         let prefix = &start[..IDENTITY_PREFIX_LEN];
         let view: &'a TemporalStoreView<'db> = self.view;
         let mut slot = self.record_cursor.borrow_mut();
@@ -290,7 +314,7 @@ impl<'a, 'db> Backend<'a, 'db> {
             }
             self.charge(key.len() + value.len())?;
             let _raw = budget.reserve(key.len() + value.len())?;
-            let (valid, payload) = decode_revision(key, value, self.view.version).map_err(error)?;
+            let (valid, payload) = decode_revision(key, value, bound).map_err(error)?;
             revision_cache::capture(&mut builder, valid, value);
             if valid.from <= self.view.valid_time
                 && valid.to.is_none_or(|to| self.view.valid_time < to)
@@ -306,7 +330,7 @@ impl<'a, 'db> Backend<'a, 'db> {
                 if let Some(builder) = builder {
                     self.view.revision_cache.insert(
                         identity,
-                        self.view.version,
+                        bound,
                         self.view.snapshot.sequence_number(),
                         builder,
                         false,
@@ -319,7 +343,7 @@ impl<'a, 'db> Backend<'a, 'db> {
         if let Some(builder) = builder {
             self.view.revision_cache.insert(
                 identity,
-                self.view.version,
+                bound,
                 self.view.snapshot.sequence_number(),
                 builder,
                 true,
