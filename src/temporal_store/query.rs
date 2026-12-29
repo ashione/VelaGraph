@@ -4,6 +4,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod paths;
+pub use paths::TemporalPath;
 mod properties;
 pub use properties::VertexPropertyRow;
 
@@ -91,9 +93,7 @@ impl TemporalStoreView<'_> {
             }
         }
         let budget = Budget::new(limits.max_live_bytes);
-        let mut backend = Backend::new(self, &budget);
-        backend.control = Some(control.clone());
-        backend.limits = limits;
+        let backend = Backend::controlled(self, &budget, control, limits);
         crate::execution::execute_batch(queries, &backend, &|| backend.check(), limits, &budget)
     }
 
@@ -154,6 +154,17 @@ impl<'a, 'db> Backend<'a, 'db> {
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
         }
+    }
+    fn controlled(
+        view: &'a TemporalStoreView<'db>,
+        budget: &Budget,
+        control: &crate::ExecutionControl,
+        limits: crate::QueryBatchLimits,
+    ) -> Self {
+        let mut backend = Self::new(view, budget);
+        backend.control = Some(control.clone());
+        backend.limits = limits;
+        backend
     }
     fn check(&self) -> crate::Result<()> {
         if let Some(control) = &self.control {

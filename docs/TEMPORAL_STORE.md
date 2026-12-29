@@ -135,6 +135,9 @@ identity. #196 remains open. CoreHR is one eventual acceptance
 fixture, not a storage label or optimization rule.
 
 
+For multi-start paths at a range of depths, see
+[bounded walks](TEMPORAL_WALKS.md).
+
 ## Official Gremlin point-query integration
 
 For typed point reads with known IDs and property keys,

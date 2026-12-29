@@ -8,6 +8,9 @@
 //! The normative subset, semantics, limits, and errors live in
 //! `docs/QUERY_SPEC.md`.
 
+mod walk;
+pub use walk::BoundedWalk;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -937,12 +940,7 @@ pub(crate) fn apply_global_element_step(
     }))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Direction {
-    Out,
-    In,
-    Both,
-}
+use crate::TraversalDirection as Direction;
 
 fn expand<'a>(
     graph: &'a impl QueryReadBackend,

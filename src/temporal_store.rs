@@ -985,7 +985,8 @@ mod tests {
 }
 
 mod query;
-pub use query::VertexPropertyRow;
+pub use crate::gremlin::BoundedWalk;
+pub use query::{TemporalPath, VertexPropertyRow};
 
 /// Temporal records inside the existing D1/managed state-machine database.
 pub mod managed;
