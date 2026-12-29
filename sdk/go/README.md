@@ -163,6 +163,11 @@ calls and close idle connections at the end. Set a deadline on each context.
 `Commit(ctx, native.WriteBatch)` requires the current local ExpectedVersion
 and Valid on every mutation. There is no metadata, retry or outcome recovery.
 The `native` package supplies pure Go wire types without requiring cgo.
+`CommitWithTiming` submits the same single write and returns its version,
+`TemporalCallTiming` and error. On success, Dispatch and RustCommit are
+server intervals within RoundTrip. Missing or invalid timing headers yield
+negative durations while the acknowledged version remains valid. A read
+also reports Dispatch. Its query duration is the existing RustNS field.
 
 ```go
 client, err := velagraph.NewTemporalClient(endpoint)

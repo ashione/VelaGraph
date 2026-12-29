@@ -165,6 +165,48 @@ queue nor the Go/Rust difference alone identifies which process stalled.
   for average cost shares, and never subtract independently ranked p99s.
   The residual round trip includes transport, dispatch and serialization.
 
+## Diagnosing missed writes and read backlog
+
+The server returns optional decimal nanosecond headers on success.
+`X-Velagraph-Dispatch-Ns` measures the interval from scheduling the blocking
+operation to entering its closure. `X-Velagraph-Commit-Ns` measures
+`commit_with_control`, including writer lock acquisition, synchronous
+storage and cache maintenance. Both exclude HTTP parsing and serialization.
+A long commit interval alone does not identify the disk as the cause.
+The read JSON and commit JSON are unchanged.
+
+The serial writer uses the public SDK's `CommitWithTiming` and a separate
+latest Read. No pipelining, retries or changes to the visibility deadline
+are involved. Each phase adds two diagnostics after drain:
+
+* `write_stages` groups verified updates. `updates.CallNS` is still the
+  full Go Commit. `CommitRoundTripNS` includes `CommitDispatchNS` and
+  `CommitRustNS`. `ProbeGoNS` spans the subsequent SDK Read, including
+  its own `ProbeRoundTripNS`, `ProbeDispatchNS` and `ProbeRustNS`.
+  `ArrivalToVisibleNS` adds schedule delay to the original visibility
+  measurement. Unknown server durations are excluded from their histograms.
+  `Slowest` retains the eight longest successful visibility samples.
+  On each sample, visibility equals CommitGoNS + BetweenNS + ProbeGoNS.
+  VerifyNS is outside visibility and still occupies the writer. The first
+  eight contiguous groups of unstarted writes (`FirstMisses`) include the
+  preceding attempt when present. Indexes are zero-based. Examine both
+  the preceding attempt and other overlapping calls before inferring cause.
+  These diagnostics do not change the full failure or timing counts.
+* `read_seconds` groups reads by one-second intervals of **scheduled** time.
+  Each interval reports maximum release and submission delay, schedule
+  percentiles over attempted reads and mean phase timings on verified reads.
+  Check DispatchSamples before using the mean dispatch time. Durations in
+  concurrent calls overlap. At 10,000 reads/s and eight workers, the
+  sustainable mean worker time budget is 800 microseconds including checks.
+  A higher mean within a scheduled cohort can create backlog even when a
+  producer releases work on time. Residual HTTP time includes both processes.
+
+Run the deterministic stall checks with
+`(cd sdk/go && go test ./cmd/temporal-mixed -run TestSerialWriterStalls -v)`.
+They exercise the real bounded queue with a synthetic clock. They distinguish
+a late producer from a busy serial writer. A slow commit and a slow probe can
+produce identical queue counts. Only the paired intervals distinguish them.
+
 ## Sustained load check
 
 Run each rate at least twice with the same graph and worker count. Keep

@@ -202,3 +202,30 @@ func TestReadTimingIsLocalAndContainedInCall(t *testing.T) {
 		t.Fatalf("local times on the wire: %s %v", b, err)
 	}
 }
+
+func TestTimedCommitSinglePostAndOptionalServerIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		header []string
+		want   time.Duration
+	}{
+		{nil, -1}, {[]string{"0"}, 0}, {[]string{"1234"}, 1234},
+		{[]string{"-1"}, -1}, {[]string{"1", "2"}, -1}, {[]string{"9223372036854775808"}, -1},
+	} {
+		var calls atomic.Int32
+		c := temporalServer(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path != "/v1/temporal/commit" || r.Method != "POST" {
+				t.Errorf("bad request: %v", r)
+			}
+			for _, v := range tc.header {
+				w.Header().Add("X-Velagraph-Commit-Ns", v)
+			}
+			w.Header().Set("X-Velagraph-Dispatch-Ns", "17")
+			io.WriteString(w, `{"version":7}`)
+		})
+		version, timing, err := c.CommitWithTiming(context.Background(), native.WriteBatch{ExpectedVersion: 6})
+		if err != nil || calls.Load() != 1 || version != 7 || timing.RustCommit != tc.want || timing.Dispatch != 17 || timing.RoundTrip <= 0 {
+			t.Fatalf("headers %v: %d %+v %v", tc.header, version, timing, err)
+		}
+	}
+}

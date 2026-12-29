@@ -74,11 +74,17 @@ type TemporalRead struct {
 	Filter    *TemporalFilter `json:"filter"`
 }
 
-// TemporalReadTiming splits local SDK wall time. RoundTrip includes RustNS,
-// transport and body download. Decode includes validation and row assembly.
-type TemporalReadTiming struct {
+// TemporalCallTiming splits SDK wall time. RoundTrip includes dispatch to
+// the Rust blocking worker, execution, transport and body download. Decode
+// includes response decoding and, for reads, row validation and assembly.
+type TemporalCallTiming struct {
 	Encode, RoundTrip, Decode time.Duration
+	// Server intervals nested in RoundTrip. Negative means unavailable.
+	Dispatch, RustCommit time.Duration
 }
+
+// TemporalReadTiming is the timing returned with a successful read.
+type TemporalReadTiming = TemporalCallTiming
 
 // TemporalResult carries the execution time of this exact read in nanoseconds.
 type TemporalResult struct {
@@ -102,6 +108,21 @@ type TemporalNeighbor struct {
 // Commit submits one expected-version batch. Each mutation requires Valid.
 // After a transport error the write outcome may be unknown. Never blindly retry.
 func (c *TemporalClient) Commit(ctx context.Context, batch native.WriteBatch) (uint64, error) {
+	return c.commit(ctx, batch, nil)
+}
+
+// CommitWithTiming performs exactly one Commit and reports its timing.
+// The caller must handle an uncertain outcome just as with Commit.
+func (c *TemporalClient) CommitWithTiming(ctx context.Context, batch native.WriteBatch) (uint64, TemporalCallTiming, error) {
+	var timing TemporalCallTiming
+	version, err := c.commit(ctx, batch, &timing)
+	if err != nil {
+		return 0, TemporalCallTiming{}, err
+	}
+	return version, timing, nil
+}
+
+func (c *TemporalClient) commit(ctx context.Context, batch native.WriteBatch, timing *TemporalCallTiming) (uint64, error) {
 	if len(batch.Metadata) != 0 {
 		return 0, errors.New("temporal commit does not accept metadata")
 	}
@@ -111,7 +132,7 @@ func (c *TemporalClient) Commit(ctx context.Context, batch native.WriteBatch) (u
 	var reply struct {
 		Version *uint64 `json:"version"`
 	}
-	if err := c.post(ctx, "/v1/temporal/commit", batch, &reply, nil); err != nil {
+	if err := c.post(ctx, "/v1/temporal/commit", batch, &reply, timing); err != nil {
 		return 0, err
 	}
 	if reply.Version == nil || *reply.Version == 0 || *reply.Version-1 != batch.ExpectedVersion {
@@ -168,7 +189,7 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 		RustNS: *reply.RustNS, Rows: rows}, nil
 }
 
-func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalReadTiming) error {
+func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalCallTiming) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -219,6 +240,20 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 		timing.Encode = sending.Sub(start)
 		timing.RoundTrip = received.Sub(sending)
 		timing.Decode = time.Since(received)
+		timing.Dispatch = serverDuration(res.Header, "X-Velagraph-Dispatch-Ns")
+		timing.RustCommit = serverDuration(res.Header, "X-Velagraph-Commit-Ns")
 	}
 	return nil
+}
+
+// Telemetry is optional. An older server or an invalid timing header cannot
+// turn an acknowledged write into a failure or a reported zero duration.
+func serverDuration(headers http.Header, key string) time.Duration {
+	values := headers.Values(key)
+	if len(values) == 1 {
+		if n, err := strconv.ParseUint(values[0], 10, 63); err == nil {
+			return time.Duration(n)
+		}
+	}
+	return -1
 }

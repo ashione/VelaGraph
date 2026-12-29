@@ -3,7 +3,7 @@
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     routing::post,
     Router,
 };
@@ -24,7 +24,7 @@ use velagraph::{
     Edge, Error, ExecutionControl, TraversalDirection, Value, Vertex, GREMLIN_DEADLINE,
 };
 
-type Reply = Result<([(header::HeaderName, &'static str); 1], Vec<u8>), StatusCode>;
+type Reply = Result<(HeaderMap, Vec<u8>), StatusCode>;
 
 #[derive(Clone)]
 struct Service {
@@ -135,7 +135,12 @@ impl Write for Body {
 fn reply(result: impl Serialize) -> Reply {
     let mut body = Body(Vec::new());
     serde_json::to_writer(&mut body, &result).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], body.0))
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok((headers, body.0))
 }
 
 fn status(e: TemporalStoreError) -> StatusCode {
@@ -153,10 +158,15 @@ fn status(e: TemporalStoreError) -> StatusCode {
 fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mutations: Vec<_> = batch.mutations.into_iter().map(Into::into).collect();
+    let start = Instant::now();
     let version = db
         .commit_with_control(batch.expected_version, &mutations, control)
         .map_err(status)?;
-    reply(serde_json::json!({"version": version}))
+    let elapsed = start.elapsed().as_nanos() as u64;
+    // Headers preserve the strict JSON contract for existing clients.
+    let (mut headers, body) = reply(serde_json::json!({"version": version}))?;
+    headers.insert("x-velagraph-commit-ns", elapsed.into());
+    Ok((headers, body))
 }
 
 fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
@@ -211,9 +221,13 @@ async fn execute(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let control = ExecutionControl::new(Default::default(), GREMLIN_DEADLINE)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let queued = Instant::now();
     tokio::task::spawn_blocking(move || {
+        let dispatch = queued.elapsed().as_nanos() as u64;
         let _permit = permit;
-        op(&service.db, &body, &control)
+        let (mut headers, body) = op(&service.db, &body, &control)?;
+        headers.insert("x-velagraph-dispatch-ns", dispatch.into());
+        Ok((headers, body))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -262,10 +276,13 @@ mod tests {
         let data = json!({"expected_version":0,"mutations":[
             {"op":"put_vertex","valid":{"from":1},"vertex":{"id":7,"labels":[],"properties":{"k":"Null"}}}
         ]}).to_string();
-        assert_eq!(
-            commit(&db, data.as_bytes(), &control).unwrap().1,
-            br#"{"version":1}"#
-        );
+        let (headers, body) = commit(&db, data.as_bytes(), &control).unwrap();
+        assert_eq!(body, br#"{"version":1}"#);
+        assert!(headers["x-velagraph-commit-ns"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .is_ok());
         assert_eq!(
             commit(&db, data.as_bytes(), &control).unwrap_err(),
             StatusCode::CONFLICT

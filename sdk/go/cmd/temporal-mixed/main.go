@@ -52,6 +52,7 @@ type observation struct {
 	err                                    error
 	ns, lag, visible                       int64
 	pair                                   *pair
+	write                                  *writeSpan
 	rejected                               rejection
 	release, verify                        int64
 	timing                                 vg.TemporalReadTiming
@@ -97,8 +98,9 @@ func (d *driver) update(id uint64, due time.Time) observation {
 	defer cancel()
 	d.issued.Store(version + 1)
 	start := time.Now()
-	next, err := d.client.Commit(ctx, batch)
-	elapsed := time.Since(start).Nanoseconds()
+	next, timing, err := d.client.CommitWithTiming(ctx, batch)
+	ack := time.Now()
+	elapsed := ack.Sub(start).Nanoseconds()
 	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err}
 	if err != nil {
 		d.uncertain = true
@@ -109,12 +111,22 @@ func (d *driver) update(id uint64, due time.Time) observation {
 	o.probe = true
 	// One separate latest read checks both the rewired edge and updated value.
 	// No second writer can obscure this update before the observation.
+	probing := time.Now()
 	result, err := d.client.Read(ctx, probe)
-	visible := time.Since(start).Nanoseconds()
+	end := time.Now()
+	visible := end.Sub(start).Nanoseconds()
+	o.write = &writeSpan{Version: next, CommitRustNS: int64(timing.RustCommit), CommitDispatchNS: int64(timing.Dispatch),
+		CommitRoundTripNS: int64(timing.RoundTrip), BetweenNS: probing.Sub(ack).Nanoseconds(), ProbeGoNS: end.Sub(probing).Nanoseconds(),
+		ProbeRustNS: -1, ProbeDispatchNS: -1, ProbeRoundTripNS: -1}
 	o.err = err
 	if err == nil {
 		o.checked = true
+		o.write.ProbeRustNS = result.RustNS
+		o.write.ProbeDispatchNS = int64(result.Timing.Dispatch)
+		o.write.ProbeRoundTripNS = int64(result.Timing.RoundTrip)
+		checking := time.Now()
 		o.err = d.verify(probe, result, next, next)
+		o.verify = time.Since(checking).Nanoseconds()
 		o.mismatch = o.err != nil
 		if o.err == nil {
 			o.visible = visible
@@ -178,6 +190,7 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 		"achieved_per_s": float64(offered-failed) / elapsed.Seconds(),
 		"failure_rate":   float64(failed) / float64(offered),
 		"reads":          r, "updates": u, "peak_read_workers": peak.Load(),
+		"write_stages": updates.updateDiagnostics(), "read_seconds": reads.readIntervals(),
 	}, failed == 0
 }
 
