@@ -18,14 +18,14 @@ func TestOriginalQueueAndAgeBound(t *testing.T) {
 		{0, 16, 14}, {20 * time.Millisecond, 60, 0},
 	} {
 		s := newStream(3000, 8, 10*time.Millisecond, tc.window)
-		for i := range s.samples {
+		for i := range s.current.samples {
 			s.offer(job{i: i, due: start.Add(time.Duration(i) * time.Second / 3000), released: start.Add(10 * time.Millisecond)})
 		}
 		close(s.jobs)
 		for j := range s.jobs {
 			s.record(j, j.released, func() observation { return observation{started: true, lag: j.released.Sub(j.due).Nanoseconds()} })
 		}
-		summary := s.scheduleStats(10 * time.Millisecond)
+		summary := testStats(t, s, 10*time.Millisecond, true).total.Schedule
 		if summary.QueueFull != tc.full || summary.Slots != tc.slots ||
 			summary.PeakQueued != 30-tc.full || summary.FullWhileBehind != tc.full ||
 			summary.MaxReleaseLagNS != 10000000 {
@@ -42,9 +42,9 @@ func TestExpiryAndWriteStopCountAsUnserved(t *testing.T) {
 	next := job{i: 1, due: late.released, released: late.released}
 	s.offer(next)
 	s.record(<-s.jobs, next.due.Add(s.window), func() observation { t.Fatal("expired job executed"); return observation{} })
-	s.samples[2] = observation{rejected: stoppedWriter}
-	a := s.scheduleStats(30 * time.Millisecond)
-	u := summarize(s.samples, time.Second, time.Second, false)
+	s.current.samples[2] = observation{rejected: stoppedWriter}
+	a := testStats(t, s, 30*time.Millisecond, false).total.Schedule
+	u := testSummary(t, s.current.samples, time.Second, time.Second, false)
 	if a.ExpiredAtRelease != 1 || a.ExpiredInQueue != 1 || a.StoppedWriter != 1 || u.Unserved != 3 || u.Failed != 3 ||
 		u.ReleaseLagNS.N != 3 || u.ArrivalToResponseNS != nil {
 		t.Fatalf("missed rejected work %+v %+v", a, u)
@@ -53,9 +53,9 @@ func TestExpiryAndWriteStopCountAsUnserved(t *testing.T) {
 
 func TestSeparateScheduleCostFromSingleRead(t *testing.T) {
 	s := newStream(100, 1, 10*time.Millisecond, time.Millisecond)
-	s.samples[0] = observation{started: true, checked: true, release: 50, lag: 130, ns: 500, verify: 5,
+	s.current.samples[0] = observation{started: true, checked: true, release: 50, lag: 130, ns: 500, verify: 5,
 		pair: pair{1, 1, 500, 100, 400}, timing: vg.TemporalReadTiming{Encode: 20, RoundTrip: 325, Decode: 150}}
-	r := summarize(s.samples, time.Second, time.Second, true)
+	r := testSummary(t, s.current.samples, time.Second, time.Second, true)
 	if r.QueueWaitNS.P99 != 80 || r.ArrivalToResponseNS.P99 != 630 || r.ScheduleLagNS.P99 != 130 ||
 		r.ReadTotals != (readTotals{500, 100, 20, 325, 150, 5}) || r.PairedGoNS.P99 != 500 || r.DecodeNS.P99 != 150 {
 		t.Fatalf("stage boundary mismatch %+v", r)
@@ -77,18 +77,18 @@ func TestQueueWindowLimitsAndRounding(t *testing.T) {
 	}
 	empty := newStream(0, 1, time.Second, time.Second)
 	empty.produce(time.Now(), nil)
-	if len(empty.samples) != 0 || empty.scheduleStats(time.Second).LastQuarterLagNS != nil {
+	if len(empty.current.samples) != 0 || testStats(t, empty, time.Second, false).total.Schedule.LastQuarterLagNS != nil {
 		t.Fatal("unexpected samples for zero update rate")
 	}
 }
 
 func TestLagQuartersAndCompletedAfterWindow(t *testing.T) {
 	s := newStream(4, 1, time.Second, time.Second)
-	s.samples[0] = observation{started: true, lag: 300}
-	s.samples[1] = observation{started: true, lag: 400, ns: int64(time.Second), err: context.DeadlineExceeded}
-	s.samples[2] = observation{started: true, ns: int64(500 * time.Millisecond)}
-	s.samples[3] = observation{started: true, lag: 100, visible: int64(250 * time.Millisecond)}
-	a := s.scheduleStats(time.Second)
+	s.current.samples[0] = observation{started: true, lag: 300}
+	s.current.samples[1] = observation{started: true, lag: 400, ns: int64(time.Second), err: context.DeadlineExceeded}
+	s.current.samples[2] = observation{started: true, ns: int64(500 * time.Millisecond)}
+	s.current.samples[3] = observation{started: true, lag: 100, visible: int64(250 * time.Millisecond)}
+	a := testStats(t, s, time.Second, true).total.Schedule
 	if a.FirstQuarterLagNS.N != 1 || a.FirstQuarterLagNS.P99 != 300 || a.LastQuarterLagNS.N != 1 ||
 		a.LastQuarterLagNS.P99 != 100 || a.CompletedAfterWindow != 1 || a.MaxScheduleLagNS != 400 {
 		t.Fatalf("incorrect scheduled quarters or probe completion: %+v", a)

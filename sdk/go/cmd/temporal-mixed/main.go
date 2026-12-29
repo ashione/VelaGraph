@@ -33,9 +33,7 @@ func (c config) valid() bool {
 		c.HistoricalPct >= 0 && c.HistoricalPct <= 100 && c.ReadRate > 0 && c.ReadRate <= 100000 &&
 		c.UpdateRate >= 0 && c.UpdateRate <= 10000 && c.Concurrency > 0 && c.Concurrency <= 63 &&
 		c.Duration > 0 && c.Duration <= time.Hour && c.Warmup >= 0 && c.Warmup <= time.Hour &&
-		c.Timeout > 0 && c.Timeout <= time.Minute && c.QueueWindow >= 0 && c.QueueWindow <= time.Second &&
-		arrivals(c.ReadRate, c.Warmup)+arrivals(c.UpdateRate, c.Warmup)+
-			arrivals(c.ReadRate, c.Duration)+arrivals(c.UpdateRate, c.Duration) <= 500000
+		c.Timeout > 0 && c.Timeout <= time.Minute && c.QueueWindow >= 0 && c.QueueWindow <= time.Second
 }
 
 type driver struct {
@@ -45,6 +43,7 @@ type driver struct {
 	committed, issued atomic.Uint64
 	// Only the single writer changes this flag. A failed commit may have landed.
 	uncertain bool
+	progress  bool
 }
 
 type observation struct {
@@ -136,8 +135,7 @@ func (d *driver) update(id uint64, due time.Time) observation {
 	return o
 }
 
-// The open-loop scheduler never blocks behind a busy worker. Every planned
-// arrival has a result slot, including those rejected by the bounded queue.
+// Count deadlines strictly before the phase end, including partial seconds.
 func arrivals(rate int, duration time.Duration) int {
 	return int((int64(rate)*duration.Nanoseconds() + 1e9 - 1) / 1e9)
 }
@@ -166,10 +164,12 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 	go func() {
 		defer wg.Done()
 		for j := range updates.jobs {
-			updates.record(j, time.Now(), func() observation { return d.update(offset+uint64(len(reads.samples)+j.i+1), j.due) })
+			updates.record(j, time.Now(), func() observation { return d.update(offset+uint64(reads.count+j.i+1), j.due) })
 		}
 	}()
 	start := time.Now()
+	readStats := reads.reduce(duration, true, start, d.progress)
+	writeStats := updates.reduce(duration, false, start, d.progress)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -179,24 +179,38 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 	time.Sleep(time.Until(start.Add(duration)))
 	wg.Wait()
 	elapsed := time.Since(start)
-	r := summarize(reads.samples, duration, elapsed, true)
-	r.Schedule = reads.scheduleStats(duration)
-	u := summarize(updates.samples, duration, elapsed, false)
-	u.Schedule = updates.scheduleStats(duration)
+	statsErr := errors.Join(readStats.finish(reads, elapsed), writeStats.finish(updates, elapsed))
+	scratchBytes := readStats.ranks.end + writeStats.ranks.end
+	statsErr = errors.Join(statsErr, readStats.ranks.close(), writeStats.ranks.close())
+	r, u := readStats.total, writeStats.total
+	stalls := reads.statsStalls + updates.statsStalls
 	failed := r.Failed + u.Failed
 	offered := r.Offered + u.Offered
-	return map[string]any{
+	result := map[string]any{
 		"elapsed_s": elapsed.Seconds(), "drain_ns": (elapsed - duration).Nanoseconds(), "offered": offered, "failed": failed,
 		"offered_per_s":  float64(offered) / duration.Seconds(),
 		"achieved_per_s": float64(offered-failed) / elapsed.Seconds(),
 		"failure_rate":   float64(failed) / float64(offered),
 		"reads":          r, "updates": u, "peak_read_workers": peak.Load(),
-		"write_stages": updates.updateDiagnostics(), "read_seconds": reads.readIntervals(),
-	}, failed == 0
+		"write_stages": writeStats.writes.updateDiagnostics, "read_seconds": readStats.readSeconds,
+		"update_seconds": writeStats.updateSeconds, "statistics_stalls": stalls,
+		"statistics_s":       (time.Since(start) - elapsed).Seconds(),
+		"rank_scratch_bytes": scratchBytes,
+	}
+	if statsErr != nil {
+		result["statistics_error"] = statsErr.Error()
+	}
+	return result, failed == 0 && statsErr == nil && stalls == 0
+}
+
+// A long warm-up may itself have more than a million request IDs.
+func (c config) measurementOffset() uint64 {
+	return max(1000000, uint64(arrivals(c.ReadRate, c.Warmup)+arrivals(c.UpdateRate, c.Warmup)))
 }
 
 func run() error {
 	var c config
+	progress := flag.Bool("progress", false, "report accumulated counts to stderr every ten scheduled seconds")
 	endpoint := flag.String("endpoint", "", "fresh loopback temporal service")
 	flag.Int64Var(&c.Seed, "seed", 364, "synthetic graph and workload seed")
 	flag.IntVar(&c.Roots, "roots", 32, "independent stars")
@@ -213,7 +227,7 @@ func run() error {
 	flag.DurationVar(&c.QueueWindow, "queue-window", 250*time.Millisecond, "maximum age at dispatch (0: original two slots per worker, no age limit)")
 	flag.Parse()
 	if !c.valid() || flag.NArg() != 0 {
-		return errors.New("invalid parameters or over 500000 arrivals")
+		return errors.New("invalid parameters (maximum phase duration 1h)")
 	}
 	// One reusable HTTP transport per worker across both phases. Each
 	// worker has only one in-flight request, so a read burst cannot take
@@ -223,7 +237,7 @@ func run() error {
 		return err
 	}
 	defer writer.CloseIdleConnections()
-	d := driver{graph: fixture(c), writer: writer}
+	d := driver{graph: fixture(c), writer: writer, progress: *progress}
 	for i := 0; i < c.Concurrency; i++ {
 		reader, err := vg.NewTemporalClient(*endpoint)
 		if err != nil {
@@ -249,14 +263,14 @@ func run() error {
 		report["warmup"], warmOK = d.phase(c.Warmup, c.Seed+1, 0)
 	}
 	report["measurement_start_version"] = d.committed.Load()
-	result, ok := d.phase(c.Duration, c.Seed+2, 1000000)
+	result, ok := d.phase(c.Duration, c.Seed+2, c.measurementOffset())
 	report["measurement"] = result
 	report["last_ack_version"] = d.committed.Load()
 	if err = json.NewEncoder(os.Stdout).Encode(report); err != nil {
 		return err
 	}
 	if !ok || !warmOK {
-		return errors.New("workload contained failed or unserved arrivals")
+		return errors.New("workload contained failures, unserved arrivals or invalid statistics")
 	}
 	return nil
 }

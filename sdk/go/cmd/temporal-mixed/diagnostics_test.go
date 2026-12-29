@@ -20,7 +20,7 @@ func TestSerialWriterStalls(t *testing.T) {
 			duration := tc.hold + time.Millisecond
 			s := newStream(50, 1, duration, 250*time.Millisecond)
 			resume := start.Add(tc.hold)
-			for i := range s.samples {
+			for i := range s.current.samples {
 				due := start.Add(time.Duration(i) * 20 * time.Millisecond)
 				release := due
 				if stage == "producer" && i > 0 {
@@ -50,7 +50,8 @@ func TestSerialWriterStalls(t *testing.T) {
 					return observation{started: true, checked: true, ack: true, probe: true, lag: int64(resume.Sub(j.due)), write: &writeSpan{Version: uint64(j.i + 1)}}
 				})
 			}
-			a, d := s.scheduleStats(duration), s.updateDiagnostics()
+			stats := testStats(t, s, duration, false)
+			a, d := stats.total.Schedule, stats.writes.updateDiagnostics
 			if a.Slots != 13 || a.FullWhileBehind != 0 || d.FirstMisses[0].Previous.Index != 0 {
 				t.Fatalf("%s: %+v %+v", stage, a, d)
 			}
@@ -76,10 +77,10 @@ func TestSerialWriterStalls(t *testing.T) {
 
 func TestReadSecondsUseScheduledOrder(t *testing.T) {
 	s := newStream(2, 1, 1500*time.Millisecond, 250*time.Millisecond)
-	s.samples[0] = observation{started: true, ns: 50, lag: 90, pair: pair{RustNS: 10}, timing: vg.TemporalReadTiming{Dispatch: 3, RoundTrip: 40, Decode: 7}}
-	s.samples[1] = observation{release: 500, rejected: full}
-	s.samples[2] = observation{started: true, ns: 30, lag: 10, pair: pair{RustNS: 20}, timing: vg.TemporalReadTiming{Dispatch: -1}}
-	intervals := s.readIntervals()
+	s.current.samples[0] = observation{started: true, ns: 50, lag: 90, pair: pair{RustNS: 10}, timing: vg.TemporalReadTiming{Dispatch: 3, RoundTrip: 40, Decode: 7}}
+	s.current.samples[1] = observation{release: 500, rejected: full}
+	s.current.samples = append(s.current.samples, observation{started: true, ns: 30, lag: 10, pair: pair{RustNS: 20}, timing: vg.TemporalReadTiming{Dispatch: -1}})
+	intervals := testStats(t, s, 1500*time.Millisecond, true).readSeconds
 	a, b := intervals[0], intervals[1]
 	if len(intervals) != 2 || a.Offered != 2 || a.Unserved != 1 || a.MeanRustNS != 10 || a.MeanGoNS != 50 ||
 		a.MaxReleaseLagNS != 500 || a.MeanDispatchNS != 3 || a.MeanDecodeNS != 7 || a.MeanRoundTripNS != 40 ||
@@ -90,14 +91,14 @@ func TestReadSecondsUseScheduledOrder(t *testing.T) {
 
 func TestBoundedUpdateDiagnosticsAndMissingHeaders(t *testing.T) {
 	s := newStream(50, 1, time.Second, 250*time.Millisecond)
-	for i := range s.samples {
+	for i := range s.current.samples {
 		if i%2 == 0 {
-			s.samples[i] = observation{rejected: full}
+			s.current.samples[i] = observation{rejected: full}
 			continue
 		}
-		s.samples[i] = observation{started: true, lag: 10, visible: int64(i), write: &writeSpan{CommitRustNS: -1, CommitDispatchNS: -1, ProbeDispatchNS: -1}}
+		s.current.samples[i] = observation{started: true, lag: 10, visible: int64(i), write: &writeSpan{CommitRustNS: -1, CommitDispatchNS: -1, ProbeDispatchNS: -1}}
 	}
-	d := s.updateDiagnostics()
+	d := testStats(t, s, time.Second, false).writes.updateDiagnostics
 	if d.MissedRuns != 25 || len(d.FirstMisses) != diagnosticSamples || d.FirstMisses[0].Previous != nil ||
 		len(d.Slowest) != diagnosticSamples || d.Slowest[0].Index != 49 || d.Slowest[7].Index != 35 ||
 		d.CommitRustNS != nil || d.CommitDispatchNS != nil || d.ProbeDispatchNS != nil ||

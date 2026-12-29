@@ -59,13 +59,13 @@ func TestOfferedIncludesDropsAndFailuresAndPairsBeforeRanking(t *testing.T) {
 		{started: true, ns: 4, err: errors.New("bad response")},
 		{started: true, ns: 5, checked: true, mismatch: true, err: errors.New("wrong order")},
 	}
-	r := summarize(samples, time.Second, 2*time.Second, true)
+	r := testSummary(t, samples, time.Second, 2*time.Second, true)
 	if r.OfferedPerS != 6 || r.AchievedPerS != 1 || r.Failed != 4 || r.Unserved != 1 || r.Timeouts != 1 ||
 		r.Errors != 1 || r.Mismatches != 1 || r.Checked != 3 || r.CallNS.N != 5 || r.PairedGoNS.N != 2 ||
 		r.PairedDifferenceNS.P95 != 19 || r.PairedDifferenceNS.P50 != 1 {
 		t.Fatalf("wrong accounting: %+v", r)
 	}
-	u := summarize([]observation{{started: true, ack: true, probe: true, err: context.DeadlineExceeded},
+	u := testSummary(t, []observation{{started: true, ack: true, probe: true, err: context.DeadlineExceeded},
 		{started: true, checked: true, ack: true, probe: true, visible: 42}}, time.Second, time.Second, false)
 	if u.Successful != 1 || u.CommitsAcknowledged != 2 || u.VisibilityProbes != 2 || u.VisibilityNS.N != 1 ||
 		u.VisibilityNS.P99 != 42 || u.Timeouts != 1 {
@@ -80,12 +80,22 @@ func TestAdmissionAndSchedule(t *testing.T) {
 	}
 	c.Warmup, c.Duration = 500*time.Millisecond, 4500*time.Millisecond
 	c.ReadRate, c.UpdateRate = 99999, 1
-	if c.valid() {
-		t.Fatal("per-phase rounding would allocate 500002 slots")
+	if !c.valid() {
+		t.Fatal("large shape rejected")
 	}
 	c.Duration = time.Hour
+	c.Warmup = time.Hour
 	c.ReadRate = 100000
+	c.UpdateRate = 10000
+	if !c.valid() || c.measurementOffset() != 396000000 {
+		t.Fatal("hour schedule rejected or ID ranges overlap")
+	}
+	s := newStream(c.ReadRate, 8, c.Duration, 250*time.Millisecond)
+	if s.count != 360000000 || len(s.current.samples) != 100000 || len(s.free) != windowPool-1 || cap(s.jobs) != 25000 {
+		t.Fatal("result storage or queue grew with duration")
+	}
+	c.Duration++
 	if c.valid() {
-		t.Fatal("admitted excessive sample storage")
+		t.Fatal("phase exceeds one hour")
 	}
 }
