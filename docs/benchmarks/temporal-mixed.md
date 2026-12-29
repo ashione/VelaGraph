@@ -83,6 +83,10 @@ scheduled arrivals across both phases, or an invalid shape or rate.
 Open-loop schedules use independent read and update rates. Each starts at
 offset zero with subsequent offsets spaced by the inverse target rate.
 Warm-up runs the same mix and retains its writes. It has a separate summary.
+Each reader and the serial writer reuse their own Go SDK HTTP transport
+across both phases. Only one call is in flight per worker. Each update
+still waits for its independent probe and verification. The client pools
+download buffers up to 64 KiB and decodes into independently owned rows.
 Each phase drains its own queues. Each stream has a nonblocking queue with
 the larger of two slots per worker and ceil(rate × queue window) slots.
 The default `-queue-window 250ms` permits short bursts but rejects work aged
@@ -207,6 +211,17 @@ They exercise the real bounded queue with a synthetic clock. They distinguish
 a late producer from a busy serial writer. A slow commit and a slow probe can
 produce identical queue counts. Only the paired intervals distinguish them.
 
+### Reducing scan overhead
+
+The same temporal neighborhood executor validates both endpoints, then
+projects matching rows. It reuses validated endpoint presence in the
+query-local memo. Each neighborhood consults the store revision cache
+for every record lookup but attempts at most 16 new prefix fills. This
+limits contention and churn during wide traversals. A miss past that
+threshold still goes through the full snapshot, budget and validation
+path. A one-revision prefix needs no interval index. See the
+[record reuse contract](../TEMPORAL_STORE.md#query-local-record-reuse).
+
 ## Sustained load check
 
 Run each rate at least twice with the same graph and worker count. Keep
@@ -223,6 +238,14 @@ for rate in 10000 11000 12000; do
   done
 done
 ```
+
+To check read backlog with longer windows under the same arrival limit,
+repeat the command twice at 9,000 reads/s for 50 seconds and twice at
+10,000 reads/s for 40 seconds. Keep the 3-second warm-up and all other
+options unchanged. The read queues hold 2,250 and 2,500 arrivals
+respectively. Both writer queues hold 13 arrivals. Compare the full
+`read_seconds`, `write_stages` and `Schedule` fields, including any missed
+or late requests. Treat a failing repeat as a failed rate for that build.
 
 An example qualification rule requires zero failures, full checks in both
 phases and at least 99% of offered rate including drain in every measurement.

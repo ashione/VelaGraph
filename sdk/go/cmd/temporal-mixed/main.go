@@ -40,7 +40,8 @@ func (c config) valid() bool {
 
 type driver struct {
 	*graph
-	client, writer    *vg.TemporalClient
+	readers           []*vg.TemporalClient
+	writer            *vg.TemporalClient
 	committed, issued atomic.Uint64
 	// Only the single writer changes this flag. A failed commit may have landed.
 	uncertain bool
@@ -51,7 +52,7 @@ type observation struct {
 	filtered, historical                   bool
 	err                                    error
 	ns, lag, visible                       int64
-	pair                                   *pair
+	pair                                   pair
 	write                                  *writeSpan
 	rejected                               rejection
 	release, verify                        int64
@@ -63,12 +64,12 @@ type pair struct {
 	GoNS, RustNS, DifferenceNS int64
 }
 
-func (d *driver) read(q vg.TemporalRead, due time.Time) observation {
+func (d *driver) read(client *vg.TemporalClient, q vg.TemporalRead, due time.Time) observation {
 	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
 	defer cancel()
 	floor := d.committed.Load()
 	start := time.Now()
-	result, err := d.client.Read(ctx, q)
+	result, err := client.Read(ctx, q)
 	elapsed := time.Since(start).Nanoseconds()
 	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err,
 		filtered: q.Filter != nil, historical: q.ValidTime < effective}
@@ -79,7 +80,7 @@ func (d *driver) read(q vg.TemporalRead, due time.Time) observation {
 		o.verify = time.Since(checking).Nanoseconds()
 		o.timing = result.Timing
 		o.mismatch = o.err != nil
-		o.pair = &pair{q.RequestID, result.Version, elapsed, result.RustNS, elapsed - result.RustNS}
+		o.pair = pair{q.RequestID, result.Version, elapsed, result.RustNS, elapsed - result.RustNS}
 	}
 	return o
 }
@@ -148,7 +149,7 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 
 	var wg sync.WaitGroup
 	var active, peak atomic.Int32
-	for w := 0; w < d.Concurrency; w++ {
+	for _, client := range d.readers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -156,7 +157,7 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 				n := active.Add(1)
 				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 				}
-				reads.record(j, time.Now(), func() observation { return d.read(j.query, j.due) })
+				reads.record(j, time.Now(), func() observation { return d.read(client, j.query, j.due) })
 				active.Add(-1)
 			}
 		}()
@@ -214,20 +215,23 @@ func run() error {
 	if !c.valid() || flag.NArg() != 0 {
 		return errors.New("invalid parameters or over 500000 arrivals")
 	}
-	client, err := vg.NewTemporalClient(*endpoint)
-	if err != nil {
-		return err
-	}
-	defer client.CloseIdleConnections()
-	// Keep the serial commit/probe pair on its own reusable transport.
-	// Read bursts cannot take its idle connection. The writer still waits
-	// for verification before consuming the next scheduled update.
+	// One reusable HTTP transport per worker across both phases. Each
+	// worker has only one in-flight request, so a read burst cannot take
+	// another worker's idle connection or contend on the same idle pool.
 	writer, err := vg.NewTemporalClient(*endpoint)
 	if err != nil {
 		return err
 	}
 	defer writer.CloseIdleConnections()
-	d := driver{graph: fixture(c), client: client, writer: writer}
+	d := driver{graph: fixture(c), writer: writer}
+	for i := 0; i < c.Concurrency; i++ {
+		reader, err := vg.NewTemporalClient(*endpoint)
+		if err != nil {
+			return err
+		}
+		defer reader.CloseIdleConnections()
+		d.readers = append(d.readers, reader)
+	}
 	start := time.Now()
 	if err = d.ingest(writer); err != nil {
 		return fmt.Errorf("ingestion: %w", err)

@@ -76,9 +76,9 @@ func TestSerialWriterStalls(t *testing.T) {
 
 func TestReadSecondsUseScheduledOrder(t *testing.T) {
 	s := newStream(2, 1, 1500*time.Millisecond, 250*time.Millisecond)
-	s.samples[0] = observation{started: true, ns: 50, lag: 90, pair: &pair{RustNS: 10}, timing: vg.TemporalReadTiming{Dispatch: 3, RoundTrip: 40, Decode: 7}}
+	s.samples[0] = observation{started: true, ns: 50, lag: 90, pair: pair{RustNS: 10}, timing: vg.TemporalReadTiming{Dispatch: 3, RoundTrip: 40, Decode: 7}}
 	s.samples[1] = observation{release: 500, rejected: full}
-	s.samples[2] = observation{started: true, ns: 30, lag: 10, pair: &pair{RustNS: 20}, timing: vg.TemporalReadTiming{Dispatch: -1}}
+	s.samples[2] = observation{started: true, ns: 30, lag: 10, pair: pair{RustNS: 20}, timing: vg.TemporalReadTiming{Dispatch: -1}}
 	intervals := s.readIntervals()
 	a, b := intervals[0], intervals[1]
 	if len(intervals) != 2 || a.Offered != 2 || a.Unserved != 1 || a.MeanRustNS != 10 || a.MeanGoNS != 50 ||

@@ -54,7 +54,7 @@ func TestExpiryAndWriteStopCountAsUnserved(t *testing.T) {
 func TestSeparateScheduleCostFromSingleRead(t *testing.T) {
 	s := newStream(100, 1, 10*time.Millisecond, time.Millisecond)
 	s.samples[0] = observation{started: true, checked: true, release: 50, lag: 130, ns: 500, verify: 5,
-		pair: &pair{1, 1, 500, 100, 400}, timing: vg.TemporalReadTiming{Encode: 20, RoundTrip: 325, Decode: 150}}
+		pair: pair{1, 1, 500, 100, 400}, timing: vg.TemporalReadTiming{Encode: 20, RoundTrip: 325, Decode: 150}}
 	r := summarize(s.samples, time.Second, time.Second, true)
 	if r.QueueWaitNS.P99 != 80 || r.ArrivalToResponseNS.P99 != 630 || r.ScheduleLagNS.P99 != 130 ||
 		r.ReadTotals != (readTotals{500, 100, 20, 325, 150, 5}) || r.PairedGoNS.P99 != 500 || r.DecodeNS.P99 != 150 {

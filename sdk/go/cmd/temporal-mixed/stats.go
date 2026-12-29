@@ -104,7 +104,7 @@ func summarize(samples []observation, window, elapsed time.Duration, reads bool)
 			rustNS = append(rustNS, p.RustNS)
 			diffs = append(diffs, p.DifferenceNS)
 			if len(s.FirstPairs) < 16 {
-				s.FirstPairs = append(s.FirstPairs, *p)
+				s.FirstPairs = append(s.FirstPairs, p)
 			}
 		} else {
 			visible = append(visible, o.visible)

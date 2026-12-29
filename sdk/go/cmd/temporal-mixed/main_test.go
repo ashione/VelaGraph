@@ -53,8 +53,8 @@ func TestReferenceUsesReturnedVersionAndEffectiveBoundary(t *testing.T) {
 
 func TestOfferedIncludesDropsAndFailuresAndPairsBeforeRanking(t *testing.T) {
 	samples := []observation{
-		{started: true, checked: true, ns: 10, pair: &pair{1, 5, 10, 9, 1}},
-		{started: true, checked: true, ns: 20, pair: &pair{2, 5, 20, 1, 19}},
+		{started: true, checked: true, ns: 10, pair: pair{1, 5, 10, 9, 1}},
+		{started: true, checked: true, ns: 20, pair: pair{2, 5, 20, 1, 19}},
 		{}, {started: true, ns: 3, err: context.DeadlineExceeded},
 		{started: true, ns: 4, err: errors.New("bad response")},
 		{started: true, ns: 5, checked: true, mismatch: true, err: errors.New("wrong order")},
