@@ -1,0 +1,206 @@
+package velagraph
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ashione/VelaGraph/sdk/go/native"
+)
+
+const (
+	temporalRequestLimit  = 2 << 20
+	temporalResponseLimit = 8 << 20
+)
+
+// TemporalClient talks to one local temporal store over HTTP. It is safe for
+// concurrent use and shares no routing or consistency state with managed Client.
+type TemporalClient struct {
+	endpoint string
+	client   *http.Client
+}
+
+// NewTemporalClient accepts only http://127.0.0.1:port. Connections are pooled,
+// with no proxies, redirects or request retries. Supply a deadline on each context.
+func NewTemporalClient(endpoint string) (*TemporalClient, error) {
+	port, ok := strings.CutPrefix(endpoint, "http://127.0.0.1:")
+	n, err := strconv.ParseUint(port, 10, 16)
+	if !ok || err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+		return nil, errors.New("expected a temporal endpoint of the form http://127.0.0.1:port")
+	}
+	return &TemporalClient{endpoint: endpoint, client: &http.Client{
+		Transport: &http.Transport{
+			DisableCompression:     true,
+			MaxIdleConnsPerHost:    64,
+			IdleConnTimeout:        30 * time.Second,
+			MaxResponseHeaderBytes: 16 << 10,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
+}
+
+// CloseIdleConnections releases idle connections without interrupting active calls.
+func (c *TemporalClient) CloseIdleConnections() {
+	c.client.CloseIdleConnections()
+}
+
+// TemporalFilter compares one endpoint property by strict type and value.
+// native.Null() matches an explicit null, never a missing key.
+type TemporalFilter struct {
+	Key   string       `json:"key"`
+	Value native.Value `json:"value"`
+}
+
+// TemporalRead selects one local graph version and valid time in microseconds.
+// Depths are inclusive. Filtering applies to emitted vertices, not traversal.
+type TemporalRead struct {
+	RequestID uint64          `json:"request_id"`
+	Version   *uint64         `json:"version"` // nil selects the latest version once
+	ValidTime int64           `json:"valid_time"`
+	Starts    []uint64        `json:"starts"`
+	Direction string          `json:"direction"` // out, in or both
+	EdgeLabel *string         `json:"edge_label"`
+	MinHops   uint8           `json:"min_hops"`
+	MaxHops   uint8           `json:"max_hops"`
+	Keys      []string        `json:"keys"`
+	Filter    *TemporalFilter `json:"filter"`
+}
+
+// TemporalResult carries the execution time of this exact read in nanoseconds.
+type TemporalResult struct {
+	RequestID uint64             `json:"request_id"`
+	Version   uint64             `json:"version"`
+	ValidTime int64              `json:"valid_time"`
+	RustNS    int64              `json:"rust_ns"`
+	Rows      []TemporalNeighbor `json:"rows"`
+}
+
+// TemporalNeighbor preserves one walk occurrence. Values follow the requested
+// key order. A nil cell means missing; a non-nil Null is a stored value.
+type TemporalNeighbor struct {
+	StartIndex int             `json:"start_index"`
+	Depth      uint8           `json:"depth"`
+	ID         uint64          `json:"id"`
+	Values     []*native.Value `json:"values"`
+}
+
+// Commit submits one expected-version batch. Each mutation requires Valid.
+// After a transport error the write outcome may be unknown. Never blindly retry.
+func (c *TemporalClient) Commit(ctx context.Context, batch native.WriteBatch) (uint64, error) {
+	if len(batch.Metadata) != 0 {
+		return 0, errors.New("temporal commit does not accept metadata")
+	}
+	if batch.Mutations == nil {
+		batch.Mutations = []native.Mutation{}
+	}
+	var reply struct {
+		Version *uint64 `json:"version"`
+	}
+	if err := c.post(ctx, "/v1/temporal/commit", batch, &reply); err != nil {
+		return 0, err
+	}
+	if reply.Version == nil || *reply.Version == 0 || *reply.Version-1 != batch.ExpectedVersion {
+		return 0, errors.New("invalid temporal commit version")
+	}
+	return *reply.Version, nil
+}
+
+// Read submits one POST and returns only after decoding the entire result.
+// Application-level reference comparisons belong outside this call.
+func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResult, error) {
+	if q.Keys == nil {
+		q.Keys = []string{}
+	}
+	// Zero is meaningful for every scalar, including IDs and depth.
+	var reply struct {
+		RequestID *uint64 `json:"request_id"`
+		Version   *uint64 `json:"version"`
+		ValidTime *int64  `json:"valid_time"`
+		RustNS    *int64  `json:"rust_ns"`
+		Rows      []struct {
+			StartIndex *int            `json:"start_index"`
+			Depth      *uint8          `json:"depth"`
+			ID         *uint64         `json:"id"`
+			Values     []*native.Value `json:"values"`
+		} `json:"rows"`
+	}
+	if err := c.post(ctx, "/v1/temporal/read", q, &reply); err != nil {
+		return TemporalResult{}, err
+	}
+	if reply.RequestID == nil || *reply.RequestID != q.RequestID ||
+		reply.Version == nil || (q.Version != nil && *reply.Version != *q.Version) ||
+		reply.ValidTime == nil || *reply.ValidTime != q.ValidTime ||
+		reply.RustNS == nil || *reply.RustNS < 0 || reply.Rows == nil || len(reply.Rows) > 10_000 {
+		return TemporalResult{}, errors.New("incomplete or mismatched temporal read response")
+	}
+	rows := make([]TemporalNeighbor, len(reply.Rows))
+	for i, r := range reply.Rows {
+		if r.StartIndex == nil || *r.StartIndex < 0 || *r.StartIndex >= len(q.Starts) ||
+			r.Depth == nil || *r.Depth < q.MinHops || *r.Depth > q.MaxHops ||
+			r.ID == nil || r.Values == nil || len(r.Values) != len(q.Keys) {
+			return TemporalResult{}, fmt.Errorf("invalid temporal row %d", i)
+		}
+		rows[i] = TemporalNeighbor{StartIndex: *r.StartIndex, Depth: *r.Depth, ID: *r.ID, Values: r.Values}
+	}
+	// A deadline can also elapse during response decoding.
+	if err := ctx.Err(); err != nil {
+		return TemporalResult{}, err
+	}
+	return TemporalResult{RequestID: *reply.RequestID, Version: *reply.Version, ValidTime: *reply.ValidTime,
+		RustNS: *reply.RustNS, Rows: rows}, nil
+}
+
+func (c *TemporalClient) post(ctx context.Context, path string, input, output any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	if len(data) > temporalRequestLimit {
+		return errors.New("temporal request exceeds 2 MiB")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	// bytes.Reader normally enables transparent body replay on a stale connection.
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusGatewayTimeout || res.StatusCode == http.StatusRequestTimeout {
+		return fmt.Errorf("temporal %s: HTTP %d: %w", path, res.StatusCode, context.DeadlineExceeded)
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("temporal %s: HTTP %d", path, res.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, temporalResponseLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > temporalResponseLimit || !utf8.Valid(body) {
+		return errors.New("oversized or invalid temporal response")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(output); err != nil {
+		return fmt.Errorf("decode temporal response: %w", err)
+	}
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
+		return errors.New("trailing temporal response data")
+	}
+	return nil
+}

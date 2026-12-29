@@ -1,0 +1,259 @@
+// Command temporal-mixed drives a fresh temporal HTTP service through the Go SDK.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math/rand"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	vg "github.com/ashione/VelaGraph/sdk/go"
+	"github.com/ashione/VelaGraph/sdk/go/native"
+)
+
+type config struct {
+	Seed                                                   int64
+	Roots, Fanout, Selectivity, FilteredPct, HistoricalPct int
+	ReadRate, UpdateRate, Concurrency                      int
+	Duration, Warmup, Timeout                              time.Duration
+}
+
+func (c config) matches() int { return (c.Selectivity*c.Fanout + 50) / 100 }
+
+func (c config) valid() bool {
+	return c.Roots >= 1 && c.Roots <= 4096 && c.Fanout >= 1 && c.Fanout <= 512 && c.Roots*c.Fanout <= 250000 &&
+		c.Selectivity >= 0 && c.Selectivity <= 100 && c.FilteredPct >= 0 && c.FilteredPct <= 100 &&
+		c.HistoricalPct >= 0 && c.HistoricalPct <= 100 && c.ReadRate > 0 && c.ReadRate <= 100000 &&
+		c.UpdateRate >= 0 && c.UpdateRate <= 10000 && c.Concurrency > 0 && c.Concurrency <= 63 &&
+		c.Duration > 0 && c.Duration <= time.Hour && c.Warmup >= 0 && c.Warmup <= time.Hour &&
+		c.Timeout > 0 && c.Timeout <= time.Minute &&
+		arrivals(c.ReadRate, c.Warmup)+arrivals(c.UpdateRate, c.Warmup)+
+			arrivals(c.ReadRate, c.Duration)+arrivals(c.UpdateRate, c.Duration) <= 500000
+}
+
+type driver struct {
+	*graph
+	client            *vg.TemporalClient
+	committed, issued atomic.Uint64
+	// Only the single writer changes this flag. A failed commit may have landed.
+	uncertain bool
+}
+
+type observation struct {
+	started, checked, mismatch, ack, probe bool
+	filtered, historical                   bool
+	err                                    error
+	ns, lag, visible                       int64
+	pair                                   *pair
+}
+
+type pair struct {
+	RequestID, Version         uint64
+	GoNS, RustNS, DifferenceNS int64
+}
+
+func (d *driver) read(q vg.TemporalRead, due time.Time) observation {
+	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
+	defer cancel()
+	floor := d.committed.Load()
+	start := time.Now()
+	result, err := d.client.Read(ctx, q)
+	elapsed := time.Since(start).Nanoseconds()
+	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err,
+		filtered: q.Filter != nil, historical: q.ValidTime < effective}
+	if err == nil {
+		o.checked = true
+		o.err = d.verify(q, result, floor, d.issued.Load())
+		o.mismatch = o.err != nil
+		o.pair = &pair{q.RequestID, result.Version, elapsed, result.RustNS, elapsed - result.RustNS}
+	}
+	return o
+}
+
+func (d *driver) update(id uint64, due time.Time) observation {
+	if d.uncertain {
+		return observation{}
+	}
+	version := d.committed.Load()
+	epoch := version + 1 - d.base
+	root := int((epoch - 1) % uint64(d.Roots))
+	batch := native.WriteBatch{ExpectedVersion: version, Mutations: d.branch(root, 0, epoch)}
+	probe := vg.TemporalRead{RequestID: id, ValidTime: effective, Starts: []uint64{uint64(root + 1)},
+		Direction: "out", MinHops: 1, MaxHops: 1, Keys: []string{"rank", "epoch"}}
+	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
+	defer cancel()
+	d.issued.Store(version + 1)
+	start := time.Now()
+	next, err := d.client.Commit(ctx, batch)
+	elapsed := time.Since(start).Nanoseconds()
+	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err}
+	if err != nil {
+		d.uncertain = true
+		return o
+	}
+	d.committed.Store(next)
+	o.ack = true
+	o.probe = true
+	// One separate latest read checks both the rewired edge and updated value.
+	// No second writer can obscure this update before the observation.
+	result, err := d.client.Read(ctx, probe)
+	visible := time.Since(start).Nanoseconds()
+	o.err = err
+	if err == nil {
+		o.checked = true
+		o.err = d.verify(probe, result, next, next)
+		o.mismatch = o.err != nil
+		if o.err == nil {
+			o.visible = visible
+		}
+	}
+	return o
+}
+
+// The open-loop scheduler never blocks behind a busy worker. Every planned
+// arrival has a result slot, including those rejected by the bounded queue.
+func arrivals(rate int, duration time.Duration) int {
+	return int((int64(rate)*duration.Nanoseconds() + 1e9 - 1) / 1e9)
+}
+
+type job struct {
+	i     int
+	due   time.Time
+	query vg.TemporalRead
+}
+
+func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[string]any, bool) {
+	reads := make([]observation, arrivals(d.ReadRate, duration))
+	updates := make([]observation, arrivals(d.UpdateRate, duration))
+	random := rand.New(rand.NewSource(seed))
+	readJobs := make(chan job, d.Concurrency*2)
+	writeJobs := make(chan job, 2)
+	var wg sync.WaitGroup
+	var active, peak atomic.Int32
+	for w := 0; w < d.Concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range readJobs {
+				n := active.Add(1)
+				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+				}
+				reads[j.i] = d.read(j.query, j.due)
+				active.Add(-1)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := range writeJobs {
+			updates[j.i] = d.update(offset+uint64(len(reads)+j.i+1), j.due)
+		}
+	}()
+	start := time.Now()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(writeJobs)
+		for i := range updates {
+			due := start.Add(time.Duration(i) * time.Second / time.Duration(d.UpdateRate))
+			time.Sleep(time.Until(due))
+			select {
+			case writeJobs <- job{i: i, due: due}:
+			default:
+			}
+		}
+	}()
+	for i := range reads {
+		q := d.query(random, offset+uint64(i+1))
+		due := start.Add(time.Duration(i) * time.Second / time.Duration(d.ReadRate))
+		time.Sleep(time.Until(due))
+		select {
+		case readJobs <- job{i: i, due: due, query: q}:
+		default:
+		}
+	}
+	close(readJobs)
+	time.Sleep(time.Until(start.Add(duration)))
+	wg.Wait()
+	elapsed := time.Since(start)
+	r := summarize(reads, duration, elapsed, true)
+	u := summarize(updates, duration, elapsed, false)
+	failed := r.Failed + u.Failed
+	offered := len(reads) + len(updates)
+	return map[string]any{
+		"elapsed_s": elapsed.Seconds(), "offered": offered, "failed": failed,
+		"offered_per_s":  float64(offered) / duration.Seconds(),
+		"achieved_per_s": float64(offered-failed) / elapsed.Seconds(),
+		"failure_rate":   float64(failed) / float64(offered),
+		"reads":          r, "updates": u, "peak_read_workers": peak.Load(),
+	}, failed == 0
+}
+
+func run() error {
+	var c config
+	endpoint := flag.String("endpoint", "", "fresh loopback temporal service")
+	flag.Int64Var(&c.Seed, "seed", 364, "synthetic graph and workload seed")
+	flag.IntVar(&c.Roots, "roots", 32, "independent stars")
+	flag.IntVar(&c.Fanout, "fanout", 16, "outgoing edges per star (1..512)")
+	flag.IntVar(&c.Selectivity, "selectivity", 25, "matching percentage, rounded to nearest leaf")
+	flag.IntVar(&c.FilteredPct, "filtered-pct", 80, "percentage of reads using the property filter")
+	flag.IntVar(&c.HistoricalPct, "historical-pct", 20, "percentage of reads at valid time 9 instead of 10")
+	flag.IntVar(&c.ReadRate, "read-rate", 500, "offered reads/s")
+	flag.IntVar(&c.UpdateRate, "update-rate", 20, "offered commits/s")
+	flag.IntVar(&c.Concurrency, "concurrency", 4, "reader workers (1..63), plus one writer")
+	flag.DurationVar(&c.Warmup, "warmup", time.Second, "separate mixed warm-up")
+	flag.DurationVar(&c.Duration, "duration", 5*time.Second, "measurement window")
+	flag.DurationVar(&c.Timeout, "timeout", 2*time.Second, "deadline per read or update including visibility")
+	flag.Parse()
+	if !c.valid() || flag.NArg() != 0 {
+		return errors.New("invalid parameters or over 500000 arrivals")
+	}
+	client, err := vg.NewTemporalClient(*endpoint)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	d := driver{graph: fixture(c), client: client}
+	start := time.Now()
+	if err = d.ingest(client); err != nil {
+		return fmt.Errorf("ingestion: %w", err)
+	}
+	ingest := time.Since(start)
+	d.committed.Store(d.base)
+	d.issued.Store(d.base)
+	report := map[string]any{
+		"config": c, "logical_cpus": runtime.NumCPU(), "go_version": runtime.Version(),
+		"initial_vertices": c.Roots * (c.Fanout + 1), "initial_edges": c.Roots * c.Fanout,
+		"matching_per_root": c.matches(), "base_version": d.base, "ingest_s": ingest.Seconds(),
+	}
+	warmOK := true
+	if c.Warmup > 0 {
+		report["warmup"], warmOK = d.phase(c.Warmup, c.Seed+1, 0)
+	}
+	report["measurement_start_version"] = d.committed.Load()
+	result, ok := d.phase(c.Duration, c.Seed+2, 1000000)
+	report["measurement"] = result
+	report["last_ack_version"] = d.committed.Load()
+	if err = json.NewEncoder(os.Stdout).Encode(report); err != nil {
+		return err
+	}
+	if !ok || !warmOK {
+		return errors.New("workload contained failed or unserved arrivals")
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

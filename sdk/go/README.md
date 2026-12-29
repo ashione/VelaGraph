@@ -154,3 +154,33 @@ Maintainers keep `native/velagraph.h` identical to the canonical repository
 `include/velagraph.h`. Native CI verifies the copies and runs a separate consumer
 through both an isolated module proxy and an offline vendor tree, supplying only
 the native library directory.
+
+## Standalone temporal HTTP example
+
+`NewTemporalClient(endpoint)` targets the [local temporal example](../../docs/benchmarks/temporal-mixed.md)
+on 127.0.0.1. Use the endpoint printed at startup, reuse the client across
+calls and close idle connections at the end. Set a deadline on each context.
+`Commit(ctx, native.WriteBatch)` requires the current local ExpectedVersion
+and Valid on every mutation. There is no metadata, retry or outcome recovery.
+The `native` package supplies pure Go wire types without requiring cgo.
+
+```go
+client, err := velagraph.NewTemporalClient(endpoint)
+if err != nil { return err }
+defer client.CloseIdleConnections()
+label := "link"
+result, err := client.Read(ctx, velagraph.TemporalRead{
+    RequestID: 1, ValidTime: 10, Starts: []uint64{1},
+    Direction: "out", EdgeLabel: &label, MinHops: 1, MaxHops: 2,
+    Keys: []string{"rank", "epoch"},
+    Filter: &velagraph.TemporalFilter{Key: "keep", Value: native.Boolean(true)},
+})
+if err != nil { return err }
+fmt.Println(result.Version, result.RustNS, result.Rows)
+```
+
+A nil Version resolves the head once. Pass a pointer to a local version for
+a historical read. Each call returns the full bounded result in
+[walk order](../../docs/TEMPORAL_WALKS.md). Missing cells are nil. A stored
+null has a non-nil pointer to native.Null(). The managed gRPC Client and
+its certified version selectors retain their separate contract.

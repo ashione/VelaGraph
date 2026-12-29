@@ -1,0 +1,301 @@
+//! Loopback-only public HTTP example for the standalone temporal store.
+//! One fresh database per run. No managed listener or Raft protocol changes.
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{header, StatusCode},
+    routing::post,
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
+use tokio::sync::Semaphore;
+use velagraph::{
+    temporal_reference::{Interval, Key},
+    temporal_store::{
+        BoundedWalk, NeighborRow, NeighborhoodQuery, TemporalMutation, TemporalStore,
+        TemporalStoreError,
+    },
+    Edge, Error, ExecutionControl, TraversalDirection, Value, Vertex, GREMLIN_DEADLINE,
+};
+
+type Reply = Result<([(header::HeaderName, &'static str); 1], Vec<u8>), StatusCode>;
+
+#[derive(Clone)]
+struct Service {
+    db: Arc<TemporalStore>,
+    workers: Arc<Semaphore>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Valid {
+    from: i64,
+    to: Option<i64>,
+}
+impl From<Valid> for Interval {
+    fn from(v: Valid) -> Self {
+        Self {
+            from: v.from,
+            to: v.to,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Mutation {
+    PutVertex { valid: Valid, vertex: Vertex },
+    PutEdge { valid: Valid, edge: Edge },
+    DeleteVertex { valid: Valid, id: u64 },
+    DeleteEdge { valid: Valid, id: u64 },
+}
+
+impl From<Mutation> for TemporalMutation {
+    fn from(m: Mutation) -> Self {
+        match m {
+            Mutation::PutVertex { valid, vertex } => Self::Vertex {
+                valid: valid.into(),
+                vertex,
+            },
+            Mutation::PutEdge { valid, edge } => Self::Edge {
+                valid: valid.into(),
+                edge,
+            },
+            Mutation::DeleteVertex { valid, id } => Self::Absent {
+                valid: valid.into(),
+                key: Key::Vertex(id),
+            },
+            Mutation::DeleteEdge { valid, id } => Self::Absent {
+                valid: valid.into(),
+                key: Key::Edge(id),
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    expected_version: u64,
+    mutations: Vec<Mutation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    key: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    request_id: u64,
+    version: Option<u64>,
+    valid_time: i64,
+    starts: Vec<u64>,
+    direction: String,
+    edge_label: Option<String>,
+    min_hops: u8,
+    max_hops: u8,
+    keys: Vec<String>,
+    filter: Option<Filter>,
+}
+
+#[derive(Serialize)]
+struct ReadResult {
+    request_id: u64,
+    version: u64,
+    valid_time: i64,
+    rust_ns: u64,
+    rows: Vec<NeighborRow>,
+}
+
+// Stop serialization at the wire cap, even for heavily escaped strings.
+struct Body(Vec<u8>);
+impl Write for Body {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > 8 * 1024 * 1024 - self.0.len() {
+            return Err(io::Error::other("response limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn reply(result: impl Serialize) -> Reply {
+    let mut body = Body(Vec::new());
+    serde_json::to_writer(&mut body, &result).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body.0))
+}
+
+fn status(e: TemporalStoreError) -> StatusCode {
+    match e {
+        TemporalStoreError::Graph(Error::TransactionConflict) => StatusCode::CONFLICT,
+        TemporalStoreError::Graph(Error::ExecutionDeadlineExceeded) => StatusCode::GATEWAY_TIMEOUT,
+        TemporalStoreError::Storage(_)
+        | TemporalStoreError::Corrupt
+        | TemporalStoreError::IncompatibleStore
+        | TemporalStoreError::Node(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    }
+}
+
+fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
+    let batch: Batch = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mutations: Vec<_> = batch.mutations.into_iter().map(Into::into).collect();
+    let version = db
+        .commit_with_control(batch.expected_version, &mutations, control)
+        .map_err(status)?;
+    reply(serde_json::json!({"version": version}))
+}
+
+fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
+    let req: Read = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let direction = match req.direction.as_str() {
+        "out" => TraversalDirection::Out,
+        "in" => TraversalDirection::In,
+        "both" => TraversalDirection::Both,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let keys: Vec<_> = req.keys.iter().map(String::as_str).collect();
+    let query = NeighborhoodQuery {
+        walk: BoundedWalk {
+            starts: &req.starts,
+            direction,
+            edge_label: req.edge_label.as_deref(),
+            min_hops: req.min_hops,
+            max_hops: req.max_hops,
+        },
+        keys: &keys,
+        filter: req.filter.as_ref().map(|f| (f.key.as_str(), &f.value)),
+    };
+    // Exactly one snapshot and one complete traversal. No serialization in this interval.
+    let start = Instant::now();
+    let view = db.view(req.version, req.valid_time).map_err(status)?;
+    let rows = view
+        .neighborhood(query, control, Default::default())
+        .map_err(|e| match e {
+            Error::ExecutionDeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+            Error::TemporalStore(e) => status(*e),
+            Error::RocksDb(_) | Error::CorruptData(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        })?;
+    let rust_ns = start.elapsed().as_nanos() as u64;
+    reply(ReadResult {
+        request_id: req.request_id,
+        version: view.version(),
+        valid_time: view.valid_time(),
+        rust_ns,
+        rows,
+    })
+}
+
+async fn execute(
+    service: Service,
+    body: Bytes,
+    op: fn(&TemporalStore, &[u8], &ExecutionControl) -> Reply,
+) -> Reply {
+    let permit = service
+        .workers
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let control = ExecutionControl::new(Default::default(), GREMLIN_DEADLINE)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        op(&service.db, &body, &control)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> anyhow::Result<()> {
+    let dir = PathBuf::from(
+        std::env::args_os()
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("expected a new database path"))?,
+    );
+    std::fs::create_dir(&dir)?;
+    let service = Service {
+        db: Arc::new(TemporalStore::open(dir)?),
+        workers: Arc::new(Semaphore::new(64)),
+    };
+    let app = Router::new()
+        .route(
+            "/v1/temporal/read",
+            post(|State(s), b: Bytes| execute(s, b, read)),
+        )
+        .route(
+            "/v1/temporal/commit",
+            post(|State(s), b: Bytes| execute(s, b, commit)),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    println!("http://{}", listener.local_addr()?);
+    io::stdout().flush()?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wire_pairs_timing_and_identity_with_exact_snapshot_and_missing_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TemporalStore::open(dir.path()).unwrap();
+        let control = ExecutionControl::new(Default::default(), GREMLIN_DEADLINE).unwrap();
+        let data = json!({"expected_version":0,"mutations":[
+            {"op":"put_vertex","valid":{"from":1},"vertex":{"id":7,"labels":[],"properties":{"k":"Null"}}}
+        ]}).to_string();
+        assert_eq!(
+            commit(&db, data.as_bytes(), &control).unwrap().1,
+            br#"{"version":1}"#
+        );
+        assert_eq!(
+            commit(&db, data.as_bytes(), &control).unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        let delete = json!({"expected_version":1,"mutations":[
+            {"op":"delete_vertex","id":7,"valid":{"from":2}}
+        ]})
+        .to_string();
+        commit(&db, delete.as_bytes(), &control).unwrap();
+        let mut request = json!({"request_id":98,"version":1,"valid_time":2,"starts":[7],
+            "direction":"in","min_hops":0,"max_hops":0,"keys":["k","absent"]});
+        let execute = |q: &serde_json::Value| {
+            let (_, wire) = read(&db, q.to_string().as_bytes(), &control).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&wire).unwrap()
+        };
+        let result = execute(&request);
+        assert_eq!(result["request_id"], 98);
+        assert_eq!(result["version"], 1);
+        assert_eq!(result["valid_time"], 2);
+        assert!(result["rust_ns"].is_u64());
+        assert_eq!(
+            result["rows"],
+            json!([{"id":7,"depth":0,"start_index":0,"values":["Null",null]}])
+        );
+        request["version"] = json!(null);
+        assert_eq!(execute(&request)["rows"], json!([]));
+        request["version"] = json!(3);
+        assert_eq!(
+            read(&db, request.to_string().as_bytes(), &control).unwrap_err(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+}

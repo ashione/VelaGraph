@@ -21,6 +21,8 @@ Local temporal [vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md)
 supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
 [Bounded temporal walks](TEMPORAL_WALKS.md) add local multi-start paths
 over one V/T using indexed traversal and filtered neighborhood pages.
+The [mixed temporal benchmark](benchmarks/temporal-mixed.md) uses the Go SDK
+and a separate loopback HTTP example to measure reads during ingestion.
 Managed reads and traversal queries retain their existing contracts.
 
 
