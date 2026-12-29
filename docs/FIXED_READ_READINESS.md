@@ -103,7 +103,39 @@ any supplied leadership generation, and have applied at least the requested
 version. Missing, expired and older-peer observations yield `Unknown`.
 Unactivated participants and participants with visibility disabled or behind
 the requested version cannot be selected. Discard a sample on poll failure.
-The caller controls polling and backoff; the client performs one request.
+The caller controls polling and backoff. Each `observe_read_visibility`
+call makes at most one request.
+
+### Example caller backoff for one participant
+
+Each `Client::observe_participant` poll sends at most one local probe
+and at most one additional `Visibility` request. Validation or admission
+can fail before dispatch. For repeated samples, keep one poll in flight
+per configured endpoint, identity, known generation and target version.
+This example polls on demand, with no service timer.
+Measure the delay from completion. After a candidate, wait one second.
+For a non-candidate sample or an `Unavailable` error, wait 1, 2, 4, then
+8 seconds. Stay at 8 seconds for further failures.
+A fresh qualifying sample resets the delay to one second. All other
+errors stop this example schedule. Recheck the original sample lifetime
+at selection time. A skipped poll supplies no new evidence. Never extend
+the lifetime of an old sample to cover the waiting period.
+
+The regression advances only this example caller's schedule. It keeps RPC
+deadlines and sample expiry on real time. A dedicated proxy counts the
+actual requests, including those whose replies it holds. The initial V4
+observation and seven scheduled polls send eight local probes and seven
+`Visibility` calls. The caller skips 24 early attempts without sending
+a request. Even after a fresh V5 sample qualifies, a new gateway open
+still requires shard 8's snapshot.
+This policy does not limit other clients or affect the separate
+minimum-version query loop.
+
+```sh
+cargo test --locked -p replicated-graph --test public_service_process \
+  restore_admission::expiry::backoff::operator_polling_backs_off_without_capturing_rows \
+  -- --exact --nocapture
+```
 
 ### Exercise expiry and missing capture separately
 
