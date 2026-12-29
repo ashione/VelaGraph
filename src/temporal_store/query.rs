@@ -125,6 +125,7 @@ struct Backend<'a, 'db> {
     rows: Cell<usize>,
     bytes: Cell<usize>,
     memo: Rc<RecordMemo>,
+    cache_fills_left: Cell<usize>,
     // Separate from adjacency iteration, whose visitor resolves records.
     record_cursor: RefCell<Option<rocksdb::DBRawIterator<'a>>>,
     // True only after observing the first key beyond the previous identity.
@@ -152,6 +153,7 @@ impl<'a, 'db> Backend<'a, 'db> {
             rows: Cell::new(0),
             bytes: Cell::new(0),
             memo,
+            cache_fills_left: Cell::new(usize::MAX),
             record_cursor: RefCell::new(None),
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
@@ -250,7 +252,10 @@ impl<'a, 'db> Backend<'a, 'db> {
                 }
             }
         }
-        let mut builder = self.view.revision_cache.builder();
+        let mut builder = self.cache_fills_left.get().checked_sub(1).and_then(|left| {
+            self.cache_fills_left.set(left);
+            self.view.revision_cache.builder()
+        });
         let start = revision_key_bytes(identity, self.view.version, 0);
         let prefix = &start[..IDENTITY_PREFIX_LEN];
         let view: &'a TemporalStoreView<'db> = self.view;
@@ -323,6 +328,22 @@ impl<'a, 'db> Backend<'a, 'db> {
         Ok(None)
     }
 
+    fn vertex_present(&self, id: u64, budget: &Budget) -> crate::Result<bool> {
+        self.check()?;
+        if let Some(present) = self.memo.vertices.borrow_mut().presence(id, budget) {
+            #[cfg(feature = "query-profiling")]
+            crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
+            return Ok(present);
+        }
+        let vertex = self.load_vertex(id, budget)?;
+        let present = vertex.is_some();
+        self.memo
+            .vertices
+            .borrow_mut()
+            .retain_owned(id, vertex, budget);
+        Ok(present)
+    }
+
     // Both traversals and property projection validate the same revision.
     fn load_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
         let Some(vertex) = self.record(Key::Vertex(id), budget, codec::decode_vertex_accounted)?
@@ -339,11 +360,10 @@ impl<'a, 'db> Backend<'a, 'db> {
 impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
     fn get_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
         self.check()?;
-        let cached = self.memo.vertices.borrow_mut().take(id);
+        let cached = self.memo.vertices.borrow_mut().get(id, budget);
         if let Some(vertex) = cached {
             #[cfg(feature = "query-profiling")]
             crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
-            self.memo.vertices.borrow_mut().retain(id, &vertex, budget);
             return Ok(vertex);
         }
         let vertex = self.load_vertex(id, budget)?;
@@ -352,11 +372,10 @@ impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
     }
     fn get_edge(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Edge>>> {
         self.check()?;
-        let cached = self.memo.edges.borrow_mut().take(id);
+        let cached = self.memo.edges.borrow_mut().get(id, budget);
         if let Some(edge) = cached {
             #[cfg(feature = "query-profiling")]
             crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
-            self.memo.edges.borrow_mut().retain(id, &edge, budget);
             return Ok(edge);
         }
         let Some(edge) = self.record(Key::Edge(id), budget, codec::decode_edge_accounted)? else {
@@ -367,9 +386,7 @@ impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
             return Err(error(TemporalStoreError::Corrupt));
         }
         validate_edge(&edge)?;
-        if self.get_vertex(edge.from, budget)?.is_none()
-            || self.get_vertex(edge.to, budget)?.is_none()
-        {
+        if !self.vertex_present(edge.from, budget)? || !self.vertex_present(edge.to, budget)? {
             self.memo.edges.borrow_mut().retain(id, &None, budget);
             return Ok(None);
         }
@@ -812,6 +829,7 @@ mod tests {
             rows: Cell::new(0),
             bytes: Cell::new(0),
             memo: Default::default(),
+            cache_fills_left: Cell::new(usize::MAX),
             record_cursor: RefCell::new(None),
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
@@ -833,6 +851,7 @@ mod tests {
             rows: Cell::new(0),
             bytes: Cell::new(0),
             memo: Default::default(),
+            cache_fills_left: Cell::new(usize::MAX),
             record_cursor: RefCell::new(None),
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
@@ -886,6 +905,7 @@ mod tests {
             rows: Cell::new(0),
             bytes: Cell::new(0),
             memo: Default::default(),
+            cache_fills_left: Cell::new(usize::MAX),
             record_cursor: RefCell::new(None),
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
@@ -1158,6 +1178,7 @@ mod adjacency_limits {
             rows: Cell::new(MAX_READ_REVISIONS),
             bytes: Cell::new(0),
             memo: Default::default(),
+            cache_fills_left: Cell::new(usize::MAX),
             record_cursor: RefCell::new(None),
             record_lookahead: Cell::new(false),
             adjacency_cursor: RefCell::new(None),
@@ -1273,6 +1294,7 @@ mod adjacency_atomicity {
                 rows: Cell::new(0),
                 bytes: Cell::new(0),
                 memo: Default::default(),
+                cache_fills_left: Cell::new(usize::MAX),
                 record_cursor: RefCell::new(None),
                 record_lookahead: Cell::new(false),
                 adjacency_cursor: RefCell::new(None),

@@ -40,7 +40,7 @@ func (c config) valid() bool {
 
 type driver struct {
 	*graph
-	client            *vg.TemporalClient
+	client, writer    *vg.TemporalClient
 	committed, issued atomic.Uint64
 	// Only the single writer changes this flag. A failed commit may have landed.
 	uncertain bool
@@ -98,7 +98,7 @@ func (d *driver) update(id uint64, due time.Time) observation {
 	defer cancel()
 	d.issued.Store(version + 1)
 	start := time.Now()
-	next, timing, err := d.client.CommitWithTiming(ctx, batch)
+	next, timing, err := d.writer.CommitWithTiming(ctx, batch)
 	ack := time.Now()
 	elapsed := ack.Sub(start).Nanoseconds()
 	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err}
@@ -112,7 +112,7 @@ func (d *driver) update(id uint64, due time.Time) observation {
 	// One separate latest read checks both the rewired edge and updated value.
 	// No second writer can obscure this update before the observation.
 	probing := time.Now()
-	result, err := d.client.Read(ctx, probe)
+	result, err := d.writer.Read(ctx, probe)
 	end := time.Now()
 	visible := end.Sub(start).Nanoseconds()
 	o.write = &writeSpan{Version: next, CommitRustNS: int64(timing.RustCommit), CommitDispatchNS: int64(timing.Dispatch),
@@ -219,9 +219,17 @@ func run() error {
 		return err
 	}
 	defer client.CloseIdleConnections()
-	d := driver{graph: fixture(c), client: client}
+	// Keep the serial commit/probe pair on its own reusable transport.
+	// Read bursts cannot take its idle connection. The writer still waits
+	// for verification before consuming the next scheduled update.
+	writer, err := vg.NewTemporalClient(*endpoint)
+	if err != nil {
+		return err
+	}
+	defer writer.CloseIdleConnections()
+	d := driver{graph: fixture(c), client: client, writer: writer}
 	start := time.Now()
-	if err = d.ingest(client); err != nil {
+	if err = d.ingest(writer); err != nil {
 		return fmt.Errorf("ingestion: %w", err)
 	}
 	ingest := time.Since(start)

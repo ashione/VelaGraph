@@ -240,8 +240,11 @@ deadline; misses retain the cumulative actual revision/byte read limits.
 
 Each memo admits at most 512 entries and 512 KiB of logical charges, for at most
 1,024 entries / 1 MiB total. Every slot costs 128 bytes plus the full original
-decoded-record charge. Returned copies are independently charged. A hit moves
-the cached record to the caller and only best-effort retains a new copy.
+decoded-record charge. Returned copies are independently charged. A hit
+clones in place when the caller's copy fits, or moves the cached record
+to the caller when it does not. Endpoint existence checks can reuse the
+validated presence bit and move a newly loaded record directly into the
+memo. They apply the same admission and eviction checks as a payload read.
 The same query budget reclaims optional memo entries before rejecting required
 allocations; no query retry, limit increase or partial success is introduced.
 Reservations are released on eviction or execution drop. These are logical

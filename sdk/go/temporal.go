@@ -220,15 +220,16 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("temporal %s: HTTP %d", path, res.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, temporalResponseLimit+1))
+	body, err := readTemporalBody(res.Body)
 	if err != nil {
 		return err
 	}
 	received := time.Now()
-	if len(body) > temporalResponseLimit || !utf8.Valid(body) {
+	defer releaseTemporalBody(body)
+	if body.Len() > temporalResponseLimit || !utf8.Valid(body.Bytes()) {
 		return errors.New("oversized or invalid temporal response")
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(output); err != nil {
 		return fmt.Errorf("decode temporal response: %w", err)

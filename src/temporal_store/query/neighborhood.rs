@@ -55,6 +55,11 @@ impl TemporalStoreView<'_> {
         }
         let budget = Budget::new(limits.max_live_bytes);
         let backend = Backend::controlled(self, &budget, control, limits);
+        // A wide neighborhood can replace the shared 512-slot prefix cache
+        // many times over. Bound fill attempts per scan, consulting existing
+        // blocks for every identity. All other misses still go through the
+        // same snapshot cursor, validation and work accounting.
+        backend.cache_fills_left.set(16);
         let mut rows = AccountedVec::new(&budget);
         let mut retained = budget.reserve(0)?;
         query.walk.visit(

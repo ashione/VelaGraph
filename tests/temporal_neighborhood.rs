@@ -351,3 +351,53 @@ fn invalid_shapes_leases_and_cancellation_fail_before_first_page() {
         Err(Error::ExecutionCancelled)
     ));
 }
+
+#[test]
+fn wide_neighborhood_preserves_snapshot_and_work_limit_across_cache_fills() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TemporalStore::open(dir.path()).unwrap();
+    let mut changes = vec![vertex(1, "root", None)];
+    for id in 2..=65 {
+        changes.push(vertex(id, "leaf", Some(Value::Boolean(id % 2 == 0))));
+        changes.push(edge(id, 1, id));
+    }
+    store.commit(&changes).unwrap();
+    let view = store.view(None, 10).unwrap();
+    let query = NeighborhoodQuery {
+        filter: Some(("flag", &Value::Boolean(true))),
+        keys: &["name"],
+        ..one_hop()
+    };
+    // Root revision plus one adjacency candidate, edge revision and target
+    // revision per leaf, including every filtered-out leaf.
+    let exact = QueryBatchLimits {
+        max_work_operations: 1 + 64 * 3,
+        ..Default::default()
+    };
+    let short = QueryBatchLimits {
+        max_work_operations: exact.max_work_operations - 1,
+        ..exact
+    };
+    for round in 0..3 {
+        let rows = view.neighborhood(query, &control(), exact).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            (2..=65).step_by(2).collect::<Vec<_>>()
+        );
+        assert!(rows
+            .iter()
+            .all(|r| r.values == [Some(Value::Text("leaf".into()))]));
+        assert!(view.neighborhood(query, &control(), short).is_err());
+        if round == 0 {
+            store
+                .commit(&[vertex(64, "changed", Some(Value::Boolean(false)))])
+                .unwrap();
+        }
+    }
+    let latest = store.view(None, 10).unwrap();
+    let rows = latest
+        .neighborhood(query, &control(), Default::default())
+        .unwrap();
+    assert_eq!(rows.len(), 31);
+    assert!(!rows.iter().any(|r| r.id == 64));
+}
