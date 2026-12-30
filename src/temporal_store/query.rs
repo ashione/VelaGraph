@@ -435,6 +435,11 @@ impl<'a, 'db> Backend<'a, 'db> {
     }
 }
 impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
+    fn ordered_adjacency(&self) -> bool {
+        // Each directional RocksDB prefix ends in a big-endian edge ID.
+        // Filtering by visibility or label preserves that ordering.
+        true
+    }
     fn get_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
         Ok(self
             .query_vertex(id, budget)?

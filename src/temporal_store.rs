@@ -210,21 +210,32 @@ impl TemporalStore {
 
         let mark = P::start();
         check()?;
-        let head = decode_version(self.db.get(HEAD_KEY)?.as_deref())?;
+        let head = decode_version(self.db.get_pinned(HEAD_KEY)?.as_deref())?;
         if expected.is_some_and(|v| v != head) {
             return Err(TemporalStoreError::Graph(crate::Error::TransactionConflict));
         }
         let version = head.checked_add(1).ok_or(TemporalStoreError::Limit)?;
-        let mut batch = WriteBatch::default();
+        // The encoded payload is already bounded by MAX_BATCH_BYTES. Allow
+        // for the batch header, tags and length prefixes. Adjacency puts
+        // are conditional and can still grow this hint without a second read.
+        let reserve = 12
+            + HEAD_KEY.len()
+            + 8
+            + 3
+            + encoded
+                .iter()
+                .map(|v| REVISION_KEY_LEN + v.len() + 7)
+                .sum::<usize>();
+        let mut batch = WriteBatch::with_capacity_bytes(reserve);
         for (i, (mutation, value)) in mutations.iter().zip(&encoded).enumerate() {
             check()?;
-            batch.put(revision_key(mutation.key(), version, i as u32), value);
+            batch.put(revision_key_bytes(mutation.key(), version, i as u32), value);
             if let TemporalMutation::Edge { edge, .. } = mutation {
                 for (incoming, vertex) in [(false, edge.from), (true, edge.to)] {
                     let key = adjacency_key(vertex, incoming, edge.id);
                     // Earliest system version is immutable. Candidates survive all
                     // corrections/deletions; canonical resolution decides visibility.
-                    if self.db.get(&key)?.is_none() {
+                    if self.db.get_pinned(&key)?.is_none() {
                         batch.put(key, version.to_be_bytes());
                     }
                 }
@@ -246,10 +257,12 @@ impl TemporalStore {
         profile.after_sync(self);
 
         let mark = P::start();
+        // The writer guard remains held through both publications.
+        let committed_sequence = self.db.latest_sequence_number();
         if let Some(index) = &self.interval_index {
             index.committed(
                 base_sequence,
-                self.db.latest_sequence_number(),
+                committed_sequence,
                 version,
                 mutations,
                 &encoded,
@@ -259,13 +272,8 @@ impl TemporalStore {
         profile.end(Stage::Index, mark);
 
         let mark = P::start();
-        self.revision_cache.committed(
-            head,
-            version,
-            base_sequence,
-            self.db.latest_sequence_number(),
-            mutations,
-        );
+        self.revision_cache
+            .committed(head, version, base_sequence, committed_sequence, mutations);
         profile.end(Stage::Cache, mark);
         Ok(version)
     }
@@ -566,7 +574,7 @@ fn encode_assertion(valid: Interval, payload: Option<&[u8]>) -> Result<Vec<u8>> 
     if valid.to.is_some_and(|to| to <= valid.from) {
         return Err(TemporalStoreError::InvalidInterval);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(19 + payload.map_or(0, <[u8]>::len));
     bytes.push(1);
     bytes.push(u8::from(valid.to.is_some()));
     bytes.extend_from_slice(&valid.from.to_be_bytes());
