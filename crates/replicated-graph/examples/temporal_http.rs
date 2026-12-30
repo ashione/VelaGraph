@@ -361,6 +361,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cpu_headers_distinguish_zero_from_missing_and_regressing_clocks() {
+        let mut headers = HeaderMap::new();
+        for (start, end) in [(None, Some(9)), (Some(9), None), (Some(9), Some(8))] {
+            cpu_header(&mut headers, 5, start, end);
+            assert!(!headers.contains_key("x-velagraph-cpu-ns"));
+        }
+        cpu_header(&mut headers, 5, Some(9), Some(9));
+        assert_eq!(headers["x-velagraph-cpu-ns"], "5,0");
+        cpu_header(&mut headers, 7, Some(9), Some(20));
+        assert_eq!(headers["x-velagraph-cpu-ns"], "7,11");
+
+        let mut t = CommitTiming::default();
+        commit_header(&mut headers, 7, t);
+        assert_eq!(
+            headers["x-velagraph-commit-stages-ns"],
+            "7,0,0,0,0,0,0,-1,-1,-1,-1,-1,-1,-1,0"
+        );
+        t.cpu_ns = Some([0, 1, 2, 3, 4, 5]);
+        commit_header(&mut headers, 7, t);
+        assert_eq!(
+            headers["x-velagraph-commit-stages-ns"],
+            "7,0,0,0,0,0,0,0,1,2,3,4,5,-1,0"
+        );
+    }
+
+    #[test]
     fn rocks_header_matches_token_and_preserves_raw_counter_order() {
         let mut headers = HeaderMap::new();
         let mut t = CommitTiming::default();

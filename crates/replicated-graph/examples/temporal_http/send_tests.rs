@@ -210,12 +210,16 @@ async fn loopback_reports_only_the_preceding_success_on_the_same_connection() {
     assert_eq!(stages.len(), 15);
     assert_eq!(stages[0], 1);
     assert!(stages[13] >= 0 && stages[14] <= stages[5]);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        assert_eq!(numbers(&first, "x-velagraph-cpu-ns")[0], 1);
-        assert_eq!(numbers(&separate, "x-velagraph-cpu-ns")[0], 2);
-        assert!(stages[7..13].iter().all(|&ns| ns >= 0));
+    // The handler and the six stages have independent clock samples.
+    // A failed stage invalidates the entire CPU array, never just one field.
+    for (headers, id) in [(&first, 1), (&separate, 2)] {
+        if headers.contains_key("x-velagraph-cpu-ns") {
+            let cpu = numbers(headers, "x-velagraph-cpu-ns");
+            assert_eq!(cpu.len(), 2);
+            assert_eq!(cpu[0], id);
+        }
     }
+    assert!(stages[7..13] == [-1; 6] || stages[7..13].iter().all(|&ns| ns >= 0));
     assert!(!separate.contains_key("x-velagraph-commit-stages-ns"));
     assert!(!first.contains_key(PREVIOUS));
     assert!(!separate.contains_key(PREVIOUS));

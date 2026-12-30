@@ -144,7 +144,7 @@ func (c *TemporalClient) commit(ctx context.Context, batch native.WriteBatch, ti
 	return *reply.Version, nil
 }
 
-// Read submits one POST and returns only after decoding the entire result.
+// Read makes at most one POST. A successful call decodes the entire result.
 // Application-level reference comparisons belong outside this call.
 func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResult, error) {
 	if q.Keys == nil {

@@ -185,6 +185,21 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn inject_cpu_samples(commits: usize) {
+        CPU_SAMPLES.with(|samples| {
+            let mut samples = samples.borrow_mut();
+            assert!(samples.is_empty());
+            // Six stages per commit, each with a start and an end.
+            samples.extend((0..12 * commits).map(|i| {
+                Ok(rustix::time::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: i.try_into().unwrap(),
+                })
+            }));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn missing_cpu_after_sync_preserves_ack_publication_and_next_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -195,11 +210,9 @@ mod tests {
         }];
         // One failed clock read immediately after write_opt, with known-good
         // samples on either side and throughout the following commit.
+        inject_cpu_samples(2);
         CPU_SAMPLES.with(|samples| {
-            let mut samples = samples.borrow_mut();
-            samples
-                .extend((0..24).map(|tv_nsec| Ok(rustix::time::Timespec { tv_sec: 0, tv_nsec })));
-            samples[2 * Stage::Write as usize + 1] = Err(rustix::io::Errno::PERM);
+            samples.borrow_mut()[2 * Stage::Write as usize + 1] = Err(rustix::io::Errno::PERM);
         });
         let (v, first) = store
             .commit_profiled_with_control(0, &changes, &control())
@@ -249,6 +262,10 @@ mod tests {
             vertex: Vertex::new(42),
         }];
         let control = control();
+        // A later live clock read cannot establish whether all samples in
+        // this particular commit succeeded.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        inject_cpu_samples(1);
         let start = Instant::now();
         let (version, t) = store
             .commit_profiled_with_control(0, &changes, &control)
@@ -257,7 +274,10 @@ mod tests {
         assert_eq!(version, 1);
         assert!(u128::from(t.wall_ns.iter().sum::<u64>()) <= outer);
         assert!(t.index_lock_ns <= t.wall_ns[Stage::Index as usize]);
-        assert_eq!(t.cpu_ns.is_some(), thread_cpu_ns().is_some());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(t.cpu_ns, Some([1; 6]));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert_eq!(t.cpu_ns, None);
         let after = sample(stats);
         assert_eq!(t.wal_sync_ns, single_sync_ns(before, after));
         assert_eq!(after.0, before.0 + 1);

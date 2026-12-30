@@ -153,6 +153,17 @@ class RocksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing RocksDB counters"):
             validate(data, profile=True, rocks=True)
 
+    def test_missing_clock_never_qualifies_as_a_profile(self):
+        for field, error in (("RustCPUNS", "sample CPU"), ("CPUNS", "commit stages")):
+            data = profiled()
+            sample = commit_lane(data)["Samples"][0]
+            if field == "RustCPUNS":
+                sample[field] = -1
+            else:
+                sample["Commit"][field] = [-1] * 6
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                validate(data, profile=True, rocks=True)
+
     def test_units_counts_and_extrema(self):
         for change in (
                 lambda r: r["Rocks"]["BytesRead"].update(Unit="ns"),

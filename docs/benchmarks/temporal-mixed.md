@@ -73,8 +73,9 @@ one hour, or an invalid shape or rate. Sample storage is windowed.
   updated edge and properties before the next submission. Visibility spans
   just before Commit through decoding that successful probe. This is an
   upper bound including commit, probe and transport. Failed probes fail the
-  update and are excluded from visibility latencies. Probes have their own
-  count and do not inflate offered work or paired reads. A failed commit
+  update and are excluded from visibility latencies. `VisibilityProbes` counts
+  SDK attempts, including an already expired call that sends no HTTP request.
+  Probes do not inflate offered work or paired reads. A failed commit
   can have an unknown outcome. The writer stops issuing further mutations
   and counts remaining arrivals as unserved. It never retries automatically.
 
@@ -111,7 +112,7 @@ ceiling. Seeded choices are reproducible, actual interleavings can vary.
   `CallNS` includes all attempted SDK calls, including failures. For updates
   it times Commit alone. `ScheduleLagNS` reports submission minus planned
   arrival. Config durations and latency summaries are in nanoseconds.
-* One Go Read invokes exactly one POST. `PairedGoNS` begins immediately
+* Each successful Go Read uses one POST. `PairedGoNS` begins immediately
   before the SDK method and ends upon return after complete response decoding.
   It includes request encoding, queueing inside the client, HTTP and response
   validation. Context creation, workload scheduling and oracle checks are
