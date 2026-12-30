@@ -14,6 +14,7 @@ type reducer struct {
 	reads         bool
 	total         summary
 	writes        writeTracker
+	misses        []traceMiss
 	readSeconds   []readInterval
 	updateSeconds []writeInterval
 	cols          columns
@@ -64,6 +65,9 @@ func (a *reducer) consume(w *sampleWindow, start time.Time) {
 		due := time.Duration(i) * time.Second / time.Duration(a.rate)
 		o := &w.samples[j]
 		s.observe(o, &a.cols, a.reads, a.rate, due, a.duration)
+		if !o.started {
+			a.miss(i, due, o)
+		}
 		if a.reads {
 			r.observe(o)
 		} else {

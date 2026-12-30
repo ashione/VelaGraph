@@ -54,6 +54,7 @@ class Child:
             self.wall_start = time.time()
             self.start = self.last_poll = time.monotonic()
             self.clock_gap = self.max_poll = 0.0
+            self.poll_gaps = {}
             self.proc = subprocess.Popen(command, stdout=out, cwd=directory)
 
     def finished(self):
@@ -65,6 +66,16 @@ class Child:
             wall = time.time() - self.wall_start
             self.clock_gap = max(self.clock_gap, abs(wall - (now - self.start)))
             self.max_poll = max(self.max_poll, now - self.last_poll)
+            # Keep the largest gap between 5 ms polls per elapsed second.
+            # This independent signal can show overlapping pauses, not their
+            # cause. Bound storage even if the runner timeout is extended.
+            if self.name == "client":
+                second = int(now - self.start)
+                gap_ns = round((now - self.last_poll) * 1e9)
+                if second < 8192 and (second not in self.poll_gaps or
+                                      gap_ns > self.poll_gaps[second]["gap_ns"]):
+                    self.poll_gaps[second] = dict(end_unix_ns=round((self.wall_start + wall) * 1e9),
+                                                  gap_ns=gap_ns)
             self.last_poll = now
             pid, status, usage = os.wait4(self.proc.pid, os.WNOHANG)
             if not pid:
@@ -78,6 +89,8 @@ class Child:
                 user_cpu_s=usage.ru_utime, system_cpu_s=usage.ru_stime,
                 cpu_s=cpu, cpu_s_per_elapsed_s=cpu / elapsed,
                 peak_rss_bytes=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+            if self.poll_gaps:
+                self.resources[self.name]["poll_gaps"] = list(self.poll_gaps.values())
         return True
 
     def pause(self, milliseconds):

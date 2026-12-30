@@ -135,6 +135,7 @@ func (s *stream) record(j job, now time.Time, run func() observation) {
 	} else {
 		o = run()
 	}
+	o.pickup = int64(now.Sub(j.due))
 	o.release = j.released.Sub(j.due).Nanoseconds()
 	j.frame.save(j.i, o)
 }

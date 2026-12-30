@@ -44,6 +44,7 @@ type driver struct {
 	// Only the single writer changes this flag. A failed commit may have landed.
 	uncertain bool
 	progress  bool
+	trace     bool
 }
 
 type observation struct {
@@ -54,7 +55,7 @@ type observation struct {
 	pair                                   pair
 	write                                  *writeSpan
 	rejected                               rejection
-	release, verify                        int64
+	release, verify, pickup                int64
 	timing                                 vg.TemporalReadTiming
 }
 
@@ -63,9 +64,13 @@ type pair struct {
 	GoNS, RustNS, DifferenceNS int64
 }
 
-func (d *driver) read(client *vg.TemporalClient, q vg.TemporalRead, due time.Time) observation {
+func (d *driver) read(client *vg.TemporalClient, j job, pickup time.Time, tr *traceWorker) observation {
+	q, due := j.query, j.due
 	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
 	defer cancel()
+	if tr != nil {
+		ctx = vg.WithTemporalTrace(ctx, q.RequestID<<1)
+	}
 	floor := d.committed.Load()
 	start := time.Now()
 	result, err := client.Read(ctx, q)
@@ -81,10 +86,12 @@ func (d *driver) read(client *vg.TemporalClient, q vg.TemporalRead, due time.Tim
 		o.mismatch = o.err != nil
 		o.pair = pair{q.RequestID, result.Version, elapsed, result.RustNS, elapsed - result.RustNS}
 	}
+	tr.observe(traceRead, j, pickup, q.RequestID, result.Version, o.lag, elapsed, result.RustNS, result.Timing, o.historical, o.err)
 	return o
 }
 
-func (d *driver) update(id uint64, due time.Time) observation {
+func (d *driver) update(id uint64, j job, pickup time.Time, tr *traceWorker) observation {
+	due := j.due
 	if d.uncertain {
 		return observation{rejected: stoppedWriter}
 	}
@@ -96,13 +103,19 @@ func (d *driver) update(id uint64, due time.Time) observation {
 		Direction: "out", MinHops: 1, MaxHops: 1, Keys: []string{"rank", "epoch"}}
 	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
 	defer cancel()
+	commitCtx := ctx
+	if tr != nil {
+		commitCtx = vg.WithTemporalTrace(ctx, id<<1|1)
+		ctx = vg.WithTemporalTrace(ctx, id<<1)
+	}
 	d.issued.Store(version + 1)
 	start := time.Now()
-	next, timing, err := d.writer.CommitWithTiming(ctx, batch)
+	next, timing, err := d.writer.CommitWithTiming(commitCtx, batch)
 	ack := time.Now()
 	elapsed := ack.Sub(start).Nanoseconds()
 	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err}
 	if err != nil {
+		tr.observe(traceCommit, j, pickup, id, next, o.lag, elapsed, int64(timing.RustCommit), timing, false, err)
 		d.uncertain = true
 		return o
 	}
@@ -132,6 +145,8 @@ func (d *driver) update(id uint64, due time.Time) observation {
 			o.visible = visible
 		}
 	}
+	tr.observe(traceCommit, j, pickup, id, next, o.lag, elapsed, int64(timing.RustCommit), timing, false, nil)
+	tr.observe(traceProbe, j, pickup, id, result.Version, int64(probing.Sub(due)), o.write.ProbeGoNS, result.RustNS, result.Timing, false, o.err)
 	return o
 }
 
@@ -147,7 +162,12 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 
 	var wg sync.WaitGroup
 	var active, peak atomic.Int32
-	for _, client := range d.readers {
+	var traces *traceSession
+	if d.trace {
+		traces = newTraceSession(d.config, duration)
+	}
+	for i, client := range d.readers {
+		worker := traces.worker(i)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -155,7 +175,8 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 				n := active.Add(1)
 				for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
 				}
-				reads.record(j, time.Now(), func() observation { return d.read(client, j.query, j.due) })
+				pickup := time.Now()
+				reads.record(j, pickup, func() observation { return d.read(client, j, pickup, worker) })
 				active.Add(-1)
 			}
 		}()
@@ -163,8 +184,10 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		worker := traces.worker(len(d.readers))
 		for j := range updates.jobs {
-			updates.record(j, time.Now(), func() observation { return d.update(offset+uint64(reads.count+j.i+1), j.due) })
+			pickup := time.Now()
+			updates.record(j, pickup, func() observation { return d.update(offset+uint64(reads.count+j.i+1), j, pickup, worker) })
 		}
 	}()
 	start := time.Now()
@@ -197,6 +220,9 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 		"statistics_s":       (time.Since(start) - elapsed).Seconds(),
 		"rank_scratch_bytes": scratchBytes,
 	}
+	if traces != nil {
+		result["trace"] = traces.report(start, offset, readStats, writeStats)
+	}
 	if statsErr != nil {
 		result["statistics_error"] = statsErr.Error()
 	}
@@ -210,6 +236,7 @@ func (c config) measurementOffset() uint64 {
 
 func run() error {
 	var c config
+	trace := flag.Bool("trace", false, "retain bounded paired HTTP and socket timing diagnostics")
 	progress := flag.Bool("progress", false, "report accumulated counts to stderr every ten scheduled seconds")
 	endpoint := flag.String("endpoint", "", "fresh loopback temporal service")
 	flag.Int64Var(&c.Seed, "seed", 364, "synthetic graph and workload seed")
@@ -237,7 +264,7 @@ func run() error {
 		return err
 	}
 	defer writer.CloseIdleConnections()
-	d := driver{graph: fixture(c), writer: writer, progress: *progress}
+	d := driver{graph: fixture(c), writer: writer, progress: *progress, trace: *trace}
 	for i := 0; i < c.Concurrency; i++ {
 		reader, err := vg.NewTemporalClient(*endpoint)
 		if err != nil {

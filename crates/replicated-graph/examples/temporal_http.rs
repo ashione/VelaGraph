@@ -1,5 +1,7 @@
 //! Loopback-only public HTTP example for the standalone temporal store.
 //! One fresh database per run. No managed listener or Raft protocol changes.
+#[path = "temporal_http/send.rs"]
+mod send;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
@@ -7,6 +9,7 @@ use axum::{
     routing::post,
     Router,
 };
+use send::{Connection, TimedListener, Trace};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Write},
@@ -25,6 +28,7 @@ use velagraph::{
 };
 
 type Reply = Result<(HeaderMap, Vec<u8>), StatusCode>;
+type TimedReply = Result<(HeaderMap, Vec<u8>, u64, u64), StatusCode>;
 
 #[derive(Clone)]
 struct Service {
@@ -132,15 +136,17 @@ impl Write for Body {
     }
 }
 
-fn reply(result: impl Serialize) -> Reply {
+fn reply(result: impl Serialize, parse_ns: u64) -> TimedReply {
+    let serialize = Instant::now();
     let mut body = Body(Vec::new());
     serde_json::to_writer(&mut body, &result).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let serialize_ns = serialize.elapsed().as_nanos() as u64;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    Ok((headers, body.0))
+    Ok((headers, body.0, parse_ns, serialize_ns))
 }
 
 fn status(e: TemporalStoreError) -> StatusCode {
@@ -155,7 +161,8 @@ fn status(e: TemporalStoreError) -> StatusCode {
     }
 }
 
-fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
+fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedReply {
+    let entered = Instant::now();
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mutations: Vec<_> = batch.mutations.into_iter().map(Into::into).collect();
     let start = Instant::now();
@@ -164,12 +171,15 @@ fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply
         .map_err(status)?;
     let elapsed = start.elapsed().as_nanos() as u64;
     // Headers preserve the strict JSON contract for existing clients.
-    let (mut headers, body) = reply(serde_json::json!({"version": version}))?;
+    let parse_ns = start.duration_since(entered).as_nanos() as u64;
+    let (mut headers, body, parse, serialize) =
+        reply(serde_json::json!({"version": version}), parse_ns)?;
     headers.insert("x-velagraph-commit-ns", elapsed.into());
-    Ok((headers, body))
+    Ok((headers, body, parse, serialize))
 }
 
-fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
+fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedReply {
+    let entered = Instant::now();
     let req: Read = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let direction = match req.direction.as_str() {
         "out" => TraversalDirection::Out,
@@ -201,19 +211,23 @@ fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> Reply {
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         })?;
     let rust_ns = start.elapsed().as_nanos() as u64;
-    reply(ReadResult {
-        request_id: req.request_id,
-        version: view.version(),
-        valid_time: view.valid_time(),
-        rust_ns,
-        rows,
-    })
+    reply(
+        ReadResult {
+            request_id: req.request_id,
+            version: view.version(),
+            valid_time: view.valid_time(),
+            rust_ns,
+            rows,
+        },
+        start.duration_since(entered).as_nanos() as u64,
+    )
 }
 
 async fn execute(
     service: Service,
+    trace: Trace,
     body: Bytes,
-    op: fn(&TemporalStore, &[u8], &ExecutionControl) -> Reply,
+    op: fn(&TemporalStore, &[u8], &ExecutionControl) -> TimedReply,
 ) -> Reply {
     let permit = service
         .workers
@@ -222,15 +236,32 @@ async fn execute(
     let control = ExecutionControl::new(Default::default(), GREMLIN_DEADLINE)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let queued = Instant::now();
-    tokio::task::spawn_blocking(move || {
+    let (mut headers, body, parse, serialize, finished) = tokio::task::spawn_blocking(move || {
         let dispatch = queued.elapsed().as_nanos() as u64;
         let _permit = permit;
-        let (mut headers, body) = op(&service.db, &body, &control)?;
+        let (mut headers, body, parse, serialize) = op(&service.db, &body, &control)?;
         headers.insert("x-velagraph-dispatch-ns", dispatch.into());
-        Ok((headers, body))
+        Ok::<_, StatusCode>((headers, body, parse, serialize, Instant::now()))
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let resume = finished.elapsed().as_nanos() as u64;
+    trace.ready(&mut headers, body.len(), parse, serialize, resume);
+    Ok((headers, body))
+}
+
+fn router(service: Service) -> Router {
+    Router::new()
+        .route(
+            "/v1/temporal/read",
+            post(|State(s), trace: Trace, b: Bytes| execute(s, trace, b, read)),
+        )
+        .route(
+            "/v1/temporal/commit",
+            post(|State(s), trace: Trace, b: Bytes| execute(s, trace, b, commit)),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(service)
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -245,21 +276,11 @@ async fn main() -> anyhow::Result<()> {
         db: Arc::new(TemporalStore::open_with_interval_index(dir)?),
         workers: Arc::new(Semaphore::new(64)),
     };
-    let app = Router::new()
-        .route(
-            "/v1/temporal/read",
-            post(|State(s), b: Bytes| execute(s, b, read)),
-        )
-        .route(
-            "/v1/temporal/commit",
-            post(|State(s), b: Bytes| execute(s, b, commit)),
-        )
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .with_state(service);
+    let app = router(service).into_make_service_with_connect_info::<Connection>();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     println!("http://{}", listener.local_addr()?);
     io::stdout().flush()?;
-    axum::serve(listener, app).await?;
+    axum::serve(TimedListener(listener), app).await?;
     Ok(())
 }
 
@@ -276,7 +297,7 @@ mod tests {
         let data = json!({"expected_version":0,"mutations":[
             {"op":"put_vertex","valid":{"from":1},"vertex":{"id":7,"labels":[],"properties":{"k":"Null"}}}
         ]}).to_string();
-        let (headers, body) = commit(&db, data.as_bytes(), &control).unwrap();
+        let (headers, body, ..) = commit(&db, data.as_bytes(), &control).unwrap();
         assert_eq!(body, br#"{"version":1}"#);
         assert!(headers["x-velagraph-commit-ns"]
             .to_str()
@@ -295,7 +316,7 @@ mod tests {
         let mut request = json!({"request_id":98,"version":1,"valid_time":2,"starts":[7],
             "direction":"in","min_hops":0,"max_hops":0,"keys":["k","absent"]});
         let execute = |q: &serde_json::Value| {
-            let (_, wire) = read(&db, q.to_string().as_bytes(), &control).unwrap();
+            let (_, wire, ..) = read(&db, q.to_string().as_bytes(), &control).unwrap();
             serde_json::from_slice::<serde_json::Value>(&wire).unwrap()
         };
         let result = execute(&request);

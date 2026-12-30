@@ -81,6 +81,8 @@ type TemporalCallTiming struct {
 	Encode, RoundTrip, Decode time.Duration
 	// Server intervals nested in RoundTrip. Negative means unavailable.
 	Dispatch, RustCommit time.Duration
+	// Trace is zero unless WithTemporalTrace requested additional diagnostics.
+	Trace TemporalHTTPTrace
 }
 
 // TemporalReadTiming is the timing returned with a successful read.
@@ -147,6 +149,40 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 	if q.Keys == nil {
 		q.Keys = []string{}
 	}
+	var result TemporalResult
+	var timing TemporalReadTiming
+	if err := c.post(ctx, "/v1/temporal/read", q, &result, &timing); err != nil {
+		return TemporalResult{}, err
+	}
+	assembly := time.Now()
+	if result.RequestID != q.RequestID || (q.Version != nil && result.Version != *q.Version) ||
+		result.ValidTime != q.ValidTime || result.RustNS < 0 || result.Rows == nil || len(result.Rows) > 10_000 {
+		return TemporalResult{}, errors.New("incomplete or mismatched temporal read response")
+	}
+	for i, r := range result.Rows {
+		if r.StartIndex < 0 || r.StartIndex >= len(q.Starts) || r.Depth < q.MinHops ||
+			r.Depth > q.MaxHops || r.Values == nil || len(r.Values) != len(q.Keys) {
+			return TemporalResult{}, fmt.Errorf("invalid temporal row %d", i)
+		}
+	}
+	// A deadline can also elapse during response decoding.
+	if err := ctx.Err(); err != nil {
+		return TemporalResult{}, err
+	}
+	timing.Decode += time.Since(assembly)
+	result.Timing = timing
+	return result, nil
+}
+
+func decodeTemporalReply(body *bytes.Buffer, input, output any) error {
+	result, read := output.(*TemporalResult)
+	if !read {
+		return decodeTemporalJSON(body, output)
+	}
+	if decoded, ok := decodeTemporalRead(body.Bytes(), 0, len(input.(TemporalRead).Keys)); ok {
+		*result = decoded
+		return nil
+	}
 	// Zero is meaningful for every scalar, including IDs and depth.
 	var reply struct {
 		RequestID *uint64 `json:"request_id"`
@@ -160,33 +196,35 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 			Values     []*native.Value `json:"values"`
 		} `json:"rows"`
 	}
-	var timing TemporalReadTiming
-	if err := c.post(ctx, "/v1/temporal/read", q, &reply, &timing); err != nil {
-		return TemporalResult{}, err
+	if err := decodeTemporalJSON(body, &reply); err != nil {
+		return err
 	}
-	assembly := time.Now()
-	if reply.RequestID == nil || *reply.RequestID != q.RequestID ||
-		reply.Version == nil || (q.Version != nil && *reply.Version != *q.Version) ||
-		reply.ValidTime == nil || *reply.ValidTime != q.ValidTime ||
-		reply.RustNS == nil || *reply.RustNS < 0 || reply.Rows == nil || len(reply.Rows) > 10_000 {
-		return TemporalResult{}, errors.New("incomplete or mismatched temporal read response")
+	if reply.RequestID == nil || reply.Version == nil || reply.ValidTime == nil ||
+		reply.RustNS == nil || reply.Rows == nil || len(reply.Rows) > 10_000 {
+		return errors.New("incomplete or mismatched temporal read response")
 	}
 	rows := make([]TemporalNeighbor, len(reply.Rows))
 	for i, r := range reply.Rows {
-		if r.StartIndex == nil || *r.StartIndex < 0 || *r.StartIndex >= len(q.Starts) ||
-			r.Depth == nil || *r.Depth < q.MinHops || *r.Depth > q.MaxHops ||
-			r.ID == nil || r.Values == nil || len(r.Values) != len(q.Keys) {
-			return TemporalResult{}, fmt.Errorf("invalid temporal row %d", i)
+		if r.StartIndex == nil || r.Depth == nil || r.ID == nil {
+			return fmt.Errorf("invalid temporal row %d", i)
 		}
 		rows[i] = TemporalNeighbor{StartIndex: *r.StartIndex, Depth: *r.Depth, ID: *r.ID, Values: r.Values}
 	}
-	// A deadline can also elapse during response decoding.
-	if err := ctx.Err(); err != nil {
-		return TemporalResult{}, err
+	*result = TemporalResult{RequestID: *reply.RequestID, Version: *reply.Version, ValidTime: *reply.ValidTime,
+		RustNS: *reply.RustNS, Rows: rows}
+	return nil
+}
+
+func decodeTemporalJSON(body *bytes.Buffer, output any) error {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(output); err != nil {
+		return fmt.Errorf("decode temporal response: %w", err)
 	}
-	timing.Decode += time.Since(assembly)
-	return TemporalResult{Timing: timing, RequestID: *reply.RequestID, Version: *reply.Version, ValidTime: *reply.ValidTime,
-		RustNS: *reply.RustNS, Rows: rows}, nil
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
+		return errors.New("trailing temporal response data")
+	}
+	return nil
 }
 
 func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalCallTiming) error {
@@ -201,6 +239,13 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	if len(data) > temporalRequestLimit {
 		return errors.New("temporal request exceeds 2 MiB")
 	}
+	var trace *temporalTrace
+	if timing != nil {
+		if id, _ := ctx.Value(temporalTraceKey{}).(uint64); id != 0 {
+			trace = &temporalTrace{id: id}
+			ctx = trace.attach(ctx)
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -208,6 +253,9 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	// bytes.Reader normally enables transparent body replay on a stale connection.
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/json")
+	if trace != nil {
+		req.Header.Set("X-Velagraph-Trace-Id", strconv.FormatUint(trace.id, 10))
+	}
 	sending := time.Now()
 	res, err := c.client.Do(req)
 	if err != nil {
@@ -229,13 +277,8 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 	if body.Len() > temporalResponseLimit || !utf8.Valid(body.Bytes()) {
 		return errors.New("oversized or invalid temporal response")
 	}
-	dec := json.NewDecoder(body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(output); err != nil {
-		return fmt.Errorf("decode temporal response: %w", err)
-	}
-	if dec.Decode(new(json.RawMessage)) != io.EOF {
-		return errors.New("trailing temporal response data")
+	if err := decodeTemporalReply(body, input, output); err != nil {
+		return err
 	}
 	if timing != nil {
 		timing.Encode = sending.Sub(start)
@@ -243,6 +286,9 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 		timing.Decode = time.Since(received)
 		timing.Dispatch = serverDuration(res.Header, "X-Velagraph-Dispatch-Ns")
 		timing.RustCommit = serverDuration(res.Header, "X-Velagraph-Commit-Ns")
+		if trace != nil {
+			timing.Trace = trace.snapshot(sending, received, res.Header)
+		}
 	}
 	return nil
 }
