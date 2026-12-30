@@ -161,6 +161,13 @@ def check_stage_distribution(h, n):
               h["P50UpperNS"] == h["P99UpperNS"] == h["MaxNS"] == -1, "empty distribution")
 
 
+def lane_points(lane):
+    # A lane maximum need not coincide with any selected per-second sample.
+    return list(lane["Samples"] or []) + [
+        lane[key] for key in ("LongestArrival", "LongestSend") if lane[key]["ID"]
+    ]
+
+
 def check_rocks(lane, m, cfg, offset):
     profile = lane["CommitProfile"]
     n = lane["Counts"]["Succeeded"]
@@ -192,7 +199,7 @@ def check_rocks(lane, m, cfg, offset):
 
     # One completed commit can appear in several independently ranked lists.
     # Check every retained copy, but count it only once in the lower bounds.
-    points = list(lane["Samples"] or []) + [lane["LongestArrival"], lane["LongestSend"]]
+    points = lane_points(lane)
     points += list(profile["Slowest"].values()) + list(worst.values())
     seen = {}
     values = {}
@@ -252,7 +259,7 @@ def check_profiles(m, cfg, offset, rocks=False):
         check(c["ServerMatched"] == c["Succeeded"] and c["WrongReceipt"] == 0, "CPU trace identity")
         check_cpu(cpu, c["Succeeded"])
         by_kind[lane["Kind"]].update(cpu)
-        for p in lane["Samples"] or []:
+        for p in lane_points(lane):
             check(p["RustCPUNS"] >= 0 and p["ServerID"] == p["ID"], "sample CPU")
             if lane["Kind"] == "commit":
                 check_profile_point(p)

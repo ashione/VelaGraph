@@ -153,6 +153,24 @@ class RocksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing RocksDB counters"):
             validate(data, profile=True, rocks=True)
 
+    def test_profile_checks_independent_arrival_and_send_maxima(self):
+        for kind in ("read", "probe"):
+            for key in ("LongestArrival", "LongestSend"):
+                data = profiled()
+                lanes = data["workload"]["measurement"]["trace"]["Lanes"]
+                lane = next(l for l in lanes if l["Kind"] == kind)
+                # A separate successful request outside the per-second samples.
+                p = lane[key] = deepcopy(lane["Samples"][0])
+                p["RequestID"] += 100
+                p["DueNS"] += SECOND
+                p["ID"] = p["ServerID"] = p["ReceiptID"] = 2 * p["RequestID"]
+                validate(data, profile=True, rocks=True)
+                p["RustCPUNS"] = -1
+                for rocks in (False, True):
+                    with self.subTest(kind=kind, key=key, rocks=rocks):
+                        with self.assertRaisesRegex(ValueError, "sample CPU"):
+                            validate(data, profile=True, rocks=rocks)
+
     def test_missing_clock_never_qualifies_as_a_profile(self):
         for field, error in (("RustCPUNS", "sample CPU"), ("CPUNS", "commit stages")):
             data = profiled()

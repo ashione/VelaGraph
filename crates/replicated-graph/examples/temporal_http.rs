@@ -23,8 +23,8 @@ use tokio::sync::Semaphore;
 use velagraph::{
     temporal_reference::{Interval, Key},
     temporal_store::{
-        thread_cpu_ns, BoundedWalk, CommitTiming, NeighborRow, NeighborhoodQuery, TemporalMutation,
-        TemporalStore, TemporalStoreError,
+        BoundedWalk, CommitTiming, NeighborRow, NeighborhoodQuery, TemporalMutation, TemporalStore,
+        TemporalStoreError,
     },
     Edge, Error, ExecutionControl, TraversalDirection, Value, Vertex, GREMLIN_DEADLINE,
 };
@@ -197,6 +197,18 @@ fn commit_header(headers: &mut HeaderMap, token: u64, t: CommitTiming) {
 }
 
 fn cpu_start(token: u64) -> Option<u64> {
+    #[cfg(not(test))]
+    use velagraph::temporal_store::thread_cpu_ns;
+    // Both endpoints sample twice on the same blocking thread. A deterministic
+    // clock lets the loopback test require an exact header even in a sandbox.
+    // The store uses its own thread clock for individual commit stages.
+    #[cfg(test)]
+    let thread_cpu_ns = || {
+        thread_local! {
+            static TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        TICK.with(|tick| Some(tick.replace(tick.get() + 1)))
+    };
     (token != 0).then(thread_cpu_ns).flatten()
 }
 
