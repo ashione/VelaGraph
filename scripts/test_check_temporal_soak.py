@@ -39,7 +39,7 @@ def profile():
                                          "ProbeRustNS", "ProbeDispatchNS", "ProbeRoundTripNS", "ArrivalToVisibleNS")}
     stages.update(Slowest=[], MissedRuns=0, FirstMisses=[])
     m = dict(reads=reads, updates=updates, read_seconds=rs, update_seconds=us, write_stages=stages, failed=0,
-             peak_read_workers=8, statistics_stalls=0, offered=800, elapsed_s=4, drain_ns=0, achieved_per_s=200)
+             peak_read_workers=8, statistics_stalls=0, offered=800, offered_per_s=200, elapsed_s=4, drain_ns=0, achieved_per_s=200)
     cfg = dict(ReadRate=100, UpdateRate=100, Concurrency=8, QueueWindow=250*MS, Duration=4*SECOND, Warmup=0)
     return dict(workload=dict(config=cfg, base_version=1, measurement_start_version=1, last_ack_version=401, measurement=m),
                 resources=dict(client=dict(exit_code=0)))
@@ -83,6 +83,21 @@ class SoakTests(unittest.TestCase):
         d = profile()
         d["workload"]["measurement"]["statistics_stalls"] = 1
         self.assertIn("measurement statistics stalls", audit(d)["issues"])
+
+    def test_fractional_window_uses_actual_offered_rate(self):
+        # Each stream rounds up to 400 arrivals. 3.9996 / 4.04 is exactly 99%.
+        for duration, qualifies in ((3_991_000_000, False), (3_999_599_999, False),
+                                    (3_999_600_000, True), (3_999_600_001, True)):
+            with self.subTest(duration=duration):
+                d = profile()
+                d["workload"]["config"]["Duration"] = duration
+                m = d["workload"]["measurement"]
+                m.update(offered_per_s=800*SECOND/duration, elapsed_s=4.04,
+                         drain_ns=4_040_000_000-duration, achieved_per_s=800/4.04)
+                self.assertEqual(audit(d)["issues"], [] if qualifies else ["throughput"])
+                m["offered_per_s"] = 200
+                with self.assertRaisesRegex(ValueError, "offered rate"):
+                    audit(d)
 
     def test_drain_is_included(self):
         d = profile()

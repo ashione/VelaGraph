@@ -23,6 +23,7 @@ const (
 
 // TemporalClient talks to one local temporal store over HTTP. It is safe for
 // concurrent use and shares no routing or consistency state with managed Client.
+// Request strings must be valid UTF-8. The encoded body is limited to 2 MiB.
 type TemporalClient struct {
 	endpoint string
 	client   *http.Client
@@ -166,10 +167,11 @@ func (c *TemporalClient) Read(ctx context.Context, q TemporalRead) (TemporalResu
 		}
 	}
 	// A deadline can also elapse during response decoding.
-	if err := ctx.Err(); err != nil {
+	finished := time.Now()
+	if err := temporalContextError(ctx, finished); err != nil {
 		return TemporalResult{}, err
 	}
-	timing.Decode += time.Since(assembly)
+	timing.Decode += finished.Sub(assembly)
 	result.Timing = timing
 	return result, nil
 }
@@ -227,17 +229,85 @@ func decodeTemporalJSON(body *bytes.Buffer, output any) error {
 	return nil
 }
 
-func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalCallTiming) error {
+// A delayed timer callback may leave Err nil after the deadline. Use the
+// monotonic time of the operation itself. An acknowledged write keeps its
+// version even if the caller's subsequent visibility probe has timed out.
+func temporalContextError(ctx context.Context, at time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if deadline, ok := ctx.Deadline(); ok && !at.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// encoding/json replaces malformed UTF-8 with U+FFFD, even for map keys.
+// Check the original strings first so different properties cannot coalesce.
+// Only charge a lower bound here. Marshal determines the actual wire size.
+func checkTemporalInput(input any) error {
+	switch q := input.(type) {
+	case native.WriteBatch:
+		return q.CheckJSONInput(temporalRequestLimit)
+	case TemporalRead:
+		// Every start needs at least one digit and a separator or bracket.
+		if len(q.Starts) > temporalRequestLimit/2 {
+			return errTemporalRequestLimit
+		}
+		remaining := temporalRequestLimit - len(q.Starts)*2
+		text := func(s string) error {
+			if len(s) > remaining-2 {
+				return errTemporalRequestLimit
+			}
+			remaining -= len(s) + 2
+			if !utf8.ValidString(s) {
+				return errors.New("temporal strings must be UTF-8")
+			}
+			return nil
+		}
+		if err := text(q.Direction); err != nil {
+			return err
+		}
+		if q.EdgeLabel != nil {
+			if err := text(*q.EdgeLabel); err != nil {
+				return err
+			}
+		}
+		for _, key := range q.Keys {
+			if err := text(key); err != nil {
+				return err
+			}
+		}
+		if q.Filter != nil {
+			if err := text(q.Filter.Key); err != nil {
+				return err
+			}
+			if s, ok := q.Filter.Value.String(); ok {
+				return text(s)
+			}
+		}
+		return nil
+	default:
+		return errors.New("unknown temporal request")
+	}
+}
+
+var errTemporalRequestLimit = errors.New("temporal request exceeds 2 MiB")
+
+func (c *TemporalClient) post(ctx context.Context, path string, input, output any, timing *TemporalCallTiming) error {
 	start := time.Now()
+	if err := temporalContextError(ctx, start); err != nil {
+		return err
+	}
+	if err := checkTemporalInput(input); err != nil {
+		return err
+	}
 	data, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
 	if len(data) > temporalRequestLimit {
-		return errors.New("temporal request exceeds 2 MiB")
+		return errTemporalRequestLimit
 	}
 	var trace *temporalTrace
 	if timing != nil {
@@ -257,6 +327,9 @@ func (c *TemporalClient) post(ctx context.Context, path string, input, output an
 		req.Header.Set("X-Velagraph-Trace-Id", strconv.FormatUint(trace.id, 10))
 	}
 	sending := time.Now()
+	if err := temporalContextError(ctx, sending); err != nil {
+		return err
+	}
 	res, err := c.client.Do(req)
 	if err != nil {
 		return err

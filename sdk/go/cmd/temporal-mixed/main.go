@@ -64,6 +64,17 @@ type pair struct {
 	GoNS, RustNS, DifferenceNS int64
 }
 
+// Use the end of the SDK call, before verification. The timer goroutine may
+// still be waiting to run, or it may fire later while results are checked.
+func readCompletionError(ctx context.Context, end time.Time, err error) error {
+	if err == nil {
+		if deadline, ok := ctx.Deadline(); ok && !end.Before(deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	return err
+}
+
 func (d *driver) read(client *vg.TemporalClient, j job, pickup time.Time, tr *traceWorker) observation {
 	q, due := j.query, j.due
 	ctx, cancel := context.WithTimeout(context.Background(), d.Timeout)
@@ -74,7 +85,9 @@ func (d *driver) read(client *vg.TemporalClient, j job, pickup time.Time, tr *tr
 	floor := d.committed.Load()
 	start := time.Now()
 	result, err := client.Read(ctx, q)
-	elapsed := time.Since(start).Nanoseconds()
+	end := time.Now()
+	elapsed := end.Sub(start).Nanoseconds()
+	err = readCompletionError(ctx, end, err)
 	o := observation{started: true, lag: start.Sub(due).Nanoseconds(), ns: elapsed, err: err,
 		filtered: q.Filter != nil, historical: q.ValidTime < effective}
 	if err == nil {
@@ -127,6 +140,7 @@ func (d *driver) update(id uint64, j job, pickup time.Time, tr *traceWorker) obs
 	probing := time.Now()
 	result, err := d.writer.Read(ctx, probe)
 	end := time.Now()
+	err = readCompletionError(ctx, end, err)
 	visible := end.Sub(start).Nanoseconds()
 	o.write = &writeSpan{CommitCPUNS: -1, ProbeCPUNS: -1, Version: next, CommitRustNS: int64(timing.RustCommit), CommitDispatchNS: int64(timing.Dispatch),
 		CommitRoundTripNS: int64(timing.RoundTrip), BetweenNS: probing.Sub(ack).Nanoseconds(), ProbeGoNS: end.Sub(probing).Nanoseconds(),

@@ -93,13 +93,20 @@ The default `-queue-window 250ms` permits short bursts but rejects work aged
 at least that long since its planned due time at release or worker pickup.
 The maximum window is 1 s. Zero restores the original two slots per worker
 and disables age checks. Full and expired arrivals count as unserved.
-The SDK timeout remains separate and starts in the worker.
+The SDK timeout remains separate and starts in the worker. Reads and
+visibility probes must return before their context deadline, even if the
+timer callback is delayed. The driver compares the SDK return time with
+that deadline before checking results. A late probe fails the update
+and preserves the acknowledged commit version.
 `peak_read_workers` includes reference checking. Configured concurrency is a
 ceiling. Seeded choices are reproducible, actual interleavings can vary.
 
 * `offered_per_s` uses planned arrivals divided by the requested window.
   `achieved_per_s` uses verified successes divided by elapsed time including
-  drain. Failures include unserved arrivals, errors, timeouts and mismatches.
+  drain. The 99% gate uses the sum of the independently rounded-up read
+  and update counts. The checker compares the two rates by integer cross
+  multiplication in nanoseconds, including partial scheduling intervals.
+  Failures include unserved arrivals, errors, timeouts and mismatches.
   A nonzero count in either phase produces a nonzero exit after JSON output.
   `CallNS` includes all attempted SDK calls, including failures. For updates
   it times Commit alone. `ScheduleLagNS` reports submission minus planned

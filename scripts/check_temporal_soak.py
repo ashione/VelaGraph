@@ -154,6 +154,7 @@ def audit(data, hour=False):
         check(m["peak_read_workers"] <= cfg["Concurrency"], "read concurrency")
         check(abs(m["elapsed_s"]*SECOND-duration-m["drain_ns"]) < 1 and m["drain_ns"] >= 0, "drain")
         check(m["offered"] == m["reads"]["Offered"]+m["updates"]["Offered"], "total arrivals")
+        check(abs(m["offered_per_s"] * duration / SECOND - m["offered"]) < 1e-5, "offered rate")
         check(m["failed"] == m["reads"]["Failed"]+m["updates"]["Failed"], "total failures")
         check(abs(m["achieved_per_s"]*m["elapsed_s"]-(m["offered"]-m["failed"])) < 1e-5, "throughput")
         if m["failed"]:
@@ -164,7 +165,11 @@ def audit(data, hour=False):
         result[phase] = dict(reads=audit_stream(m, duration, cfg, True), updates=audit_stream(m, duration, cfg, False),
                              failed=m["failed"], achieved_per_s=m["achieved_per_s"])
     check(start == w["last_ack_version"], "final version")
-    if m["achieved_per_s"] < .99 * (cfg["ReadRate"]+cfg["UpdateRate"]):
+    # Each stream rounds its own partial window up. Compare successes per
+    # elapsed ns with 99% of planned arrivals per requested ns, exactly.
+    requested = cfg["Duration"]
+    elapsed = requested + m["drain_ns"]
+    if 100 * (m["offered"] - m["failed"]) * requested < 99 * m["offered"] * elapsed:
         issues.append("throughput")
     for kind in ("reads", "updates"):
         if m[kind]["Offered"]:

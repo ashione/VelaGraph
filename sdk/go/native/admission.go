@@ -5,20 +5,38 @@ import (
 	"unicode/utf8"
 )
 
-// Conservative wire estimate before json.Marshal, including worst-case escapes.
-// It bounds SDK encoding, not memory already owned by the application.
-type estimate uint64
+// Native admission charges worst-case encoding costs. A transport with an
+// exact wire limit can instead reject only inputs already too large to fit.
+type estimate struct {
+	remaining uint64
+	minimum   bool
+}
 
 func (e *estimate) add(n uint64) error {
-	if n > MaxInputBytes || uint64(*e) > MaxInputBytes-n {
+	if n > e.remaining {
 		return &Error{Code: CodeLimit, Message: "request wire estimate exceeds ceiling"}
 	}
-	*e += estimate(n)
+	e.remaining -= n
 	return nil
 }
-func checkString(s string) error {
+
+func (e *estimate) overhead(worst, minimum uint64) error {
+	if e.minimum {
+		return e.add(minimum)
+	}
+	return e.add(worst)
+}
+
+func checkUTF8(s string) error {
 	if !utf8.ValidString(s) {
 		return &Error{Code: CodeInvalidArgument, Message: "native strings must be UTF-8"}
+	}
+	return nil
+}
+
+func checkString(s string) error {
+	if err := checkUTF8(s); err != nil {
+		return err
 	}
 	if len(s) > MaxInputBytes/6 {
 		return &Error{Code: CodeLimit, Message: "native string exceeds wire estimate"}
@@ -26,6 +44,13 @@ func checkString(s string) error {
 	return nil
 }
 func (e *estimate) text(s string) error {
+	if e.minimum {
+		// Raw UTF-8 bytes and quotes always survive or expand in JSON.
+		if err := e.add(uint64(len(s)) + 2); err != nil {
+			return err
+		}
+		return checkUTF8(s)
+	}
 	if err := checkString(s); err != nil {
 		return err
 	}
@@ -33,7 +58,8 @@ func (e *estimate) text(s string) error {
 }
 func (e *estimate) props(p map[string]Value) error {
 	for k, v := range p {
-		if err := e.add(96); err != nil {
+		// At least a colon and the shortest encoded scalar ("Null").
+		if err := e.overhead(96, 7); err != nil {
 			return err
 		}
 		if err := e.text(k); err != nil {
@@ -51,7 +77,7 @@ func (e *estimate) props(p map[string]Value) error {
 	return nil
 }
 func (e *estimate) vertex(v Vertex) error {
-	if err := e.add(128); err != nil {
+	if err := e.overhead(128, 2); err != nil {
 		return err
 	}
 	for _, label := range v.Labels {
@@ -62,7 +88,7 @@ func (e *estimate) vertex(v Vertex) error {
 	return e.props(v.Properties)
 }
 func (e *estimate) edge(v Edge) error {
-	if err := e.add(160); err != nil {
+	if err := e.overhead(160, 2); err != nil {
 		return err
 	}
 	if err := e.text(v.Label); err != nil {
@@ -77,7 +103,7 @@ func checkMemory(o MemoryOptions) error {
 	if len(o.Vertices)+len(o.Edges) > 1_000_000 || len(o.Metadata) > 65536 {
 		return &Error{Code: CodeLimit, Message: "memory load ceiling"}
 	}
-	e := estimate(1024)
+	e := estimate{remaining: MaxInputBytes - 1024}
 	if err := e.text(o.Identity); err != nil {
 		return err
 	}
@@ -103,13 +129,35 @@ func checkBatch(b WriteBatch) error {
 	if len(b.Mutations) > 10_000 || len(b.Metadata) > 65536 {
 		return &Error{Code: CodeLimit, Message: "mutation batch ceiling"}
 	}
-	e := estimate(512)
+	e := estimate{remaining: MaxInputBytes - 512}
 	if err := e.add(uint64(len(b.Metadata)) * 4); err != nil {
 		return err
 	}
-	for _, m := range b.Mutations {
-		if err := e.add(192); err != nil {
+	return e.mutations(b.Mutations)
+}
+
+// CheckJSONInput validates UTF-8 and finite reals before JSON encoding and
+// rejects oversized batches using a lower bound on their wire size. Callers
+// must still check Marshal errors and the actual encoded length against
+// maxBytes. This does not validate mutation semantics.
+func (b WriteBatch) CheckJSONInput(maxBytes int) error {
+	if maxBytes < len(b.Metadata) {
+		return &Error{Code: CodeLimit, Message: "request wire estimate exceeds ceiling"}
+	}
+	e := estimate{remaining: uint64(maxBytes - len(b.Metadata)), minimum: true}
+	return e.mutations(b.Mutations)
+}
+
+func (e *estimate) mutations(mutations []Mutation) error {
+	for _, m := range mutations {
+		// Count the object braces and "op": separately from the operation.
+		if err := e.overhead(192, 7); err != nil {
 			return err
+		}
+		if e.minimum {
+			if err := e.text(m.Op); err != nil {
+				return err
+			}
 		}
 		if m.Vertex != nil {
 			if err := e.vertex(*m.Vertex); err != nil {
@@ -128,7 +176,7 @@ func checkQueries(qs []Query) error {
 	if len(qs) == 0 || len(qs) > MaxQueries {
 		return &Error{Code: CodeLimit, Message: "query batch must contain 1..64 queries"}
 	}
-	e := estimate(1024)
+	e := estimate{remaining: MaxInputBytes - 1024}
 	for _, q := range qs {
 		if (q.Prepared != nil && q.Text != "") || (q.Prepared == nil && q.Text == "") {
 			return &Error{Code: CodeInvalidArgument, Message: "select query text or prepared plan"}

@@ -163,6 +163,12 @@ calls and close idle connections at the end. Set a deadline on each context.
 `Commit(ctx, native.WriteBatch)` requires the current local ExpectedVersion
 and Valid on every mutation. There is no metadata, retry or outcome recovery.
 The `native` package supplies pure Go wire types without requiring cgo.
+The client rejects malformed UTF-8 in request strings before JSON encoding.
+This keeps distinct property names from collapsing into a replacement
+character. A literal U+FFFD is valid. The encoded body must fit in 2 MiB.
+`Read` checks the deadline after decoding and validating the result, even
+when the context timer callback is pending. A valid commit acknowledgement
+retains its version if the deadline expires during decoding.
 `CommitWithTiming` submits the same single write and returns its version,
 `TemporalCallTiming` and error. On success, Dispatch and RustCommit are
 server intervals within RoundTrip. Missing or invalid timing headers yield

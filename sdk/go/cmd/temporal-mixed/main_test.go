@@ -99,3 +99,29 @@ func TestAdmissionAndSchedule(t *testing.T) {
 		t.Fatal("phase exceeds one hour")
 	}
 }
+
+func TestReadAndProbeCompletionAtDeadline(t *testing.T) {
+	deadline := time.Now().Add(time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	if err := readCompletionError(ctx, deadline.Add(-time.Nanosecond), nil); err != nil {
+		t.Fatalf("on-time result rejected: %v", err)
+	}
+	for _, end := range []time.Time{deadline, deadline.Add(time.Nanosecond)} {
+		err := readCompletionError(ctx, end, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("late result was accepted: %v", err)
+		}
+		for _, read := range []bool{true, false} {
+			o := observation{started: true, ns: 10, err: err, ack: !read, probe: !read}
+			s := testSummary(t, []observation{o}, time.Second, time.Second, read)
+			if s.Timeouts != 1 || s.Successful != 0 || s.Checked != 0 || s.Failed != 1 ||
+				s.PairedGoNS != nil || s.VisibilityNS != nil || (!read && (s.CommitsAcknowledged != 1 || s.VisibilityProbes != 1)) {
+				t.Fatalf("incorrect timeout accounting: %+v", s)
+			}
+		}
+	}
+	if got := readCompletionError(ctx, deadline, context.Canceled); got != context.Canceled {
+		t.Fatalf("masked cancellation: %v", got)
+	}
+}
