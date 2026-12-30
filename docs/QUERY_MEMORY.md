@@ -28,9 +28,14 @@ prices, not claims about the allocator's representation:
   holders. Capacity starts at four slots and doubles with checked arithmetic.
   `truncate` releases dropped payloads but not retained container slots. A
   consumed input iterator retains its full slot charge until it is dropped.
-- 128 bytes per entry in the edge-id adjacency ordering map, separately from
-  its row payload. Transferring a row to the next vector retains the payload
-  charge and releases the map fee only after the destination slot is admitted.
+- Adjacency ordering costs 128 bytes per retained edge ID in addition to its
+  row payload. This fee applies to both the ordering map and the single-direction
+  ordered prefix. The prefix also pays the vector capacity charge above for
+  tuples containing the edge ID, accounted row and reservation. On a repeated
+  or decreasing ID, entries move into the map with their fees and the prefix
+  slots stay charged until the transfer finishes. On direct output, the prefix
+  slots likewise stay charged until its iterator drops. Each row keeps its
+  payload charge and releases the 128-byte fee only after destination admission.
 - Returned raw key/value buffers while they overlap decoding. Local point reads
   also conservatively include their lookup key. D1 pages reserve requested row
   slots, key/value byte allowance, and a possible copied cursor key before

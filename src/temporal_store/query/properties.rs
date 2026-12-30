@@ -30,12 +30,13 @@ impl TemporalStoreView<'_> {
     ) -> Result<Vec<VertexPropertyRow>> {
         control.check()?;
         limits.validate(ids.len())?;
-        validate_keys(keys)?;
-        if keys.is_empty() || ids.len() * keys.len() > limits.max_rows {
+        // Reject the projection shape before inspecting individual key sizes.
+        if keys.is_empty() || ids.len().saturating_mul(keys.len()) > limits.max_rows {
             return Err(Error::TraversalLimitExceeded(
                 "property projection shape".into(),
             ));
         }
+        validate_keys(keys)?;
         let budget = Budget::new(limits.max_live_bytes);
         let backend = Backend::controlled(self, &budget, control, limits);
         let mut retained = budget.reserve(ids.len() * size_of::<VertexPropertyRow>())?;

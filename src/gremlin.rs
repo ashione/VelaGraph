@@ -969,14 +969,15 @@ fn expand<'a>(
         // A single ordered scan can append instead of sorting by edge ID.
         // Both scans can overlap, so Both always uses the original map.
         let mut ordered = !matches!(direction, Direction::Both) && graph.ordered_adjacency();
-        let mut prefix: Vec<(u64, _)> = Vec::new();
+        let mut prefix: AccountedVec<(u64, _)> = AccountedVec::new(budget);
         let mut adjacent = BTreeMap::new();
         let mut visit = |edge: Accounted<Cow<'a, Edge>>| -> Result<()> {
             check()?;
-            if ordered && prefix.last().is_some_and(|(id, _)| *id >= edge.id) {
-                // Move the existing entries with their reservations before
-                // duplicate detection, which precedes every target read.
-                adjacent.extend(std::mem::take(&mut prefix));
+            let last = prefix.iter().next_back();
+            if ordered && last.is_some_and(|(id, _)| *id >= edge.id) {
+                // Move entries before duplicate detection and the target read.
+                // The iterator keeps the slots charged throughout the transfer.
+                adjacent.extend(std::mem::replace(&mut prefix, AccountedVec::new(budget)));
                 ordered = false;
             }
             let count = prefix.len() + adjacent.len();
@@ -1013,7 +1014,7 @@ fn expand<'a>(
             if let Some(slot) = slot {
                 slot.insert((row, map_slot));
             } else {
-                prefix.push((edge.id, (row, map_slot)));
+                prefix.push((edge.id, (row, map_slot)))?;
             }
             Ok(())
         };
@@ -1030,8 +1031,8 @@ fn expand<'a>(
         if matches!(direction, Direction::In | Direction::Both) {
             graph.visit_query_edges(vertex.id, true, label, &mut || check(), &mut visit, budget)?;
         }
-        // Only one collection is populated. Both retain the same per-entry
-        // charge until after the corresponding output slot is reserved.
+        // Both paths keep the per-entry fee through destination admission.
+        // The prefix iterator also retains its entire capacity during transfer.
         for (_, (row, _map_slot)) in prefix.into_iter().chain(adjacent) {
             check()?;
             next.push(row)?;
