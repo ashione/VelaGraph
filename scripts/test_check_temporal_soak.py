@@ -58,7 +58,7 @@ class SoakTests(unittest.TestCase):
         self.assertIn("diagnostic pause", audit(d)["issues"])
 
     def test_refuse_partial_or_altered_statistics(self):
-        for change in (lambda m: m.update(statistics_stalls=1), lambda m: m.update(statistics_error="disk full"),
+        for change in (lambda m: m.update(statistics_error="disk full"),
                        lambda m: m["read_seconds"].pop(), lambda m: m["updates"]["Schedule"].update(Slots=26),
                        lambda m: m["reads"]["Schedule"].update(Slots=24), lambda m: m["updates"].update(VisibilityProbes=399),
                        lambda m: m["updates"]["Schedule"]["LastQuarterLagNS"].update(P99=50*MS+1),
@@ -78,6 +78,11 @@ class SoakTests(unittest.TestCase):
                 m[windows][-1].update(ScheduleLagNS=q, ScheduleOver5ms=5, ScheduleOver50ms=2*delta,
                                       MaxScheduleLagNS=q["P99"])
                 self.assertEqual(audit(d)["issues"], [stream+" last quarter"] if delta else [])
+
+    def test_stalls_disqualify_even_if_every_slot_was_recovered(self):
+        d = profile()
+        d["workload"]["measurement"]["statistics_stalls"] = 1
+        self.assertIn("measurement statistics stalls", audit(d)["issues"])
 
     def test_drain_is_included(self):
         d = profile()

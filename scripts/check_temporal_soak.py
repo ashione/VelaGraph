@@ -148,7 +148,9 @@ def audit(data, hour=False):
         if not duration:
             continue
         m = w[phase]
-        check(not m.get("statistics_error") and m["statistics_stalls"] == 0, "invalid statistics")
+        check(not m.get("statistics_error") and m["statistics_stalls"] >= 0, "invalid statistics")
+        if m["statistics_stalls"]:
+            issues.append(phase+" statistics stalls")
         check(m["peak_read_workers"] <= cfg["Concurrency"], "read concurrency")
         check(abs(m["elapsed_s"]*SECOND-duration-m["drain_ns"]) < 1 and m["drain_ns"] >= 0, "drain")
         check(m["offered"] == m["reads"]["Offered"]+m["updates"]["Offered"], "total arrivals")
