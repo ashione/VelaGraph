@@ -964,9 +964,10 @@ fn expand<'a>(
         let mut adjacent = BTreeMap::new();
         let mut visit = |edge: Accounted<Cow<'a, Edge>>| -> Result<()> {
             check()?;
-            if adjacent.contains_key(&edge.id) {
+            let count = adjacent.len();
+            let std::collections::btree_map::Entry::Vacant(slot) = adjacent.entry(edge.id) else {
                 return Ok(());
-            }
+            };
             let target_id = match direction {
                 Direction::Out => edge.to,
                 Direction::In => edge.from,
@@ -977,7 +978,7 @@ fn expand<'a>(
                 return Ok(());
             };
             check()?;
-            enforce_row_cap(next.len() + adjacent.len() + 1)?;
+            enforce_row_cap(next.len() + count + 1)?;
             let len = query_memory::add(path.len(), 2)?;
             target
                 .charge
@@ -988,7 +989,7 @@ fn expand<'a>(
             next_path.push(PathElement::Edge(edge.id));
             next_path.push(PathElement::Vertex(target_id));
             let row = target.map(|v| Row::Element(Element::Vertex(v), next_path));
-            adjacent.insert(edge.id, (row, map_slot));
+            slot.insert((row, map_slot));
             Ok(())
         };
         if matches!(direction, Direction::Out | Direction::Both) {

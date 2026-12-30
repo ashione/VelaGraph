@@ -398,7 +398,16 @@ impl<'a> Reader<'a> {
         Ok((field as u32, wire))
     }
 
+    #[inline]
     fn varint(&mut self) -> Result<u64> {
+        if let Some(&byte @ 0..=127) = self.bytes.get(self.offset) {
+            self.offset += 1;
+            return Ok(u64::from(byte));
+        }
+        self.long_varint()
+    }
+
+    fn long_varint(&mut self) -> Result<u64> {
         let mut value = 0_u64;
         for shift in (0..=63).step_by(7) {
             let byte = *self

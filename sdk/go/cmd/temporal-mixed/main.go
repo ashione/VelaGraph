@@ -128,9 +128,15 @@ func (d *driver) update(id uint64, j job, pickup time.Time, tr *traceWorker) obs
 	result, err := d.writer.Read(ctx, probe)
 	end := time.Now()
 	visible := end.Sub(start).Nanoseconds()
-	o.write = &writeSpan{Version: next, CommitRustNS: int64(timing.RustCommit), CommitDispatchNS: int64(timing.Dispatch),
+	o.write = &writeSpan{CommitCPUNS: -1, ProbeCPUNS: -1, Version: next, CommitRustNS: int64(timing.RustCommit), CommitDispatchNS: int64(timing.Dispatch),
 		CommitRoundTripNS: int64(timing.RoundTrip), BetweenNS: probing.Sub(ack).Nanoseconds(), ProbeGoNS: end.Sub(probing).Nanoseconds(),
 		ProbeRustNS: -1, ProbeDispatchNS: -1, ProbeRoundTripNS: -1}
+	if timing.Trace.ID == id<<1|1 {
+		o.write.CommitCPUNS, o.write.Commit = timing.Trace.RustCPUNS, timing.Trace.Commit
+	}
+	if result.Timing.Trace.ID == id<<1 {
+		o.write.ProbeCPUNS = result.Timing.Trace.RustCPUNS
+	}
 	o.err = err
 	if err == nil {
 		o.checked = true

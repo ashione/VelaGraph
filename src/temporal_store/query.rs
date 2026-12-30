@@ -4,6 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+#[path = "indexed_vertex_tests.rs"]
+mod indexed_vertex_tests;
 mod neighborhood;
 pub use neighborhood::*;
 mod paths;
@@ -11,13 +14,14 @@ pub use paths::TemporalPath;
 mod properties;
 pub use properties::VertexPropertyRow;
 
-use super::query_memo::RecordMemo;
+use super::query_memo::{MemoVertex, RecordMemo};
 use super::*;
 use crate::gremlin::QueryReadBackend;
 use crate::query_memory::{Accounted, AccountedVec, Budget, Reclaim};
 use crate::{
     Error, GremlinBindings, GremlinQuery, GremlinResult, GremlinStart, PreparedGremlinQuery,
 };
+use std::borrow::Cow;
 
 impl TemporalStoreView<'_> {
     /// Execute official Gremlin point queries and out/in/both at this V/T.
@@ -171,10 +175,11 @@ impl<'a, 'db> Backend<'a, 'db> {
         backend
     }
     fn check(&self) -> crate::Result<()> {
-        if let Some(control) = &self.control {
-            control.check()?;
-        }
-        if Instant::now() >= self.deadline {
+        let now = match &self.control {
+            Some(control) => control.check_and_now()?,
+            None => Instant::now(),
+        };
+        if now >= self.deadline {
             return Err(Error::TraversalLimitExceeded(
                 "temporal query deadline".into(),
             ));
@@ -209,6 +214,7 @@ impl<'a, 'db> Backend<'a, 'db> {
         identity: Key,
         budget: &Budget,
         decode: fn(&[u8], &Budget) -> crate::Result<Accounted<T>>,
+        indexed: impl FnOnce(&interval_index::Head) -> Option<(T, usize)>,
     ) -> crate::Result<Option<Accounted<T>>> {
         self.check()?;
         #[cfg(feature = "query-profiling")]
@@ -226,6 +232,14 @@ impl<'a, 'db> Backend<'a, 'db> {
                     let _raw = budget.reserve(head.cost())?;
                     let payload = head.payload(identity, bound).map_err(error)?;
                     self.check()?;
+                    // Preserve the metadata and raw reservations above. If
+                    // the full decoded charge does not fit, let the codec
+                    // reclaim or fail at its original field-by-field boundary.
+                    if let Some((value, bytes)) = indexed(head) {
+                        if bytes <= budget.available() {
+                            return Ok(Some(Accounted::new(value, budget.reserve(bytes)?)));
+                        }
+                    }
                     return payload
                         .map(|bytes| {
                             #[cfg(feature = "query-profiling")]
@@ -359,7 +373,7 @@ impl<'a, 'db> Backend<'a, 'db> {
             crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
             return Ok(present);
         }
-        let vertex = self.load_vertex(id, budget)?;
+        let vertex = self.load_memo_vertex(id, budget)?;
         let present = vertex.is_some();
         self.memo
             .vertices
@@ -368,31 +382,79 @@ impl<'a, 'db> Backend<'a, 'db> {
         Ok(present)
     }
 
-    // Both traversals and property projection validate the same revision.
-    fn load_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
-        let Some(vertex) = self.record(Key::Vertex(id), budget, codec::decode_vertex_accounted)?
-        else {
-            return Ok(None);
-        };
-        if vertex.id != id {
-            return Err(error(TemporalStoreError::Corrupt));
+    fn load_memo_vertex(
+        &self,
+        id: u64,
+        budget: &Budget,
+    ) -> crate::Result<Option<Accounted<MemoVertex>>> {
+        let vertex = self.record(
+            Key::Vertex(id),
+            budget,
+            |bytes, budget| {
+                codec::decode_vertex_accounted(bytes, budget).map(|v| v.map(MemoVertex::Owned))
+            },
+            |head| head.vertex().map(|(_, bytes)| (MemoVertex::Indexed, bytes)),
+        )?;
+        if let Some(MemoVertex::Owned(v)) = vertex.as_deref() {
+            if v.id != id {
+                return Err(error(TemporalStoreError::Corrupt));
+            }
+            validate_vertex(v)?;
         }
-        validate_vertex(&vertex)?;
-        Ok(Some(vertex))
+        Ok(vertex)
+    }
+
+    fn resolve_vertex(
+        &self,
+        id: u64,
+        vertex: Option<Accounted<MemoVertex>>,
+    ) -> crate::Result<Option<Accounted<Cow<'_, Vertex>>>> {
+        let Some(v) = vertex else { return Ok(None) };
+        let value = match v.value {
+            MemoVertex::Owned(vertex) => Cow::Owned(vertex),
+            MemoVertex::Indexed => {
+                let Some(interval_index::Access::Head(head)) = self.view.indexed(Key::Vertex(id))
+                else {
+                    return Err(error(TemporalStoreError::Corrupt));
+                };
+                let (vertex, _) = head
+                    .vertex()
+                    .ok_or_else(|| error(TemporalStoreError::Corrupt))?;
+                Cow::Borrowed(vertex)
+            }
+        };
+        Ok(Some(Accounted::new(value, v.charge)))
+    }
+
+    fn load_vertex(
+        &self,
+        id: u64,
+        budget: &Budget,
+    ) -> crate::Result<Option<Accounted<Cow<'_, Vertex>>>> {
+        self.resolve_vertex(id, self.load_memo_vertex(id, budget)?)
     }
 }
 impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
     fn get_vertex(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Vertex>>> {
+        Ok(self
+            .query_vertex(id, budget)?
+            .map(|v| v.map(Cow::into_owned)))
+    }
+    fn query_vertex(
+        &self,
+        id: u64,
+        budget: &Budget,
+    ) -> crate::Result<Option<Accounted<Cow<'_, Vertex>>>> {
         self.check()?;
         let cached = self.memo.vertices.borrow_mut().get(id, budget);
         if let Some(vertex) = cached {
             #[cfg(feature = "query-profiling")]
             crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
-            return Ok(vertex);
+            return self.resolve_vertex(id, vertex);
         }
-        let vertex = self.load_vertex(id, budget)?;
+        let vertex = self.load_memo_vertex(id, budget)?;
         self.memo.vertices.borrow_mut().retain(id, &vertex, budget);
-        Ok(vertex)
+        self.resolve_vertex(id, vertex)
     }
     fn get_edge(&self, id: u64, budget: &Budget) -> crate::Result<Option<Accounted<Edge>>> {
         self.check()?;
@@ -402,7 +464,11 @@ impl<'a, 'db> QueryReadBackend for Backend<'a, 'db> {
             crate::query_profile::read_event(crate::query_profile::ReadEvent::CacheHit);
             return Ok(edge);
         }
-        let Some(edge) = self.record(Key::Edge(id), budget, codec::decode_edge_accounted)? else {
+        let Some(edge) =
+            self.record(Key::Edge(id), budget, codec::decode_edge_accounted, |_| {
+                None
+            })?
+        else {
             self.memo.edges.borrow_mut().retain(id, &None, budget);
             return Ok(None);
         };

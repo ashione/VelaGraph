@@ -20,6 +20,8 @@ const (
 var traceNames = [traceKinds]string{"read", "commit", "probe"}
 
 type tracePoint struct {
+	RustCPUNS                                                      int64
+	Commit                                                         *vg.TemporalCommitTrace
 	Kind                                                           string
 	Worker                                                         int
 	ID, RequestID, Version                                         uint64
@@ -42,6 +44,8 @@ type traceCount struct {
 }
 
 type traceLane struct {
+	cpu                         cpuSummary
+	profile                     *commitProfile
 	worker                      int
 	kind                        string
 	seconds                     []tracePoint
@@ -71,6 +75,9 @@ func newTraceSession(c config, duration time.Duration) *traceSession {
 		for k := 0; k < traceKinds; k++ {
 			if (k == traceRead) == (i < c.Concurrency) && w.rate > 0 {
 				w.lanes[k] = &traceLane{worker: i, kind: traceNames[k], seconds: make([]tracePoint, seconds)}
+				if k == traceCommit {
+					w.lanes[k].profile = &commitProfile{}
+				}
 			}
 		}
 		t.workers = append(t.workers, w)
@@ -110,6 +117,12 @@ func (w *traceWorker) flush(next vg.TemporalHTTPTrace) {
 			}
 		} else if next.PreviousID != 0 {
 			c.WrongReceipt++
+		}
+	}
+	if p.ID == p.ServerID {
+		l.cpu.observe(p.RustNS, p.RustCPUNS)
+		if l.profile != nil {
+			l.profile.observe(&p)
 		}
 	}
 	if httpOK && p.ReceiptID == p.ID && p.DispatchNS >= 0 && p.RustNS >= 0 &&
@@ -161,6 +174,7 @@ func (w *traceWorker) observe(kind int, j job, pickup time.Time, id, version uin
 	w.pending = tracePoint{Kind: traceNames[kind], Worker: l.worker, ID: token, RequestID: id, Version: version,
 		DueNS: int64(j.i) * int64(time.Second) / int64(w.rate), ReleaseLagNS: int64(j.released.Sub(j.due)), QueueNS: int64(pickup.Sub(j.released)),
 		StartLagNS: lag, GoNS: elapsed, EncodeNS: int64(t.Encode), RoundTripNS: int64(t.RoundTrip), DecodeNS: int64(t.Decode),
+		RustCPUNS: h.RustCPUNS, Commit: h.Commit,
 		HTTPStartUnixNS: h.HTTPStartUnixNS, RustStartUnixNS: h.RustStartUnixNS, RustHandlerNS: h.RustHandlerNS,
 		GetConnNS: h.GetConnNS, WriteNS: h.WriteNS, FirstByteNS: h.FirstByteNS, DownloadNS: h.DownloadNS,
 		DispatchNS: int64(t.Dispatch), RustNS: rust, RustParseNS: h.RustParseNS, RustSerializeNS: h.RustSerializeNS,
@@ -202,6 +216,8 @@ func (a *reducer) miss(i int, due time.Duration, o *observation) {
 }
 
 type traceLaneReport struct {
+	CPU                         cpuSummary
+	CommitProfile               *commitProfileReport `json:",omitempty"`
 	Worker                      int
 	Kind                        string
 	Counts                      traceCount
@@ -284,7 +300,7 @@ func (s *traceSession) report(start time.Time, offset uint64, r, u *reducer) tra
 		}
 	}
 	for _, l := range lanes {
-		rep := traceLaneReport{Worker: l.worker, Kind: l.kind, Counts: l.counts, LongestSend: l.longestSend, LongestArrival: l.longestArrival}
+		rep := traceLaneReport{CPU: l.cpu, CommitProfile: l.profile.report(), Worker: l.worker, Kind: l.kind, Counts: l.counts, LongestSend: l.longestSend, LongestArrival: l.longestArrival}
 		for _, i := range out.Seconds {
 			if p := l.seconds[i]; p.ID != 0 {
 				rep.Samples = append(rep.Samples, p)

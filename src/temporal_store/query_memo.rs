@@ -103,9 +103,16 @@ impl<T: Clone> Memo<T> {
         self.bytes = 0;
     }
 }
+// Only the immutable view owns indexed values. A query-local marker keeps
+// their full reservation and resolves against that same view on each hit.
+#[derive(Debug, Clone)]
+pub(super) enum MemoVertex {
+    Indexed,
+    Owned(Vertex),
+}
 #[derive(Debug, Default)]
 pub(super) struct RecordMemo {
-    pub(super) vertices: RefCell<Memo<Vertex>>,
+    pub(super) vertices: RefCell<Memo<MemoVertex>>,
     pub(super) edges: RefCell<Memo<Edge>>,
 }
 impl Reclaim for RecordMemo {

@@ -3,11 +3,15 @@ package main
 import (
 	"sort"
 	"time"
+
+	vg "github.com/ashione/VelaGraph/sdk/go"
 )
 
 // Keep server subintervals paired with the SDK call that carried them.
 // A missing server header is -1, excluded from the server distribution.
 type writeSpan struct {
+	Commit                                                    *vg.TemporalCommitTrace
+	CommitCPUNS, ProbeCPUNS                                   int64
 	Version                                                   uint64
 	CommitRustNS, CommitDispatchNS, CommitRoundTripNS         int64
 	ProbeGoNS, ProbeRustNS, ProbeDispatchNS, ProbeRoundTripNS int64
@@ -118,6 +122,7 @@ type readPoint struct {
 }
 
 type readInterval struct {
+	CPU cpuSummary
 	interval
 	DispatchSamples, HistoricalVerified                                 int
 	MeanGoNS, MeanRustNS, MeanDispatchNS, MeanRoundTripNS, MeanDecodeNS int64
@@ -136,6 +141,9 @@ type writeInterval struct {
 func (b *readInterval) observe(o *observation) {
 	if !o.started || o.err != nil {
 		return
+	}
+	if t := o.timing.Trace; t.ID != 0 && t.ID == o.pair.RequestID<<1 {
+		b.CPU.observe(o.pair.RustNS, t.RustCPUNS)
 	}
 	b.MeanGoNS += o.ns
 	b.MeanRustNS += o.pair.RustNS

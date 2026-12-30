@@ -15,15 +15,40 @@ pub(super) const ENTRY_BYTES: usize = size_of::<Key>() + size_of::<Run>();
 pub(super) struct Head {
     version: u64,
     ordinal: u32,
-    bytes: Arc<[u8]>,
+    // The cost and thin Arc replace the original two-word Arc<[u8]>.
+    // Keep the logical metadata charge independent of the cached value.
+    cost: usize,
+    data: Arc<HeadData>,
+}
+struct HeadData {
+    bytes: Box<[u8]>,
+    vertex: Option<Box<(Vertex, usize)>>,
 }
 impl Head {
+    // Decode the same canonical bytes once at publication. Skip caching if
+    // the decoded charge plus the wire payload exceeds the small head cap.
+    // A failed optimization never changes commit or read error handling.
+    fn small_vertex(key: Key, bytes: &[u8]) -> Option<Box<(Vertex, usize)>> {
+        let Key::Vertex(id) = key else { return None };
+        let payload = decode_assertion(bytes).ok()?.1?;
+        let budget = crate::query_memory::Budget::new(MAX_HEAD_BYTES.checked_sub(bytes.len())?);
+        let vertex = codec::decode_vertex_accounted(payload, &budget).ok()?;
+        if vertex.id != id {
+            return None;
+        }
+        validate_vertex(&vertex).ok()?;
+        let charge = vertex.accounted_bytes();
+        Some(Box::new((vertex.value, charge)))
+    }
+    pub fn vertex(&self) -> Option<(&Vertex, usize)> {
+        self.data.vertex.as_deref().map(|(v, n)| (v, *n))
+    }
     pub fn cost(&self) -> usize {
-        REVISION_KEY_LEN + self.bytes.len()
+        self.cost
     }
     pub fn payload(&self, key: Key, version: u64) -> Result<Option<&[u8]>> {
         let bytes = revision_key_bytes(key, self.version, self.ordinal);
-        decode_revision(&bytes, &self.bytes, version).map(|(_, payload)| payload)
+        decode_revision(&bytes, &self.data.bytes, version).map(|(_, payload)| payload)
     }
 }
 
@@ -108,7 +133,11 @@ impl Table {
             let head = (encoded[i].len() <= MAX_HEAD_BYTES).then(|| Head {
                 version,
                 ordinal: i as u32,
-                bytes: Arc::from(encoded[i].as_slice()),
+                cost: REVISION_KEY_LEN + encoded[i].len(),
+                data: Arc::new(HeadData {
+                    bytes: encoded[i].as_slice().into(),
+                    vertex: Head::small_vertex(key, &encoded[i]),
+                }),
             });
             map.insert(key, Run { start, valid, head });
         }

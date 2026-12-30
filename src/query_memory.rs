@@ -43,7 +43,7 @@ impl Budget {
     pub(crate) fn available(&self) -> usize {
         self.0.limit - self.0.used.get()
     }
-    pub(crate) fn reserve(&self, bytes: usize) -> Result<Reservation> {
+    fn charge(&self, bytes: usize) -> Result<()> {
         if bytes > self.available() {
             let reclaim = self.0.reclaimer.borrow().as_ref().and_then(Weak::upgrade);
             if let Some(reclaim) = reclaim {
@@ -60,6 +60,10 @@ impl Budget {
         }
         self.0.used.set(used);
         self.0.peak.set(self.0.peak.get().max(used));
+        Ok(())
+    }
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<Reservation> {
+        self.charge(bytes)?;
         Ok(Reservation {
             budget: self.clone(),
             bytes,
@@ -85,8 +89,7 @@ pub(crate) struct Reservation {
 impl Reservation {
     pub(crate) fn grow(&mut self, bytes: usize) -> Result<()> {
         let target = add(self.bytes, bytes)?;
-        let mut extra = self.budget.reserve(bytes)?;
-        extra.bytes = 0;
+        self.budget.charge(bytes)?;
         self.bytes = target;
         Ok(())
     }
