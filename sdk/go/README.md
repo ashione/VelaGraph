@@ -189,6 +189,15 @@ through body download and response decoding as Go durations. The round trip
 includes `result.RustNS` (server execution in nanoseconds). Local timing is
 excluded from JSON. See the [timing boundaries](../../docs/benchmarks/temporal-mixed.md#separating-load-generator-delay-from-service-time).
 
+For [paired HTTP diagnostics](../../docs/benchmarks/temporal-mixed.md#paired-http-diagnostics),
+pass `WithTemporalTrace(ctx, uniqueNonzeroToken)` to Read or CommitWithTiming.
+Check the echoed ID in Timing.Trace. Match PreviousID with a previous call
+before using its socket timings. A zero ID or negative duration indicates
+missing telemetry on a traced request. Zero as the requested token disables
+the feature. No additional request is issued. The compact read decoder
+handles integer, Boolean, null and missing cells. Other wire shapes use
+the full JSON decoder and both paths validate the result against the query.
+
 A nil Version resolves the head once. Pass a pointer to a local version for
 a historical read. Each call returns the full bounded result in
 [walk order](../../docs/TEMPORAL_WALKS.md). Missing cells are nil. A stored

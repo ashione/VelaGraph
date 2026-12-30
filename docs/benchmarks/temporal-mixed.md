@@ -332,8 +332,9 @@ After both streams drain, the reducer selects exact nearest ranks
 quarter populations. It reads one encoded column window at a time and
 uses three 65,536-counter histograms for up to four 16-bit passes.
 This preserves nanoseconds and signed paired differences. No rounding
-or averaging of local percentiles is involved. The only growing output
-metadata is at most 3,600 compact second summaries per stream per phase.
+or averaging of local percentiles is involved. The basic report retains up to 3,600
+compact second summaries per stream per phase. Optional paired traces
+have a separate bound described below.
 JSON encoding and the Python runner also need memory for that bounded
 report. These are storage bounds for the sample collector, not a hard
 RSS guarantee for either process. `elapsed_s` includes request drain.
@@ -358,6 +359,99 @@ GC pause and sampled runnable-wait counts include only histogram buckets
 whose lower bounds are at least 1 ms. Reported maximum buckets are lower
 bounds, zero if no such bucket increased. These deltas can straddle
 cohorts. They cannot assign causality to an individual request.
+
+## Paired HTTP diagnostics
+
+Append `-trace` to the Go flags in the hour command. This also works with
+the short controls. The workload, queue capacities, age check, timeout,
+reference comparison and qualification gates are unchanged. The trace
+adds HTTP headers, callbacks and bounded per-worker storage. Report its
+overhead with the same build and workload with tracing disabled.
+
+Each successful read or visibility probe uses token `request_id * 2`.
+The corresponding commit uses `request_id * 2 + 1`. A probe shares the
+update's scheduled time and request ID. Each worker holds one outstanding
+receipt. Only a subsequent valid reply on the same HTTP/1.1 connection
+can report the preceding send. A complete write requires matching status,
+token, Content-Length, body and successful flush. No additional call closes
+the last receipt. Missing hooks, a lost connection, an unsupported response
+or a terminal token can leave gaps. Inspect Calls, Succeeded, ServerMatched,
+HTTPComplete, Receipts, Complete and WrongReceipt separately. Every sum
+in Counts uses the same Complete population.
+
+* DueNS is relative to phase start. ReleaseLagNS ends at producer release,
+  QueueNS at worker pickup, StartLagNS at SDK entry. The difference includes
+  worker setup. Probe StartLagNS also includes the commit. These are elapsed
+  intervals and do not measure CPU time. Unissued IDs have no HTTP timing.
+* GetConnNS, WriteNS, FirstByteNS and DownloadNS split RoundTripNS at
+  GotConn, WroteRequest and GotFirstResponseByte. WroteRequest may precede
+  a transport flush. DecodeNS includes validation. SDK wall time includes
+  additional bookkeeping and excludes the synthetic result comparison.
+* RustHandlerNS starts during request parts extraction and ends at response
+  readiness. It includes dispatch to a blocking worker, parse, query or
+  commit, serialization, asynchronous resumption and framework work.
+  ToWriteNS ends at the first socket write attempt. SendNS ends when the
+  socket accepts the final bytes. It includes pending and rescheduling.
+  These stages overlap client HTTP time. Neither the write nor its flush
+  observes peer receipt. Epoch anchors support approximate local alignment
+  only. Do not add nested stages or assign the remainder to the network.
+* Per worker and operation, retain one maximum successful SDK duration
+  per scheduled second (at most 3,600). Export up to 64 shared seconds by
+  unserved count then read response P99, both endpoints, each lane's
+  worst SDK second, and per-lane maxima for send and scheduled response.
+  Export the first 128 missed IDs per stream. Counts still cover the
+  entire phase. These selected samples cannot estimate quantiles.
+* The parent keeps the largest 5 ms polling interval per elapsed client
+  second for up to 8,192 seconds. This signal can show concurrent delays.
+  The built-in diagnostic pauses also block that poller. A long gap alone
+  cannot identify the underlying system event.
+
+Run the checker on the traced report. Exit codes follow the soak checker.
+It also verifies trace coverage accounting, token identity, retained second
+selection, time partitions and the missed-request sample against the stream
+totals. It exports one row per unique retained call, including maxima.
+Missing telemetry stays visible in the coverage counts.
+
+```sh
+python3 scripts/check_temporal_trace.py target/hour.json --hour \
+  --samples target/paired.csv
+```
+
+### Local traced hour, 2026-12-30
+
+On one Apple M2 Pro host (12 logical CPUs, Darwin arm64, Rust 1.95.0
+release, Go 1.23.2), compare one continuous hour per revision with the
+profile above. Revision `0aa18a8` used the previous client, `a3994de`
+enabled `-trace` and the compact response decoder. Both missed arrivals.
+Neither establishes zero-loss capacity.
+
+| Metric | Previous | Traced |
+|---|---:|---:|
+| Missed reads / writes | 41 / 0 | 3,384 / 1 |
+| Verified operations/s including drain | 10,049.988 | 10,049.059 |
+| Read response p99 from schedule (ms) | 33.633 | 20.677 |
+| Worst scheduled second read response p99 (ms) | 248.994 | 259.521 |
+| Read SDK decode p99 (ms) | 0.157 | 0.018 |
+| Average client / server CPU cores | 1.222 / 1.850 | 0.761 / 1.832 |
+
+The traced run had 238 full-queue reads and 3,146 reads expiring in the
+queue in seconds 2054 and 3365. They coincided with the two longest
+parent polling gaps. A 277.087 ms Rust commit alone exceeded the 20 ms
+write spacing plus 250 ms queue budget in second 1299. Its 0.304 ms probe
+followed that overrun. The traced run matched 36,356,605 of 36,356,614
+HTTP calls to socket completions with nine terminal gaps. The strongest
+300-second phase changed from scheduled second 227 to 102 modulo 300.
+Each had ten of twelve seconds above 50 ms read response p99.
+None of the new losses fell within two seconds of the new phase.
+
+Two 15-second runs per configuration in mirrored order (standard decoder
+with tracing, compact with tracing, compact without tracing, then reverse)
+had zero misses. Average client CPU cores across the pairs were 1.178,
+0.769 and 0.711 respectively. To run the standard decoder comparison,
+use a local Go build overlay omitting the compact branch of
+`decodeTemporalReply`. These short runs expose overhead. Timing variation
+and different measurement windows preclude attributing the hour-to-hour
+change in losses to a single code change.
 
 ## Service and verification boundary
 

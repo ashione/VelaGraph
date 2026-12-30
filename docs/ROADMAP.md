@@ -23,6 +23,9 @@ supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
 over one V/T using indexed traversal and filtered neighborhood pages.
 The [mixed temporal benchmark](benchmarks/temporal-mixed.md) uses the Go SDK
 and a separate loopback HTTP example to measure reads during ingestion.
+Optional `-trace` pairs bounded Go and Rust timing samples through socket writes.
+The traced 10,000 read/s and 50 write/s hour missed arrivals. Zero-loss
+capacity at this rate remains unverified.
 Managed reads and traversal queries retain their existing contracts.
 
 
