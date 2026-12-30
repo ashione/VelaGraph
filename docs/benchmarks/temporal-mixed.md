@@ -46,8 +46,8 @@ done
 Run `target/temporal-mixed -help` for flags. The runner's own deadline is
 180 seconds including setup and drain. Set `--timeout SECONDS` before
 `--` for longer experiments. The Go per-call timeout defaults to 2 seconds.
-The driver rejects more than 250,000 initial edges, more than 500,000
-scheduled arrivals across both phases, or an invalid shape or rate.
+The driver rejects more than 250,000 initial edges, a phase longer than
+one hour, or an invalid shape or rate. Sample storage is windowed.
 
 ## Workload and independent checks
 
@@ -225,7 +225,7 @@ path. A one-revision prefix needs no interval index. See the
 ## Sustained load check
 
 Run each rate at least twice with the same graph and worker count. Keep
-failed samples. For example, using the 500,000 arrival limit per invocation:
+failed samples. For example, to compare shorter measurements:
 
 ```sh
 for rate in 10000 11000 12000; do
@@ -239,7 +239,7 @@ for rate in 10000 11000 12000; do
 done
 ```
 
-To check read backlog with longer windows under the same arrival limit,
+To check read backlog with longer windows,
 repeat the command twice at 9,000 reads/s for 50 seconds and twice at
 10,000 reads/s for 40 seconds. Keep the 3-second warm-up and all other
 options unchanged. The read queues hold 2,250 and 2,500 arrivals
@@ -255,6 +255,109 @@ rate across repeats, the worst full-window arrival-to-response p99 and the
 next failed rate. These thresholds are experiment choices. A short clean
 run can still include long queue spikes. Check a longer window separately
 and apply any workload-specific latency objective before sizing a system.
+
+### Continuous one-hour run
+
+From the repo root, build the two binaries as above. Use an unused path
+for the timeline. The outer runner deadline includes setup, measurement,
+drain and final statistics. This longer deadline leaves the 2-second SDK
+timeout, 250 ms dispatch policy and synchronous commits unchanged.
+
+```sh
+python3 scripts/bench_temporal_mixed.py --timeout 4100 -- \
+  -seed 364 -roots 32 -fanout 64 -selectivity 50 -filtered-pct 80 \
+  -historical-pct 20 -concurrency 8 -read-rate 10000 -update-rate 50 \
+  -warmup 3s -duration 3600s -queue-window 250ms -progress > target/hour.json
+python3 scripts/check_temporal_soak.py --hour target/hour.json \
+  --timeline target/hour-seconds.csv
+```
+
+Save the first command's exit code and check the JSON even on failure.
+Use a host that stays awake. On macOS you can prefix the first command
+with `caffeinate -i` to hold an idle sleep assertion for just this command.
+A lid close, clock step or system suspend can still interrupt a run.
+The parent polls both wall and monotonic clocks. `--hour` also requires a
+full client lifetime and rejects a maximum absolute clock divergence
+over 250 ms or missing clock evidence. This additional continuity check
+leaves the throughput, failure and tail gates unchanged. Process scheduling
+gaps affect both clocks and can still cause real failures.
+The second command checks the fixed configuration, fixture, counts,
+probe coverage, version chain, timings, queue sizes and per-second totals.
+It returns 0 for one passing measurement, 1 for a failed or diagnostic
+run and 2 for inconsistent data. Without `--hour`, it accepts other shapes
+from the same instrumented client and server. Use the same commands with
+9,000 reads/s and 50 seconds for the shorter comparison. Omit `--hour` in
+that case. A single passed hour is evidence for the measured interval.
+Repeat independently before claiming repeatability at that duration.
+
+One driver, one fresh service and one database stay live throughout the run.
+Exactly 36,000,000 reads and 180,000 updates are scheduled during measurement.
+Each acknowledged commit triggers a separate verification read. These
+probes and the 30,150 warm-up arrivals are excluded from measured throughput.
+No rollovers, restarts, history pruning or per-window pauses occur.
+The HTTP example opts into the
+[interval index](../TEMPORAL_STORE.md#optional-interval-index-for-long-histories).
+After thousands of replacements, the T=9 reads can skip whole consecutive
+runs of inapplicable revisions. Without an index, the scan can exceed the
+4,096-operation ceiling. The index keeps that ceiling, charges visited
+entries and raw records, and leaves V, T and the verification model intact.
+It starts cold on reopen.
+
+### Bounded statistics and exact ranks
+
+The open-loop schedule uses one absolute clock per phase. Each stream
+reuses at most four one-second arrays of observations. The arrays store
+results only. The independent bounded job channels still have 2,500 and
+13 slots at 10,000/50 with a 250 ms queue window. Every attempted or
+rejected job writes exactly one slot in its scheduled second. The last
+completion of that second wakes a reducer, which consumes windows in
+order. A late call can complete in a later second without changing its
+cohort. The producer can use the next array immediately. If all four
+are still busy it records a statistics stall, waits for a safe slot and
+keeps the original clock and expiry rules. Even one such stall invalidates
+the run. No missing or overwritten samples can count as successes.
+
+Each reducer sorts its own columns per window. It appends signed-order,
+delta-encoded columns with lengths, predecessor links and checksums to
+one private scratch file. The runner gives each invocation a temporary
+working directory. Direct CLI use requires a writable current directory.
+Scratch disk grows with arrivals. At these rates budget several GiB for
+unusual inputs, plus space for RocksDB and the report. The phase reports
+`rank_scratch_bytes`. Files are removed on normal completion, including
+reported errors. The runner also cleans its temporary directory on exit.
+I/O or integrity failures invalidate the result.
+
+After both streams drain, the reducer selects exact nearest ranks
+`ceil(p*N/100)` across all observations, including the two scheduled
+quarter populations. It reads one encoded column window at a time and
+uses three 65,536-counter histograms for up to four 16-bit passes.
+This preserves nanoseconds and signed paired differences. No rounding
+or averaging of local percentiles is involved. The only growing output
+metadata is at most 3,600 compact second summaries per stream per phase.
+JSON encoding and the Python runner also need memory for that bounded
+report. These are storage bounds for the sample collector, not a hard
+RSS guarantee for either process. `elapsed_s` includes request drain.
+`statistics_s` measures the subsequent reduction and scratch cleanup.
+
+Inspect the entire timeline as well as the last-quarter qualification.
+For a whole hour, independent read and write gates use the last 900
+scheduled seconds. The checker also compares their decisions against
+exact counts over 5 ms and 50 ms. A passing quarter can include individual
+one-second spikes. Under `read_seconds` and `update_seconds`, quantiles
+group attempts by scheduled second. Failed attempts remain in call and
+schedule latency. Unserved arrivals contribute to release latency and
+failure counts. Update response latency stops at commit return. Visibility
+includes the independent probe, with a separate arrival-to-visible metric.
+The CLI prints optional `-progress` counts to stderr.
+
+For diagnosis, compare per-second release, queue and response tails,
+the slowest paired read samples, Rust dispatch and query means, and
+historical versus current Rust cost. `Runtime` records Go process-wide
+deltas between reducer samples, with `SampleNS` measured from phase start.
+GC pause and sampled runnable-wait counts include only histogram buckets
+whose lower bounds are at least 1 ms. Reported maximum buckets are lower
+bounds, zero if no such bucket increased. These deltas can straddle
+cohorts. They cannot assign causality to an individual request.
 
 ## Service and verification boundary
 

@@ -51,19 +51,30 @@ class Child:
         self.resources = resources
         self.log = Path(directory) / (name + ".out")
         with self.log.open("wb") as out:
-            self.start = time.monotonic()
+            self.wall_start = time.time()
+            self.start = self.last_poll = time.monotonic()
+            self.clock_gap = self.max_poll = 0.0
             self.proc = subprocess.Popen(command, stdout=out, cwd=directory)
 
     def finished(self):
         if self.proc.returncode is None:
+            # The workload's monotonic clock may stop during host sleep.
+            # Check for wall-clock discontinuities from the parent process
+            # without changing the client's schedule or either timeout.
+            now = time.monotonic()
+            wall = time.time() - self.wall_start
+            self.clock_gap = max(self.clock_gap, abs(wall - (now - self.start)))
+            self.max_poll = max(self.max_poll, now - self.last_poll)
+            self.last_poll = now
             pid, status, usage = os.wait4(self.proc.pid, os.WNOHANG)
             if not pid:
                 return False
             self.proc.returncode = os.waitstatus_to_exitcode(status)
-            elapsed = time.monotonic() - self.start
+            elapsed = now - self.start
             cpu = usage.ru_utime + usage.ru_stime
             self.resources[self.name] = dict(
-                exit_code=self.proc.returncode, elapsed_s=elapsed,
+                exit_code=self.proc.returncode, elapsed_s=elapsed, wall_elapsed_s=wall,
+                max_clock_divergence_s=self.clock_gap, max_poll_gap_s=self.max_poll,
                 user_cpu_s=usage.ru_utime, system_cpu_s=usage.ru_stime,
                 cpu_s=cpu, cpu_s_per_elapsed_s=cpu / elapsed,
                 peak_rss_bytes=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
