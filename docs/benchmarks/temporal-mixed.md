@@ -538,6 +538,108 @@ and verifies the reopened data. Across four runs, the median of the paired
 wall p50 differences was 1.67 µs with statistics off and 6.00 µs with
 statistics on. This is typical overhead on this host, not a tail bound.
 
+## RocksDB write phases and wakeup gaps
+
+The optional `velagraph/rocksdb-profile` feature compiles a C++20 bridge against
+the public headers shipped with the locked librocksdb-sys (RocksDB 11.8.1).
+Use the matching bundled library. The bridge verifies the version, snapshots
+the calling thread's PerfContext and IOStatsContext on both sides of the
+single synchronous write, and restores the prior perf level on scope exit.
+It never resets the counters. The store must also enable statistics and
+the call must be traced. A missing observation never triggers a second
+write. The default build needs no bridge.
+
+```sh
+cargo build --release --locked -p replicated-graph --example temporal_http --features velagraph/rocksdb-profile
+(cd sdk/go && go build -o ../../target/temporal-mixed ./cmd/temporal-mixed)
+python3 -B scripts/bench_temporal_mixed.py --timeout 4100 --profile-commits --watch-stalls -- \
+  -seed 364 -roots 32 -fanout 64 -selectivity 50 -filtered-pct 80 -historical-pct 20 \
+  -concurrency 8 -read-rate 10000 -update-rate 50 -warmup 3s -duration 3600s \
+  -queue-window 250ms -progress -trace > target/rocks-hour.json
+python3 -B scripts/check_temporal_soak.py --hour target/rocks-hour.json
+python3 -B scripts/check_temporal_trace.py --hour --profile --rocks target/rocks-hour.json
+cargo test --release --locked -p velagraph --features rocksdb-profile --test temporal_commit_profile -- --ignored --nocapture
+```
+
+The optional `X-Velagraph-Rocks-Ns` header starts with the same commit token.
+The following 18 unsigned fields are in wire order. Two are byte counts.
+The SDK omits the array if parsing or identity checks fail.
+
+| Zero-based indices | Fields | Interpretation |
+|---|---|---|
+| 0–3 | WalGroup, WriteThreadWait, MemTable, WriteDelay | WAL group including sync, instrumented write-thread waits, MemTable work, foreground write stalls or throttling |
+| 4–7 | ScheduleFlushCompaction, PrePost, DBMutex, DBCondition | Switching or scheduling, write bookkeeping and instrumented mutex or condition waits |
+| 8–11 | FileWrite, FileSync, PrepareWrite, RangeSync | Timed file append/write path, sync, preparation and range sync |
+| 12–14 | Allocate, FileOpen, FileRead | File allocation, opening and reading |
+| 15–17 | BytesWritten, BytesRead, FileWriteCPU | Two byte counts, then CPU ns for timed file writes including sync where supported |
+
+These intervals overlap. File counters cover all files on this thread,
+including calls surrounding Append. They carry no filename. Background
+compactions have separate threads. A zero delay counter means no measured
+foreground delay in that scope. `WalNonSync` subtracts the DB-local single
+WAL sync observation from that request's group time and includes assembly
+and other work. Inverted or incomplete pairs are counted separately.
+The file and group clocks can differ in precision and source. In particular,
+the Darwin build can use calendar time inside RocksDB. The outer Rust
+elapsed clock is monotonic. `CommitProfile.Rocks` records bounded histogram
+upper endpoints, counts, sums and raw maxima, with their paired requests
+in `RocksSlowest`. The original soak gates use exact ranks.
+
+Tracing adds a 5 ms Go heartbeat. With `--watch-stalls`, Rust also records
+the largest dedicated-thread and Tokio sleep gaps over approximately one
+second per record, for at most 8,192 records. Windows may have different
+origins. Match intervals by endpoint Unix time and measured gap. The parent
+retains the largest interval between its own polls. A gap includes the
+requested delay. Samples may be absent if a watcher also stalled. On macOS
+the dedicated thread samples the registered local writer after 5 ms,
+up to 201 observations per window. Other platforms return unknown state.
+A running or runnable state does not prove CPU execution. An uninterruptible
+state alone cannot identify a device. The recorder never enumerates threads.
+For separate controls, add `--pause-process server --pause-at-ms 5600 --pause-ms 90`
+before the separator and use a 7-second measurement. Repeat with `client`.
+The parent sleeps during this diagnostic pause. Never count those controls
+as a qualifying measurement.
+
+### One continuous hour with write profiling
+
+The release run at `8e58741` used the same M2 Pro and parameters as
+`35f9fd8`. Single-direction expansion now appends ordered edge IDs,
+falling back to the map on duplicates or disorder. Both-direction scans
+keep the map. The writer reserves batch space, uses fixed revision keys
+and pinned reads, and reuses the committed sequence under the writer lock.
+One synced WAL batch, the expected version check, the probe, the 2,500/13
+slots, the 250 ms expiry and all acceptance checks remain in place.
+
+| Metric | Earlier hour | New hour |
+|---|---:|---:|
+| Unserved reads / writes | 8,100 / 55 | 0 / 0 |
+| Successful operations per second including drain | 10,047.7344 | 10,049.9996 |
+| Scheduled read response p99, ms | 29.5241 | 6.8781 |
+| Go read / Rust read p99, ms | 0.7458 / 0.2250 | 0.6191 / 0.1883 |
+| Rust commit / scheduled visibility p99, ms | 0.7300 / 4.3291 | 0.5793 / 2.5572 |
+| Longest synchronous write, ms | 943.5456 | 91.2443 |
+| Seconds / minutes with read response p99 over 50 ms | 147 / 13 | 63 / 0 |
+
+All 36 million reads and 180,000 writes with readbacks passed. All
+180,000 commits had paired counter deltas and one WAL sync observation.
+The longest write had 86.913 ms of file write time and 4.269 ms of file
+sync time. The next commit had 0.048 and 86.451 ms respectively. Both
+writers used under 0.2 ms of CPU in the write and had only uninterruptible
+state samples. No instrumented write-thread wait or write delay was recorded.
+These observations support file-path waiting in this run. The older 338
+and 943 ms calls lacked the counters to resolve their cause.
+
+Using a window of two seconds on either side of Unix seconds congruent
+to 60 modulo 300, 5,768 of the older missed reads occurred outside
+these windows. Of those, 1,356 fell within two seconds of Unix seconds
+congruent to 23 modulo 60. In the new hour the respective windows contained
+slow seconds in 12/12 and 19/60 cycles. A slow second has scheduled read
+response p99 over 50 ms. All 63 slow seconds had start-lag p99 over 50 ms.
+The highest start lag was 239.772 ms. The final quarter's start-lag p99
+was 9.791 ms against 4.722 ms in the first quarter. The run met the
+original gates, with recurring tail spikes and little headroom at the peak.
+Different scheduling and I/O conditions limit attribution across runs.
+
 ## Service and verification boundary
 
 The example requires a new path, binds only 127.0.0.1 on a random port and

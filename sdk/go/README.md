@@ -204,6 +204,9 @@ by encoding, writer lock, preparation, RocksDB write, interval index and
 revision cache. IndexLockNS belongs to interval index time. Start the
 example with `--profile-commits` after the database path for WALSyncNS
 within the write stage. Missing CPU or sync times are -1 on traced calls.
+The optional `Trace.Commit.Rocks` array carries 18 thread-local counters
+from a server built with `velagraph/rocksdb-profile`. A nil array means
+unavailable. See the [wire order and units](../../docs/benchmarks/temporal-mixed.md#rocksdb-write-phases-and-wakeup-gaps).
 See [profiling and controls](../../docs/benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).
 
 A nil Version resolves the head once. Pass a pointer to a local version for

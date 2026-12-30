@@ -290,6 +290,45 @@ def check_profiles(m, cfg, offset, rocks=False):
     return out
 
 
+def check_watch(data, offset, hour):
+    """Validate optional observations without using timing gaps as a gate."""
+    w = data["workload"]
+    ranges = []
+    phases = [(offset, w["measurement"])]
+    if w["config"]["Warmup"]:
+        phases.append((0, w["warmup"]))
+    for base, phase in phases:
+        t = phase["trace"]
+        check(t["HeartbeatPeriodNS"] == 5_000_000 and
+              len(t["Heartbeat"]) == len(phase["read_seconds"]), "Go heartbeat shape")
+        for item in t["Heartbeat"]:
+            gap, end = item["GapNS"], item["EndUnixNS"]
+            check(type(gap) is int and type(end) is int and
+                  ((gap == end == 0) or (gap > 0 and end > 0)), "Go heartbeat gap")
+        lo = base + phase["reads"]["Offered"]
+        ranges.append(range(lo+1, lo+phase["updates"]["Offered"]+1))
+
+    windows = data.get("watch")
+    check(isinstance(windows, list) and len(windows) <= 8192, "watch window bound")
+    check(not hour or windows, "missing hour observations")
+    previous = -1
+    for row in windows:
+        second = row["second"]
+        check(type(second) is int and previous < second < 8192, "watch window order")
+        previous = second
+        for k in ("dedicated", "runtime"):
+            gap, end = row[k]["gap_ns"], row[k]["end_unix_ns"]
+            check(type(gap) is int and type(end) is int and
+                  ((gap == end == 0) or (gap > 0 and end > 0)), "Rust wakeup gap")
+        check(isinstance(row["samples"], list) and len(row["samples"]) <= 201, "writer sample bound")
+        for point in row["samples"]:
+            token = point["token"]
+            check(type(token) is int and token % 2 and any(token//2 in ids for ids in ranges),
+                  "writer sample token")
+            check(point["state"] in ("running_or_runnable", "uninterruptible", "waiting", "other", "unknown")
+                  and point["age_ns"] >= 5_000_000 and point["unix_ns"] > 0, "writer sample")
+
+
 def validate(data, hour=False, profile=False, rocks=False):
     check(not rocks or profile, "--rocks requires --profile")
     summary = audit(data, hour)
@@ -308,6 +347,8 @@ def validate(data, hour=False, profile=False, rocks=False):
     summary["measurement"]["trace"] = totals
     if profile:
         summary["measurement"]["profile"] = check_profiles(w["measurement"], w["config"], offset, rocks)
+    if data.get("environment", {}).get("watch_stalls"):
+        check_watch(data, offset, hour)
     return summary, points
 
 
