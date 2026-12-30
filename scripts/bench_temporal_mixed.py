@@ -40,7 +40,7 @@ def environment(args, home):
                 python=sys.version.split()[0], go=output("go", "version"),
                 rustc=output("rustc", "--version"), revision=output("git", "rev-parse", "HEAD"),
                 dirty=None if status is None else bool(status), build_profile=args.build_profile,
-                client_args=args.flags)
+                client_args=args.flags, profile_commits=args.profile_commits)
 
 
 class Child:
@@ -123,7 +123,10 @@ class Child:
 def run(args, directory, report):
     deadline = time.monotonic() + args.timeout
     resources = report["resources"]
-    server = Child([args.server, Path(directory) / "db"], directory, "server", resources)
+    server_args = [args.server, Path(directory) / "db"]
+    if args.profile_commits:
+        server_args.append("--profile-commits")
+    server = Child(server_args, directory, "server", resources)
     client = None
     try:
         while not server.finished():
@@ -171,6 +174,8 @@ def main():
     parser.add_argument("--client", type=Path, default=ROOT / "target/temporal-mixed")
     parser.add_argument("--build-profile", default="release")
     parser.add_argument("--timeout", type=int, default=180, help="total run deadline in seconds")
+    parser.add_argument("--profile-commits", action="store_true",
+                        help="enable DB-local RocksDB statistics for traced WAL sync measurements")
     parser.add_argument("--pause-process", choices=("client", "server"),
                         help="diagnostic only: suspend this child once, then resume it")
     parser.add_argument("--pause-at-ms", type=int, default=2000,

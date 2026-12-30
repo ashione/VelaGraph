@@ -98,6 +98,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Trace {
 }
 
 impl Trace {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn ready(
         self,
         headers: &mut HeaderMap,

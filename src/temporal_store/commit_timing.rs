@@ -1,0 +1,220 @@
+//! Optional timings of one synchronous conditional commit.
+use super::{Options, Result, TemporalMutation, TemporalStore, TemporalStoreError};
+use rocksdb::statistics::Histogram;
+use std::time::Instant;
+
+/// Current calling thread's CPU clock in nanoseconds, when available.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_cpu_ns() -> Option<u64> {
+    use rustix::time::{clock_gettime, ClockId};
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    let secs = u64::try_from(t.tv_sec).ok()?;
+    let ns = u64::try_from(t.tv_nsec)
+        .ok()
+        .filter(|n| *n < 1_000_000_000)?;
+    secs.checked_mul(1_000_000_000)?.checked_add(ns)
+}
+
+/// Thread CPU accounting is unavailable on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn thread_cpu_ns() -> Option<u64> {
+    None
+}
+
+/// Phase order for both arrays: encode, writer lock, head and batch preparation,
+/// RocksDB write_opt, interval index publication, revision cache maintenance.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommitTiming {
+    pub wall_ns: [u64; 6],
+    /// Calling thread only. RocksDB background threads are excluded.
+    pub cpu_ns: Option<[u64; 6]>,
+    /// Nested in write_opt, at RocksDB's microsecond precision. None if the
+    /// statistics snapshots cannot isolate exactly one WAL sync.
+    pub wal_sync_ns: Option<u64>,
+    /// Both publication lock acquisitions, nested in the interval index phase.
+    pub index_lock_ns: u64,
+}
+
+impl TemporalStore {
+    /// Commit with the same control checks and durability as commit_with_control.
+    /// WAL attribution requires open_profiled_with_interval_index.
+    pub fn commit_profiled_with_control(
+        &self,
+        expected: u64,
+        mutations: &[TemporalMutation],
+        control: &crate::ExecutionControl,
+    ) -> Result<(u64, CommitTiming)> {
+        let mut profile = Recorder::default();
+        let version = self.commit_inner(
+            Some(expected),
+            mutations,
+            &|| control.check().map_err(TemporalStoreError::Graph),
+            &mut profile,
+        )?;
+        Ok((version, profile.timing))
+    }
+}
+
+pub(super) enum Stage {
+    Encode,
+    WriterLock,
+    Prepare,
+    Write,
+    Index,
+    Cache,
+}
+
+// Static dispatch leaves the normal path free of clocks and histogram reads.
+pub(super) trait Profile {
+    type Stamp;
+    fn start() -> Self::Stamp;
+    fn end(&mut self, stage: Stage, start: Self::Stamp);
+    fn lock<T>(&mut self, take: impl FnOnce() -> T) -> T {
+        take()
+    }
+    fn before_sync(&mut self, _store: &TemporalStore) {}
+    fn after_sync(&mut self, _store: &TemporalStore) {}
+}
+
+impl Profile for () {
+    type Stamp = ();
+    fn start() {}
+    fn end(&mut self, _: Stage, _: ()) {}
+}
+
+#[derive(Default)]
+struct Recorder {
+    timing: CommitTiming,
+    before: Option<(u64, u64)>,
+}
+
+fn sample(options: &Options) -> (u64, u64) {
+    let data = options.get_histogram_data(Histogram::WalFileSyncMicros);
+    (data.count(), data.sum())
+}
+
+fn single_sync_ns(before: (u64, u64), after: (u64, u64)) -> Option<u64> {
+    if after.0.checked_sub(before.0)? != 1 {
+        return None;
+    }
+    after.1.checked_sub(before.1)?.checked_mul(1000)
+}
+
+impl Profile for Recorder {
+    type Stamp = (Instant, Option<u64>);
+
+    fn start() -> Self::Stamp {
+        let cpu = thread_cpu_ns();
+        (Instant::now(), cpu)
+    }
+    fn end(&mut self, stage: Stage, (wall, cpu): Self::Stamp) {
+        let i = stage as usize;
+        self.timing.wall_ns[i] = wall.elapsed().as_nanos() as u64;
+        let delta = cpu.and_then(|t| thread_cpu_ns()?.checked_sub(t));
+        if i == 0 {
+            self.timing.cpu_ns = Some([0; 6]);
+        }
+        match (&mut self.timing.cpu_ns, delta) {
+            (Some(times), Some(ns)) => times[i] = ns,
+            _ => self.timing.cpu_ns = None,
+        }
+    }
+    fn lock<T>(&mut self, take: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = take();
+        self.timing.index_lock_ns += start.elapsed().as_nanos() as u64;
+        result
+    }
+    fn before_sync(&mut self, store: &TemporalStore) {
+        self.before = store.statistics.as_ref().map(sample);
+    }
+    fn after_sync(&mut self, store: &TemporalStore) {
+        if let (Some(before), Some(options)) = (self.before, store.statistics.as_ref()) {
+            self.timing.wal_sync_ns = single_sync_ns(before, sample(options));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{temporal_reference::Interval, CancellationToken, Error, ExecutionControl, Vertex};
+    use std::time::Duration;
+
+    fn control() -> ExecutionControl {
+        ExecutionControl::new(Default::default(), Duration::from_secs(30)).unwrap()
+    }
+
+    #[test]
+    fn one_histogram_observation_is_required_and_zero_is_measurable() {
+        assert_eq!(single_sync_ns((0, 0), (1, 0)), Some(0));
+        assert_eq!(single_sync_ns((10, 100), (11, 108)), Some(8_000));
+        for end in [(10, 102), (9, 99), (12, 112), (11, 99), (11, u64::MAX)] {
+            assert_eq!(single_sync_ns((10, 100), end), None);
+        }
+    }
+
+    #[test]
+    fn private_wal_sample_and_stage_times_are_bound_to_the_acknowledged_commit() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let store = TemporalStore::open_profiled_with_interval_index(a.path()).unwrap();
+        let other = TemporalStore::open_profiled_with_interval_index(b.path()).unwrap();
+        let stats = store.statistics.as_ref().unwrap();
+        let before = sample(stats);
+        other.commit(&[]).unwrap();
+        assert_eq!(sample(stats), before);
+
+        let changes = [TemporalMutation::Vertex {
+            valid: Interval { from: 7, to: None },
+            vertex: Vertex::new(42),
+        }];
+        let control = control();
+        let start = Instant::now();
+        let (version, t) = store
+            .commit_profiled_with_control(0, &changes, &control)
+            .unwrap();
+        let outer = start.elapsed().as_nanos();
+        assert_eq!(version, 1);
+        assert!(u128::from(t.wall_ns.iter().sum::<u64>()) <= outer);
+        assert!(t.index_lock_ns <= t.wall_ns[Stage::Index as usize]);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(thread_cpu_ns().is_some() && t.cpu_ns.is_some());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert!(thread_cpu_ns().is_none() && t.cpu_ns.is_none());
+        let after = sample(stats);
+        assert_eq!(t.wal_sync_ns, single_sync_ns(before, after));
+        assert_eq!(after.0, before.0 + 1);
+
+        assert!(matches!(
+            store.commit_profiled_with_control(0, &changes, &control),
+            Err(TemporalStoreError::Graph(Error::TransactionConflict))
+        ));
+        let token = CancellationToken::default();
+        let cancelled = ExecutionControl::new(token.clone(), Duration::from_secs(30)).unwrap();
+        token.cancel();
+        assert!(matches!(
+            store.commit_profiled_with_control(1, &changes, &cancelled),
+            Err(TemporalStoreError::Graph(Error::ExecutionCancelled))
+        ));
+        assert_eq!(sample(stats), after);
+        assert!(store
+            .view(None, 6)
+            .unwrap()
+            .get_vertex(42)
+            .unwrap()
+            .is_none());
+        drop(store);
+
+        let reopened = TemporalStore::open(a.path()).unwrap();
+        assert!(reopened.statistics.is_none());
+        let view = reopened.view(None, 7).unwrap();
+        assert_eq!(view.version(), 1);
+        assert_eq!(view.get_vertex(42).unwrap(), Some(Vertex::new(42)));
+        let (_, t) = reopened
+            .commit_profiled_with_control(1, &[], &control)
+            .unwrap();
+        assert_eq!(t.wal_sync_ns, None);
+        assert_eq!(t.index_lock_ns, 0);
+    }
+}

@@ -3,6 +3,9 @@
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
+mod commit_timing;
+pub use commit_timing::{thread_cpu_ns, CommitTiming};
+use commit_timing::{Profile, Stage};
 mod interval_index;
 pub mod materialized;
 mod plan_cache;
@@ -100,22 +103,33 @@ pub struct TemporalStore {
     plan_cache: Mutex<plan_cache::PlanCache>,
     revision_cache: revision_cache::RevisionCache,
     interval_index: Option<interval_index::Index>,
+    // Private to this DB. No other store contributes to its WAL histogram.
+    statistics: Option<Options>,
 }
 impl TemporalStore {
     /// Open the same database with a volatile, bounded index of recent
     /// intervals. Only subsequent successful commits populate it. A reopen
     /// starts cold and can still hit the ordinary scan limits on old history.
     pub fn open_with_interval_index(path: impl AsRef<Path>) -> Result<Self> {
-        let mut store = Self::open(path)?;
-        store.interval_index = Some(interval_index::Index::new(
-            store.db.latest_sequence_number(),
-        ));
-        Ok(store)
+        Self::open_inner(path, true, false)
+    }
+
+    /// Open an interval-indexed store with per-database RocksDB statistics.
+    /// Statistics have a cost even on operations without a timing report.
+    pub fn open_profiled_with_interval_index(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, true, true)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, false, false)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, indexed: bool, profile: bool) -> Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
+        if profile {
+            options.enable_statistics();
+        }
         let db = DB::open(&options, path)?;
         match db.get(FORMAT_KEY)? {
             Some(value) if value == [2] => {
@@ -135,13 +149,16 @@ impl TemporalStore {
                 db.write_opt(batch, &write)?;
             }
         }
+        let interval_index =
+            indexed.then(|| interval_index::Index::new(db.latest_sequence_number()));
         Ok(Self {
             db,
             write: Mutex::new(()),
             snapshot_head: RwLock::new(None),
             plan_cache: Mutex::new(plan_cache::PlanCache::default()),
             revision_cache: revision_cache::RevisionCache::default(),
-            interval_index: None,
+            interval_index,
+            statistics: profile.then_some(options),
         })
     }
 
@@ -170,9 +187,26 @@ impl TemporalStore {
         mutations: &[TemporalMutation],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
+        self.commit_inner(expected, mutations, check, &mut ())
+    }
+
+    fn commit_inner<P: Profile>(
+        &self,
+        expected: Option<u64>,
+        mutations: &[TemporalMutation],
+        check: &dyn Fn() -> Result<()>,
+        profile: &mut P,
+    ) -> Result<u64> {
+        let mark = P::start();
         check()?;
         let encoded = encode_batch_checked(mutations, check)?;
+        profile.end(Stage::Encode, mark);
+
+        let mark = P::start();
         let _guard = self.write.lock().map_err(|_| TemporalStoreError::Corrupt)?;
+        profile.end(Stage::WriterLock, mark);
+
+        let mark = P::start();
         check()?;
         let head = decode_version(self.db.get(HEAD_KEY)?.as_deref())?;
         if expected.is_some_and(|v| v != head) {
@@ -197,9 +231,19 @@ impl TemporalStore {
         batch.put(HEAD_KEY, version.to_be_bytes());
         let mut write = WriteOptions::default();
         write.set_sync(true);
-        check()?;
         let base_sequence = self.db.latest_sequence_number();
+        profile.end(Stage::Prepare, mark);
+
+        // Both histogram samples belong to this database and are protected
+        // by the same writer mutex. Preserve the final pre-write check.
+        profile.before_sync(self);
+        check()?;
+        let mark = P::start();
         self.db.write_opt(batch, &write)?;
+        profile.end(Stage::Write, mark);
+        profile.after_sync(self);
+
+        let mark = P::start();
         if let Some(index) = &self.interval_index {
             index.committed(
                 base_sequence,
@@ -207,8 +251,12 @@ impl TemporalStore {
                 version,
                 mutations,
                 &encoded,
+                profile,
             );
         }
+        profile.end(Stage::Index, mark);
+
+        let mark = P::start();
         self.revision_cache.committed(
             head,
             version,
@@ -216,6 +264,7 @@ impl TemporalStore {
             self.db.latest_sequence_number(),
             mutations,
         );
+        profile.end(Stage::Cache, mark);
         Ok(version)
     }
 

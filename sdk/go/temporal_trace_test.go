@@ -26,8 +26,11 @@ func TestTemporalTraceOptIn(t *testing.T) {
 		}
 		w.Header().Set("X-Velagraph-Stages-Ns", id+",1,0,3")
 		w.Header().Set("X-Velagraph-Handler-Ns", id+",49,27")
+		w.Header().Set("X-Velagraph-Cpu-Ns", id+",0")
 		w.Header().Set("X-Velagraph-Previous-Ns", "18446744073709551615,4,5")
 		if r.URL.Path == "/v1/temporal/commit" {
+			w.Header().Set("X-Velagraph-Cpu-Ns", id+",21")
+			w.Header().Set("X-Velagraph-Commit-Stages-Ns", id+",11,12,13,14,15,16,1,2,3,4,5,6,10,8")
 			if id != "18446744073709551615" {
 				t.Errorf("unexpected commit trace %q", id)
 			}
@@ -54,6 +57,10 @@ func TestTemporalTraceOptIn(t *testing.T) {
 		trace.PreviousID != 0 || trace.SendNS != -1 || trace.ToWriteNS != -1 {
 		t.Fatalf("commit: %+v, %v", timing, err)
 	}
+	want := TemporalCommitTrace{WallNS: [6]int64{11, 12, 13, 14, 15, 16}, CPUNS: [6]int64{1, 2, 3, 4, 5, 6}, WALSyncNS: 10, IndexLockNS: 8}
+	if trace.RustCPUNS != 21 || trace.Commit == nil || *trace.Commit != want {
+		t.Fatalf("commit CPU and phase times: %+v, %+v", trace, trace.Commit)
+	}
 	if trace.WriteNS >= 0 && trace.FirstByteNS >= 0 &&
 		trace.GetConnNS+trace.WriteNS+trace.FirstByteNS+trace.DownloadNS != timing.RoundTrip.Nanoseconds() {
 		t.Fatalf("trace does not partition round trip: %+v", timing)
@@ -73,7 +80,7 @@ func TestTemporalTraceOptIn(t *testing.T) {
 			id := uint64(i + 10)
 			got, err := client.Read(WithTemporalTrace(ctx, id), q)
 			tr := got.Timing.Trace
-			if err != nil || tr.ID != id || tr.PreviousID != math.MaxUint64 || tr.ToWriteNS != 4 || tr.SendNS != 5 {
+			if err != nil || tr.ID != id || tr.RustCPUNS != 0 || tr.Commit != nil || tr.PreviousID != math.MaxUint64 || tr.ToWriteNS != 4 || tr.SendNS != 5 {
 				t.Errorf("read %d: %+v, %v", id, got, err)
 			}
 		}()
@@ -93,9 +100,11 @@ func TestTemporalTraceInvalidServerTiming(t *testing.T) {
 	} {
 		h["X-Velagraph-Stages-Ns"] = bad
 		h.Set("X-Velagraph-Previous-Ns", "6,1,2")
+		h.Set("X-Velagraph-Cpu-Ns", "7,20")
+		h.Set("X-Velagraph-Commit-Stages-Ns", "7,11,12,13,14,15,16,1,2,3,4,5,6,10,8")
 		got := tr.snapshot(time.Time{}, time.Time{}, h)
 		if got.ID != 0 || got.RustParseNS != -1 || got.RustSerializeNS != -1 || got.RustResumeNS != -1 ||
-			got.PreviousID != 0 || got.ToWriteNS != -1 || got.SendNS != -1 {
+			got.RustCPUNS != -1 || got.Commit != nil || got.PreviousID != 0 || got.ToWriteNS != -1 || got.SendNS != -1 {
 			t.Fatalf("accepted %q: %+v", bad, got)
 		}
 	}
@@ -143,5 +152,61 @@ func TestTemporalTraceLateOrReversedHooks(t *testing.T) {
 	late := rec.snapshot(start, time.Now(), nil)
 	if late.GetConnNS != -1 || late.WriteNS != -1 || late.FirstByteNS != -1 || late.DownloadNS != -1 || got.WriteNS != 2 {
 		t.Fatalf("duplicate hooks: %+v", late)
+	}
+}
+
+func TestTemporalTraceOptionalCPUAndCommitStages(t *testing.T) {
+	const cpu = "X-Velagraph-Cpu-Ns"
+	const stages = "X-Velagraph-Commit-Stages-Ns"
+	const unavailable = "7,1,2,3,4,5,6,-1,-1,-1,-1,-1,-1,-1,0"
+	h := make(http.Header)
+	h.Set("X-Velagraph-Stages-Ns", "7,1,2,3")
+	h.Set(stages, unavailable)
+	rec := &temporalTrace{id: 7}
+	snapshot := func() TemporalHTTPTrace { return rec.snapshot(time.Time{}, time.Time{}, h) }
+	want := TemporalCommitTrace{WallNS: [6]int64{1, 2, 3, 4, 5, 6}, CPUNS: [6]int64{-1, -1, -1, -1, -1, -1}, WALSyncNS: -1}
+	for _, bad := range [][]string{
+		nil, {"8,1"}, {"7,-1"}, {"7,1,2"}, {"7,1", "7,1"}, {"7,9223372036854775808"},
+	} {
+		h[cpu] = bad
+		got := snapshot()
+		if got.RustCPUNS != -1 || got.Commit == nil || *got.Commit != want {
+			t.Fatalf("CPU header %q: %+v %+v", bad, got, got.Commit)
+		}
+	}
+	h.Set(cpu, "7,9223372036854775807")
+	for _, bad := range [][]string{
+		nil, {unavailable, unavailable}, {"8,1,2,3,4,5,6,1,2,3,4,5,6,7,8"},
+		{"7,1,2,3,4,5,6,1,2,3,4,5,6,7"}, {unavailable + ",0"},
+		{"7,-1,2,3,4,5,6,1,2,3,4,5,6,7,8"}, {"7,1,2,3,4,5,6,1,2,3,4,5,-1,7,8"},
+		{"7,1,2,3,4,5,6,-1,-1,-1,-1,-1,0,7,8"}, {"7,1,2,3,4,5,6,1,2,3,4,5,6,-2,8"},
+		{"7,1,2,3,4,5,6,1,2,3,4,5,6,7,-1"}, {"7,1,2,3,4,5,6,1,2,3,4,5,6,7,9223372036854775808"},
+	} {
+		h[stages] = bad
+		got := snapshot()
+		if got.ID != 7 || got.RustCPUNS != math.MaxInt64 || got.Commit != nil {
+			t.Fatalf("commit header %q: %+v %+v", bad, got, got.Commit)
+		}
+	}
+}
+
+func TestTemporalTraceBadStagesPreserveAcknowledgement(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-Velagraph-Stages-Ns", "7,1,2,3")
+		w.Header().Set("X-Velagraph-Cpu-Ns", "8,300")
+		w.Header().Set("X-Velagraph-Commit-Stages-Ns", "7,1,2,3,4,5,6,1,2,3,4,-1,6,7,8")
+		io.WriteString(w, `{"version":1}`)
+	}))
+	defer server.Close()
+	client, err := NewTemporalClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	v, timing, err := client.CommitWithTiming(WithTemporalTrace(context.Background(), 7), native.WriteBatch{})
+	if err != nil || v != 1 || calls.Load() != 1 || timing.Trace.ID != 7 || timing.Trace.Commit != nil || timing.Trace.RustCPUNS != -1 {
+		t.Fatalf("commit: version %d, calls %d, timing %+v, error %v", v, calls.Load(), timing, err)
 	}
 }

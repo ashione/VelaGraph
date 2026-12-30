@@ -2691,6 +2691,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gremlin-rs",
  "rocksdb",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

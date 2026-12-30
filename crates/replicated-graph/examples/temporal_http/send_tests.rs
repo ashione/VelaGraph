@@ -191,7 +191,7 @@ async fn loopback_reports_only_the_preceding_success_on_the_same_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let service = Service {
-        db: Arc::new(TemporalStore::open_with_interval_index(dir.path()).unwrap()),
+        db: Arc::new(TemporalStore::open_profiled_with_interval_index(dir.path()).unwrap()),
         workers: Arc::new(tokio::sync::Semaphore::new(64)),
     };
     let app = router(service).into_make_service_with_connect_info::<Connection>();
@@ -201,6 +201,22 @@ async fn loopback_reports_only_the_preceding_success_on_the_same_connection() {
     let mut b = client(addr).await;
     let first = request(&mut a, true, Some(1), 200).await;
     let separate = request(&mut b, false, Some(2), 200).await;
+    let stages = first["x-velagraph-commit-stages-ns"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse::<i64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(stages.len(), 15);
+    assert_eq!(stages[0], 1);
+    assert!(stages[13] >= 0 && stages[14] <= stages[5]);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(numbers(&first, "x-velagraph-cpu-ns")[0], 1);
+        assert_eq!(numbers(&separate, "x-velagraph-cpu-ns")[0], 2);
+        assert!(stages[7..13].iter().all(|&ns| ns >= 0));
+    }
+    assert!(!separate.contains_key("x-velagraph-commit-stages-ns"));
     assert!(!first.contains_key(PREVIOUS));
     assert!(!separate.contains_key(PREVIOUS));
     let second = request(&mut a, false, Some(3), 200).await;
@@ -209,6 +225,7 @@ async fn loopback_reports_only_the_preceding_success_on_the_same_connection() {
     let third = request(&mut b, false, Some(4), 200).await;
     assert_eq!(numbers(&third, PREVIOUS)[0], 2);
     let plain = request(&mut a, false, None, 200).await;
+    assert!(!plain.contains_key("x-velagraph-cpu-ns"));
     assert!(!plain.contains_key(STAGES) && !plain.contains_key(PREVIOUS));
     assert!(!request(&mut a, false, Some(5), 200)
         .await

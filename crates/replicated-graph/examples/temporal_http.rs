@@ -21,8 +21,8 @@ use tokio::sync::Semaphore;
 use velagraph::{
     temporal_reference::{Interval, Key},
     temporal_store::{
-        BoundedWalk, NeighborRow, NeighborhoodQuery, TemporalMutation, TemporalStore,
-        TemporalStoreError,
+        thread_cpu_ns, BoundedWalk, CommitTiming, NeighborRow, NeighborhoodQuery, TemporalMutation,
+        TemporalStore, TemporalStoreError,
     },
     Edge, Error, ExecutionControl, TraversalDirection, Value, Vertex, GREMLIN_DEADLINE,
 };
@@ -161,24 +161,69 @@ fn status(e: TemporalStoreError) -> StatusCode {
     }
 }
 
-fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedReply {
+// All times are measured by the blocking thread doing the work. Never
+// subtract clocks across an await, or attribute I/O wait to CPU execution.
+fn cpu_header(headers: &mut HeaderMap, token: u64, start: Option<u64>, end: Option<u64>) {
+    if let Some(delta) = start.zip(end).and_then(|(a, b)| b.checked_sub(a)) {
+        headers.insert(
+            "x-velagraph-cpu-ns",
+            format!("{token},{delta}").parse().unwrap(),
+        );
+    }
+}
+
+fn commit_header(headers: &mut HeaderMap, token: u64, t: CommitTiming) {
+    use std::fmt::Write as _;
+    let mut text = token.to_string();
+    for ns in t.wall_ns {
+        write!(text, ",{ns}").unwrap();
+    }
+    for i in 0..6 {
+        let cpu = t.cpu_ns.map_or(-1, |v| i128::from(v[i]));
+        write!(text, ",{cpu}").unwrap();
+    }
+    let wal = t.wal_sync_ns.map_or(-1, i128::from);
+    write!(text, ",{wal},{}", t.index_lock_ns).unwrap();
+    headers.insert("x-velagraph-commit-stages-ns", text.parse().unwrap());
+}
+
+fn cpu_start(token: u64) -> Option<u64> {
+    (token != 0).then(thread_cpu_ns).flatten()
+}
+
+fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl, token: u64) -> TimedReply {
     let entered = Instant::now();
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mutations: Vec<_> = batch.mutations.into_iter().map(Into::into).collect();
+    let cpu = cpu_start(token);
     let start = Instant::now();
-    let version = db
-        .commit_with_control(batch.expected_version, &mutations, control)
-        .map_err(status)?;
+    let (version, stages) = if token != 0 {
+        let (v, t) = db
+            .commit_profiled_with_control(batch.expected_version, &mutations, control)
+            .map_err(status)?;
+        (v, Some(t))
+    } else {
+        (
+            db.commit_with_control(batch.expected_version, &mutations, control)
+                .map_err(status)?,
+            None,
+        )
+    };
     let elapsed = start.elapsed().as_nanos() as u64;
+    let end = cpu_start(token);
     // Headers preserve the strict JSON contract for existing clients.
     let parse_ns = start.duration_since(entered).as_nanos() as u64;
     let (mut headers, body, parse, serialize) =
         reply(serde_json::json!({"version": version}), parse_ns)?;
     headers.insert("x-velagraph-commit-ns", elapsed.into());
+    if let Some(t) = stages {
+        cpu_header(&mut headers, token, cpu, end);
+        commit_header(&mut headers, token, t);
+    }
     Ok((headers, body, parse, serialize))
 }
 
-fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedReply {
+fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl, token: u64) -> TimedReply {
     let entered = Instant::now();
     let req: Read = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let direction = match req.direction.as_str() {
@@ -200,6 +245,7 @@ fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedRe
         filter: req.filter.as_ref().map(|f| (f.key.as_str(), &f.value)),
     };
     // Exactly one snapshot and one complete traversal. No serialization in this interval.
+    let cpu = cpu_start(token);
     let start = Instant::now();
     let view = db.view(req.version, req.valid_time).map_err(status)?;
     let rows = view
@@ -211,7 +257,8 @@ fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedRe
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         })?;
     let rust_ns = start.elapsed().as_nanos() as u64;
-    reply(
+    let end = cpu_start(token);
+    let mut result = reply(
         ReadResult {
             request_id: req.request_id,
             version: view.version(),
@@ -220,14 +267,16 @@ fn read(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl) -> TimedRe
             rows,
         },
         start.duration_since(entered).as_nanos() as u64,
-    )
+    )?;
+    cpu_header(&mut result.0, token, cpu, end);
+    Ok(result)
 }
 
 async fn execute(
     service: Service,
     trace: Trace,
     body: Bytes,
-    op: fn(&TemporalStore, &[u8], &ExecutionControl) -> TimedReply,
+    op: fn(&TemporalStore, &[u8], &ExecutionControl, u64) -> TimedReply,
 ) -> Reply {
     let permit = service
         .workers
@@ -235,11 +284,12 @@ async fn execute(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let control = ExecutionControl::new(Default::default(), GREMLIN_DEADLINE)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let token = trace.id();
     let queued = Instant::now();
     let (mut headers, body, parse, serialize, finished) = tokio::task::spawn_blocking(move || {
         let dispatch = queued.elapsed().as_nanos() as u64;
         let _permit = permit;
-        let (mut headers, body, parse, serialize) = op(&service.db, &body, &control)?;
+        let (mut headers, body, parse, serialize) = op(&service.db, &body, &control, token)?;
         headers.insert("x-velagraph-dispatch-ns", dispatch.into());
         Ok::<_, StatusCode>((headers, body, parse, serialize, Instant::now()))
     })
@@ -272,8 +322,13 @@ async fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("expected a new database path"))?,
     );
     std::fs::create_dir(&dir)?;
+    let db = match std::env::args().nth(2).as_deref() {
+        None => TemporalStore::open_with_interval_index(dir)?,
+        Some("--profile-commits") => TemporalStore::open_profiled_with_interval_index(dir)?,
+        Some(_) => anyhow::bail!("expected --profile-commits or no additional arguments"),
+    };
     let service = Service {
-        db: Arc::new(TemporalStore::open_with_interval_index(dir)?),
+        db: Arc::new(db),
         workers: Arc::new(Semaphore::new(64)),
     };
     let app = router(service).into_make_service_with_connect_info::<Connection>();
@@ -297,7 +352,7 @@ mod tests {
         let data = json!({"expected_version":0,"mutations":[
             {"op":"put_vertex","valid":{"from":1},"vertex":{"id":7,"labels":[],"properties":{"k":"Null"}}}
         ]}).to_string();
-        let (headers, body, ..) = commit(&db, data.as_bytes(), &control).unwrap();
+        let (headers, body, ..) = commit(&db, data.as_bytes(), &control, 0).unwrap();
         assert_eq!(body, br#"{"version":1}"#);
         assert!(headers["x-velagraph-commit-ns"]
             .to_str()
@@ -305,18 +360,18 @@ mod tests {
             .parse::<u64>()
             .is_ok());
         assert_eq!(
-            commit(&db, data.as_bytes(), &control).unwrap_err(),
+            commit(&db, data.as_bytes(), &control, 0).unwrap_err(),
             StatusCode::CONFLICT
         );
         let delete = json!({"expected_version":1,"mutations":[
             {"op":"delete_vertex","id":7,"valid":{"from":2}}
         ]})
         .to_string();
-        commit(&db, delete.as_bytes(), &control).unwrap();
+        commit(&db, delete.as_bytes(), &control, 0).unwrap();
         let mut request = json!({"request_id":98,"version":1,"valid_time":2,"starts":[7],
             "direction":"in","min_hops":0,"max_hops":0,"keys":["k","absent"]});
         let execute = |q: &serde_json::Value| {
-            let (_, wire, ..) = read(&db, q.to_string().as_bytes(), &control).unwrap();
+            let (_, wire, ..) = read(&db, q.to_string().as_bytes(), &control, 0).unwrap();
             serde_json::from_slice::<serde_json::Value>(&wire).unwrap()
         };
         let result = execute(&request);
@@ -332,7 +387,7 @@ mod tests {
         assert_eq!(execute(&request)["rows"], json!([]));
         request["version"] = json!(3);
         assert_eq!(
-            read(&db, request.to_string().as_bytes(), &control).unwrap_err(),
+            read(&db, request.to_string().as_bytes(), &control, 0).unwrap_err(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }

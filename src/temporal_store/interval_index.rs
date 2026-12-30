@@ -165,9 +165,12 @@ impl Index {
         version: u64,
         mutations: &[TemporalMutation],
         encoded: &[Vec<u8>],
+        profile: &mut impl Profile,
     ) {
         let mut table = {
-            let Ok(state) = self.0.read() else { return };
+            let Ok(state) = profile.lock(|| self.0.read()) else {
+                return;
+            };
             if state.current.0 == base {
                 (*state.current.1).clone()
             } else {
@@ -177,7 +180,7 @@ impl Index {
         table.apply(version, mutations, encoded);
         let current = (seq, Arc::new(table));
         let old = {
-            let Ok(mut state) = self.0.write() else {
+            let Ok(mut state) = profile.lock(|| self.0.write()) else {
                 return;
             };
             let _ = state.successor.set(current.clone());
