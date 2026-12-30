@@ -106,7 +106,7 @@ pub struct TemporalStore {
     revision_cache: revision_cache::RevisionCache,
     interval_index: Option<interval_index::Index>,
     // Private to this DB. No other store contributes to its WAL histogram.
-    statistics: Option<Options>,
+    statistics: Option<Box<Options>>,
 }
 impl TemporalStore {
     /// Open the same database with a volatile, bounded index of recent
@@ -160,7 +160,7 @@ impl TemporalStore {
             plan_cache: Mutex::new(plan_cache::PlanCache::default()),
             revision_cache: revision_cache::RevisionCache::default(),
             interval_index,
-            statistics: profile.then_some(options),
+            statistics: profile.then(|| Box::new(options)),
         })
     }
 

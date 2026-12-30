@@ -115,13 +115,18 @@ impl Table {
             let i = group[0];
             let key = mutations[i].key();
             let slot = self.shard(key);
-            let map = Arc::make_mut(&mut self.shards[slot]);
+            // Check admission before detaching a shared shard. Rejected keys
+            // and discarded runs that were never indexed change nothing.
+            let shard = &mut self.shards[slot];
             if group.len() != 1 {
-                self.len -= usize::from(map.remove(&key).is_some());
+                if shard.contains_key(&key) {
+                    Arc::make_mut(shard).remove(&key);
+                    self.len -= 1;
+                }
                 continue;
             }
             let valid = mutations[i].interval();
-            let start = match map.get(&key) {
+            let start = match shard.get(&key) {
                 Some(old) if old.valid == valid => old.start,
                 Some(_) => version,
                 None if self.len == MAX_KEYS => continue,
@@ -139,7 +144,7 @@ impl Table {
                     vertex: Head::small_vertex(key, &encoded[i]),
                 }),
             });
-            map.insert(key, Run { start, valid, head });
+            Arc::make_mut(shard).insert(key, Run { start, valid, head });
         }
     }
 }
@@ -222,5 +227,78 @@ impl Index {
             )
         };
         drop(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assertion(id: u64, from: i64) -> TemporalMutation {
+        TemporalMutation::Absent {
+            key: Key::Vertex(id),
+            valid: Interval {
+                from,
+                to: Some(from + 1),
+            },
+        }
+    }
+
+    fn apply(table: &mut Table, version: u64, changes: &[TemporalMutation]) {
+        table.apply(version, changes, &encode_batch(changes).unwrap());
+    }
+
+    #[test]
+    fn rejected_keys_share_shards_while_existing_runs_still_update_at_capacity() {
+        let mut table = Table::default();
+        let initial: Vec<_> = (0..MAX_KEYS as u64).map(|id| assertion(id, 0)).collect();
+        let mut version = 0;
+        for batch in initial.chunks(MAX_BATCH) {
+            version += 1;
+            apply(&mut table, version, batch);
+        }
+        assert_eq!(table.len, MAX_KEYS);
+        let pinned = table.clone();
+        let rejected = MAX_KEYS as u64;
+        apply(&mut table, version + 1, &[assertion(rejected, 0)]);
+        let slot = table.shard(Key::Vertex(rejected));
+        assert!(Arc::ptr_eq(&pinned.shards[slot], &table.shards[slot]));
+        assert!(table
+            .lookup(Key::Vertex(rejected), version + 1, 0)
+            .is_none());
+
+        apply(&mut table, version + 2, &[assertion(0, 1)]);
+        let key = Key::Vertex(0);
+        let slot = table.shard(key);
+        assert!(!Arc::ptr_eq(&pinned.shards[slot], &table.shards[slot]));
+        assert_eq!(table.len, MAX_KEYS);
+        assert!(matches!(
+            pinned.lookup(key, version, 0),
+            Some(Access::Head(_))
+        ));
+        assert!(matches!(
+            table.lookup(key, version + 2, 1),
+            Some(Access::Head(_))
+        ));
+    }
+
+    #[test]
+    fn multiple_intervals_detach_only_an_existing_run() {
+        let mut table = Table::default();
+        apply(&mut table, 1, &[assertion(7, 0)]);
+        let pinned = table.clone();
+        let key = Key::Vertex(7);
+        let slot = table.shard(key);
+        let changes = [assertion(7, 0), assertion(7, 1)];
+        apply(&mut table, 2, &changes);
+        assert!(!Arc::ptr_eq(&pinned.shards[slot], &table.shards[slot]));
+        assert!(matches!(pinned.lookup(key, 1, 0), Some(Access::Head(_))));
+        assert!(table.lookup(key, 2, 0).is_none());
+        assert_eq!(table.len, 0);
+
+        let removed = table.clone();
+        apply(&mut table, 3, &changes);
+        assert!(Arc::ptr_eq(&removed.shards[slot], &table.shards[slot]));
+        assert_eq!(table.len, 0);
     }
 }

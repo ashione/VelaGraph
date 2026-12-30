@@ -6,8 +6,15 @@ use std::time::Instant;
 /// Current calling thread's CPU clock in nanoseconds, when available.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn thread_cpu_ns() -> Option<u64> {
-    use rustix::time::{clock_gettime, ClockId};
-    let t = clock_gettime(ClockId::ThreadCPUTime);
+    use rustix::time::{clock_gettime_dynamic, ClockId, DynamicClockId};
+    // clock_gettime can panic on failure, even while holding the writer
+    // mutex after a durable write. A denied CPU clock is just a missing sample.
+    let sample = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ThreadCPUTime));
+    #[cfg(test)]
+    let sample = tests::CPU_SAMPLES
+        .with(|samples| samples.borrow_mut().pop_front())
+        .unwrap_or(sample);
+    let t = sample.ok()?;
     let secs = u64::try_from(t.tv_sec).ok()?;
     let ns = u64::try_from(t.tv_nsec)
         .ok()
@@ -27,6 +34,7 @@ pub fn thread_cpu_ns() -> Option<u64> {
 pub struct CommitTiming {
     pub wall_ns: [u64; 6],
     /// Calling thread only. RocksDB background threads are excluded.
+    /// None if any phase lacks a complete, monotonic pair of samples.
     pub cpu_ns: Option<[u64; 6]>,
     /// Nested in write_opt, at RocksDB's microsecond precision. None if the
     /// statistics snapshots cannot isolate exactly one WAL sync.
@@ -141,10 +149,10 @@ impl Profile for Recorder {
         result
     }
     fn before_sync(&mut self, store: &TemporalStore) {
-        self.before = store.statistics.as_ref().map(sample);
+        self.before = store.statistics.as_deref().map(sample);
     }
     fn after_sync(&mut self, store: &TemporalStore) {
-        if let (Some(before), Some(options)) = (self.before, store.statistics.as_ref()) {
+        if let (Some(before), Some(options)) = (self.before, store.statistics.as_deref()) {
             self.timing.wal_sync_ns = single_sync_ns(before, sample(options));
         }
     }
@@ -169,13 +177,69 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    thread_local! {
+        pub(super) static CPU_SAMPLES: std::cell::RefCell<std::collections::VecDeque<
+            rustix::io::Result<rustix::time::Timespec>
+        >> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn missing_cpu_after_sync_preserves_ack_publication_and_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TemporalStore::open_profiled_with_interval_index(dir.path()).unwrap();
+        let changes = [TemporalMutation::Vertex {
+            valid: Interval { from: 7, to: None },
+            vertex: Vertex::new(42),
+        }];
+        // One failed clock read immediately after write_opt, with known-good
+        // samples on either side and throughout the following commit.
+        CPU_SAMPLES.with(|samples| {
+            let mut samples = samples.borrow_mut();
+            samples
+                .extend((0..24).map(|tv_nsec| Ok(rustix::time::Timespec { tv_sec: 0, tv_nsec })));
+            samples[2 * Stage::Write as usize + 1] = Err(rustix::io::Errno::PERM);
+        });
+        let (v, first) = store
+            .commit_profiled_with_control(0, &changes, &control())
+            .unwrap();
+        assert_eq!(v, 1);
+        assert_eq!(first.cpu_ns, None);
+        assert!(first.wal_sync_ns.is_some());
+        let pinned = store.view(None, 7).unwrap();
+        assert!(matches!(
+            pinned.indexed(crate::temporal_reference::Key::Vertex(42)),
+            Some(crate::temporal_store::interval_index::Access::Head(_))
+        ));
+        assert_eq!(pinned.get_vertex(42).unwrap(), Some(Vertex::new(42)));
+        let (v, second) = store
+            .commit_profiled_with_control(1, &[], &control())
+            .unwrap();
+        assert_eq!(v, 2);
+        assert_eq!(second.cpu_ns, Some([1; 6]));
+        assert_eq!(pinned.version(), 1);
+        drop(pinned);
+        drop(store);
+        let reopened = TemporalStore::open(dir.path()).unwrap();
+        let view = reopened.view(None, 7).unwrap();
+        assert_eq!(view.version(), 2);
+        assert_eq!(view.get_vertex(42).unwrap(), Some(Vertex::new(42)));
+    }
+
     #[test]
     fn private_wal_sample_and_stage_times_are_bound_to_the_acknowledged_commit() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let store = TemporalStore::open_profiled_with_interval_index(a.path()).unwrap();
         let other = TemporalStore::open_profiled_with_interval_index(b.path()).unwrap();
-        let stats = store.statistics.as_ref().unwrap();
+        // The FFI stores TemporalStore inline. Optional statistics must cost
+        // only a pointer even when the database has profiling enabled.
+        assert_eq!(
+            std::mem::size_of_val(&store.statistics),
+            size_of::<&Options>()
+        );
+        let stats = store.statistics.as_deref().unwrap();
         let before = sample(stats);
         other.commit(&[]).unwrap();
         assert_eq!(sample(stats), before);
@@ -193,10 +257,7 @@ mod tests {
         assert_eq!(version, 1);
         assert!(u128::from(t.wall_ns.iter().sum::<u64>()) <= outer);
         assert!(t.index_lock_ns <= t.wall_ns[Stage::Index as usize]);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        assert!(thread_cpu_ns().is_some() && t.cpu_ns.is_some());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        assert!(thread_cpu_ns().is_none() && t.cpu_ns.is_none());
+        assert_eq!(t.cpu_ns.is_some(), thread_cpu_ns().is_some());
         let after = sample(stats);
         assert_eq!(t.wal_sync_ns, single_sync_ns(before, after));
         assert_eq!(after.0, before.0 + 1);

@@ -120,7 +120,8 @@ writer to publish, keeping the original snapshot. It uses a matching successor
 or falls back to that snapshot's ordinary lookup. The publication lock is
 released before waiting and is never held over WAL I/O. The writer copies
 only changed shards of the index, sharing unaffected shards and immutable
-record bytes with earlier views.
+record bytes with earlier views. Rejecting a new key at capacity or dropping
+an unindexed run leaves the shared shard in place.
 
 For a requested version V at or after the run's start S, all revisions of
 that identity from S through V have the same valid interval. If T lies
@@ -526,6 +527,8 @@ index stage. While holding the writer mutex, sample the private
 only when exactly one observation was added. This RocksDB interval covers
 the sync loop and possible directory sync. It excludes earlier WAL append
 work. Blocking and scheduling can occur inside the measured interval.
-Thread CPU clocks are available on Linux and macOS. CPU readings bracket
+On Linux and macOS a failed thread clock read leaves the CPU sample absent.
+Even a failure immediately after the synced write preserves index publication
+and the acknowledgement. CPU readings bracket
 the elapsed timer calls and have independent resolution. Short CPU times
 may slightly exceed wall times. See the [measurement guide](benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).
