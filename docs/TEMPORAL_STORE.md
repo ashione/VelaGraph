@@ -103,7 +103,7 @@ backend described below already uses cooperative deadline and memory accounting.
 ## Optional interval index for long histories
 
 `TemporalStore::open_with_interval_index` enables a volatile index for a single
-store. The standalone `temporal_http` example uses this constructor. Ordinary
+store. The standalone `temporal_http` example uses this constructor by default. Ordinary
 `TemporalStore::open` retains the original scan behavior. Both constructors
 use format 2, the same validation and the same atomic, synchronous writes.
 
@@ -130,18 +130,28 @@ candidate order and endpoint checks remain unchanged. If T lies inside the
 interval and the newest assertion is at or before V, an indexed canonical
 record can satisfy the read. Other cases use the original lookup at V.
 The head retains the encoded assertion, including the absence flag, and
-its key coordinates. Reads still decode and validate the selected record.
+its key coordinates. Small vertices can also retain a validated decoded
+value. The writer decodes the committed canonical assertion and validates
+the vertex ID and properties before publication. Only cache this value if
+its logical decoded charge plus the assertion fits the same 2,048-byte
+allowance. Larger values keep the existing encoded-only or storage path.
+A borrowed vertex is tied to this exact generation. A per-query memo marker
+can resolve it again only against that same pinned table. Under tight live
+budgets the query takes the original field-by-field decoding path.
 
 The table admits up to 8,192 identities across 128 shards and at most
 2,048 bytes of encoded head data per identity. A larger assertion retains
 only interval metadata. At capacity new identities use storage, while
 already admitted identities continue to track their latest interval.
-A generation retains at most 16 MiB of payloads plus map and entry overhead.
+A generation retains at most 16 MiB of logical payloads plus map, entry,
+allocation and indirection overhead. This is not an RSS limit.
 Pinned views can retain older generations until drop. The index holds no
 history chain or query results. This bound applies per generation.
 
-Each index hit costs one operation and the logical size of a key and run
-entry. An indexed head additionally costs one operation and its complete
+Each logical record lookup that hits the index costs one operation and
+the logical size of a key and run entry. A memo hit retains its existing
+accounting even when resolving a marker requires looking up the pinned
+head again. Borrowed vertices keep their full decoded memory charges. An indexed head additionally costs one operation and its complete
 revision key and encoded bytes. A seek before a run charges the actual
 earlier records it visits. The query backend also reserves the corresponding
 temporary live bytes. The existing 4,096-operation and 64 MiB ceilings, caller
@@ -498,3 +508,24 @@ Point and Gremlin reads can reuse [bounded revision prefixes](TEMPORAL_REVISION_
 across acknowledged unchanged local versions and varying valid times. Snapshot
 sequence guards, endpoint validation and original query budgets remain enforced.
 No format migration or additional dependency is required.
+
+### Per-commit timing on the standalone store
+
+`open_profiled_with_interval_index` enables statistics on that private
+RocksDB instance. `commit_profiled_with_control` uses the same version
+check, writer mutex, final cancellation check, synced write, interval index
+and revision-cache publication as `commit_with_control`. Each successful
+request returns its version and `CommitTiming`. The ordinary API skips the
+timing recorder. A missing diagnostic cannot change a commit outcome.
+
+The six elapsed and CPU intervals cover encoding, writer mutex acquisition,
+head lookup and batch construction, RocksDB write, interval index update,
+and revision cache maintenance. Index acquisition time is a subset of the
+index stage. While holding the writer mutex, sample the private
+`WalFileSyncMicros` histogram before and after the write. Report a delta
+only when exactly one observation was added. This RocksDB interval covers
+the sync loop and possible directory sync. It excludes earlier WAL append
+work. Blocking and scheduling can occur inside the measured interval.
+Thread CPU clocks are available on Linux and macOS. CPU readings bracket
+the elapsed timer calls and have independent resolution. Short CPU times
+may slightly exceed wall times. See the [measurement guide](benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).

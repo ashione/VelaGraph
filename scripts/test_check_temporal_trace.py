@@ -1,6 +1,6 @@
 import unittest
 
-from check_temporal_trace import SECOND, validate
+from check_temporal_trace import SECOND, check_cpu, check_profile_point, check_stage_distribution, validate
 from test_check_temporal_soak import profile
 
 
@@ -54,3 +54,30 @@ class TraceTests(unittest.TestCase):
         del d["workload"]["measurement"]["trace"]["Seconds"][1]
         with self.assertRaises(ValueError):
             validate(d)
+
+class ProfileTests(unittest.TestCase):
+    def test_nested_stages_and_cpu_are_independent(self):
+        c = dict(WallNS=[100, 5, 900, 8000, 500, 50], CPUNS=[120, 0, 910, 100, 450, 50],
+                 WALSyncNS=7000, IndexLockNS=100)
+        p = dict(RustNS=10000, RustCPUNS=1700, Commit=c)
+        self.assertEqual(check_profile_point(p)["Other"], 445)
+        for key, value in (("IndexLockNS", 501), ("WALSyncNS", -1), ("WALSyncNS", 7001),
+                           ("WALSyncNS", 10000),
+                           ("WallNS", [10000]*6), ("CPUNS", [1, 2, 3, 4, 5, -1])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_profile_point(dict(p, Commit=dict(c, **{key: value})))
+
+    def test_counts_and_histogram_endpoints(self):
+        cpu = dict(Count=3, WallNS=30000000, ThreadNS=1000, WallOver5ms=2,
+                   WallOver5msCPUUnder1ms=2, CPUOver5ms=0)
+        check_cpu(cpu, 3)
+        with self.assertRaises(ValueError):
+            check_cpu(cpu, 4)
+        with self.assertRaises(ValueError):
+            check_cpu(dict(cpu, WallOver5ms=1), 3)
+        h = dict(Count=3, MaxRequestID=10, SumNS=40, P50UpperNS=9, P99UpperNS=24, MaxNS=24)
+        check_stage_distribution(h, 3)
+        with self.assertRaises(ValueError):
+            check_stage_distribution(dict(h, P99UpperNS=25), 3)
+        with self.assertRaises(ValueError):
+            check_stage_distribution(h, 4)

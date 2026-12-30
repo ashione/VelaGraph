@@ -453,6 +453,91 @@ use a local Go build overlay omitting the compact branch of
 and different measurement windows preclude attributing the hour-to-hour
 change in losses to a single code change.
 
+### Thread CPU and synchronous commit stages
+
+Use the same one-hour command with `--profile-commits` before the separator
+and `-trace` after it. The former enables database-local statistics,
+the latter enables per-call instrumentation. Run both checkers. With
+`--profile` the trace checker additionally requires complete CPU and WAL
+coverage for successful calls, checks stage maxima against their token,
+and reconciles per-worker and per-second read CPU. This strict check
+requires the Rust thread clock on Linux or macOS. The existing soak
+qualification still uses its original exact ranks and loss counts.
+
+```sh
+python3 scripts/bench_temporal_mixed.py --timeout 4100 --profile-commits -- \
+  -seed 364 -roots 32 -fanout 64 -selectivity 50 -filtered-pct 80 -historical-pct 20 \
+  -concurrency 8 -read-rate 10000 -update-rate 50 -warmup 3s -duration 3600s \
+  -queue-window 250ms -progress -trace > target/profile-hour.json
+python3 scripts/check_temporal_soak.py --hour target/profile-hour.json
+python3 scripts/check_temporal_trace.py --hour --profile target/profile-hour.json
+cargo test --release --locked -p velagraph --test temporal_commit_profile -- --ignored --nocapture
+```
+
+`CPU` totals cover successful, token-matched calls including the final
+response without a send receipt. `WallOver5msCPUUnder1ms` identifies long
+Rust operations with little thread CPU. Blocking on I/O or locks and
+descheduling all contribute to that difference. Background CPU is excluded.
+The parent poll gaps, Go runnable wait buckets, dispatch, async resumption
+and socket send timings provide independent context. Keep their intervals
+separate. Neither worker CPU nor an independent poller measures scheduler
+preemption directly.
+
+The writer's `CommitProfile` retains fixed histograms of the six
+[commit intervals](../TEMPORAL_STORE.md#per-commit-timing-on-the-standalone-store)
+plus WAL sync, index lock acquisition and the unassigned remainder.
+The remainder includes histogram snapshots, clock reads, checks and
+cleanup. Do not add the two nested durations to that total. The collector
+uses 15 arrays of 4,096 uint32 counts (240 KiB), maximum samples, and
+no extra work queue. P50UpperNS and P99UpperNS are nearest-rank bucket
+upper endpoints. The first 128 ns are exact, then each power-of-two range
+has 64 buckets, so overestimation is less than 1/64 of the observation.
+Missing values are excluded and counts are explicit. Sums and maxima use
+raw nanoseconds. RocksDB sync times have microsecond precision.
+For a full-queue rejection, a preceding entry in scheduled order might
+still be queued when the rejection occurs. Compare the actual release
+time against the writer's measured occupied interval.
+
+One continuous run at `35f9fd8` on the same M2 Pro as above used this
+profile and the optimized immutable vertex path. The prior traced hour at
+`a3994de` did not record internal commit stages. This comparison cannot
+attribute changes in total losses to a single code change.
+
+| Metric | Prior trace | CPU and sync trace |
+|---|---:|---:|
+| Unserved reads / writes | 3,384 / 1 | 8,100 / 55 |
+| Successful operations/s | 10,049.059 | 10,047.734 |
+| Rust read p99 (ms) | 0.3195 | 0.2250 |
+| Scheduled read response p99 (ms) | 20.677 | 29.524 |
+| Rust commit p99 (ms) | 0.519 | 0.730 |
+
+Two serial writer intervals coincided with all 55 unserved writes.
+RocksDB write calls took 338.733 and 943.546 ms with 0.242 and 0.216 ms
+of calling-thread CPU, including 0.083 and 0.054 ms elapsed in the
+respective sync loops. The other waits within the write call are unresolved.
+Across all writes the longest sync was 201.654 ms on a different request.
+All 904 reads taking over 5 ms in Rust used under 1 ms of worker CPU.
+The run failed the zero-loss requirement.
+
+For a short comparison, run the same client twice per mode with a 15-second
+duration, first in the order below and then in reverse. Use a fresh database
+each time. In the first mode only, build the server from `438fd52`.
+Both revisions contain the same measurement protocol.
+
+| Server and options | Mean Rust read CPU (µs) | Go / Rust process CPU cores |
+|---|---:|---:|
+| Earlier read path with both flags | 119.03 | 0.767 / 1.744 |
+| Optimized path with both flags | 76.16 | 0.818 / 1.380 |
+| Optimized path with trace alone | 76.88 | 0.830 / 1.406 |
+| Optimized path without either flag | unavailable | 0.781 / 1.354 |
+
+All eight controls completed without losses. To isolate storage tracing
+from HTTP and workload scheduling, the ignored test above alternates timed
+and ordinary synced commits in mirrored order within four fresh databases
+and verifies the reopened data. Across four runs, the median of the paired
+wall p50 differences was 1.67 µs with statistics off and 6.00 µs with
+statistics on. This is typical overhead on this host, not a tail bound.
+
 ## Service and verification boundary
 
 The example requires a new path, binds only 127.0.0.1 on a random port and

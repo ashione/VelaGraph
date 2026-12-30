@@ -119,15 +119,103 @@ def validate_phase(m, cfg, offset):
     return totals, sorted(samples.values(), key=lambda p: (p["DueNS"], p["ID"]))
 
 
-def validate(data, hour=False):
+# These supplemental checks do not affect the latency or loss qualification.
+PHASE_NAMES = ("Encode", "WriterLock", "Prepare", "Write", "IntervalIndex", "RevisionCache")
+EXTRA = ("WALSync", "IndexLock", "Other")
+
+
+def check_profile_point(p):
+    c = p["Commit"]
+    wall, cpu = c["WallNS"], c["CPUNS"]
+    check(len(wall) == len(cpu) == len(PHASE_NAMES), "commit stage arity")
+    check(min(wall+cpu) >= 0 and sum(wall) <= p["RustNS"] and p["RustCPUNS"] >= 0, "commit stages")
+    check(0 <= c["IndexLockNS"] <= wall[4], "publication lock interval")
+    check(c["WALSyncNS"] >= 0 and c["WALSyncNS"] % 1000 == 0, "missing WAL histogram delta")
+    # RocksDB reports elapsed microseconds. Allow one unit for rounding,
+    # but do not attribute a larger, clock-inconsistent interval to sync.
+    check(c["WALSyncNS"] <= wall[3]+1000, "WAL sync exceeds write interval")
+    components = dict(zip(PHASE_NAMES, wall))
+    components.update(IndexLock=c["IndexLockNS"], WALSync=c["WALSyncNS"], Other=p["RustNS"]-sum(wall))
+    return components
+
+
+def check_cpu(cpu, n):
+    check(cpu["Count"] == n and min(cpu.values()) >= 0, "CPU coverage")
+    check(cpu["WallOver5msCPUUnder1ms"] <= cpu["WallOver5ms"] <= n and
+          cpu["CPUOver5ms"] <= n, "CPU tail counts")
+
+
+def check_stage_distribution(h, n):
+    check(h["Count"] == n, "incomplete stage coverage")
+    if n:
+        check(0 <= h["P50UpperNS"] <= h["P99UpperNS"] <= h["MaxNS"] <= h["SumNS"],
+              "invalid diagnostic upper endpoints")
+        check(h["MaxRequestID"] > 0, "missing stage maximum")
+    else:
+        check(h["MaxRequestID"] == h["SumNS"] == 0 and
+              h["P50UpperNS"] == h["P99UpperNS"] == h["MaxNS"] == -1, "empty distribution")
+
+
+def check_profiles(m, cfg, offset):
+    lanes = m["trace"]["Lanes"]
+    by_kind = {kind: Counter() for kind in ("read", "commit", "probe")}
+    out = {"cpu": by_kind}
+    for lane in lanes:
+        c, cpu = lane["Counts"], lane["CPU"]
+        check(c["ServerMatched"] == c["Succeeded"] and c["WrongReceipt"] == 0, "CPU trace identity")
+        check_cpu(cpu, c["Succeeded"])
+        by_kind[lane["Kind"]].update(cpu)
+        for p in lane["Samples"] or []:
+            check(p["RustCPUNS"] >= 0 and p["ServerID"] == p["ID"], "sample CPU")
+            if lane["Kind"] == "commit":
+                check_profile_point(p)
+            else:
+                check(p["Commit"] is None, "misplaced commit")
+        if lane["Kind"] != "commit":
+            continue
+        profile = lane["CommitProfile"]
+        n = c["Succeeded"]
+        check(profile["Invalid"] == 0, "invalid commit samples")
+        for k in PHASE_NAMES:
+            check_stage_distribution(profile["CPU"][k], n)
+        for k in PHASE_NAMES+EXTRA:
+            h = profile["Wall"][k]
+            check_stage_distribution(h, n)
+            if n:
+                p = profile["Slowest"][k]
+                validate_sample(p, ("commit", cfg["Concurrency"]), m, cfg, offset)
+                check(h["MaxRequestID"] == p["RequestID"] and h["MaxNS"] == check_profile_point(p)[k],
+                      "stage maximum identity")
+        check(sum(profile["Wall"][k]["SumNS"] for k in PHASE_NAMES+("Other",)) == cpu["WallNS"],
+              "exclusive commit phases")
+        check(profile["Wall"]["IndexLock"]["SumNS"] <= profile["Wall"]["IntervalIndex"]["SumNS"],
+              "aggregate lock interval")
+        check(profile["Wall"]["WALSync"]["SumNS"] <= profile["Wall"]["Write"]["SumNS"]+1000*n,
+              "aggregate WAL duration")
+        out["commit"] = profile
+    windowed = Counter()
+    for r in m["read_seconds"]:
+        check_cpu(r["CPU"], r["Verified"])
+        windowed.update(r["CPU"])
+    check(windowed == by_kind["read"], "per-worker and per-second CPU totals")
+    return out
+
+
+def validate(data, hour=False, profile=False):
     summary = audit(data, hour)
     w = data["workload"]
+    if profile:
+        check(data["environment"]["profile_commits"], "missing RocksDB statistics")
     offset = 1_000_000
     if w["config"]["Warmup"]:
         summary["warmup"]["trace"], _ = validate_phase(w["warmup"], w["config"], 0)
+        if profile:
+            summary["warmup"]["profile"] = check_profiles(w["warmup"], w["config"], 0)
         offset = max(offset, w["warmup"]["offered"])
     totals, points = validate_phase(w["measurement"], w["config"], offset)
     summary["measurement"]["trace"] = totals
+    if profile:
+        summary["measurement"]["profile"] = check_profiles(w["measurement"], w["config"], offset)
     return summary, points
 
 
@@ -135,10 +223,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("--hour", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="also require matching CPU and WAL coverage")
     parser.add_argument("--samples", type=Path, help="write unique selected measurement calls to a new CSV")
     args = parser.parse_args()
     try:
-        summary, points = validate(json.loads(args.input.read_text()), args.hour)
+        summary, points = validate(json.loads(args.input.read_text()), args.hour, args.profile)
         if args.samples:
             with args.samples.open("x", newline="") as out:
                 if points:

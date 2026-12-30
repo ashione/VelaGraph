@@ -198,6 +198,14 @@ the feature. No additional request is issued. The compact read decoder
 handles integer, Boolean, null and missing cells. Other wire shapes use
 the full JSON decoder and both paths validate the result against the query.
 
+On Linux and macOS, `Trace.RustCPUNS` measures the Rust execution thread.
+A non-nil `Trace.Commit` contains paired WallNS and CPUNS arrays ordered
+by encoding, writer lock, preparation, RocksDB write, interval index and
+revision cache. IndexLockNS belongs to interval index time. Start the
+example with `--profile-commits` after the database path for WALSyncNS
+within the write stage. Missing CPU or sync times are -1 on traced calls.
+See [profiling and controls](../../docs/benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).
+
 A nil Version resolves the head once. Pass a pointer to a local version for
 a historical read. Each call returns the full bounded result in
 [walk order](../../docs/TEMPORAL_WALKS.md). Missing cells are nil. A stored
