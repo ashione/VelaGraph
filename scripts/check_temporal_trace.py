@@ -122,6 +122,11 @@ def validate_phase(m, cfg, offset):
 # These supplemental checks do not affect the latency or loss qualification.
 PHASE_NAMES = ("Encode", "WriterLock", "Prepare", "Write", "IntervalIndex", "RevisionCache")
 EXTRA = ("WALSync", "IndexLock", "Other")
+# Raw counters in X-Velagraph-Rocks-Ns order. WalNonSync is derived in Go.
+ROCKS = ("WalGroup", "WriteThreadWait", "MemTable", "WriteDelay", "ScheduleFlushCompaction",
+         "PrePost", "DBMutex", "DBCondition", "FileWrite", "FileSync", "PrepareWrite",
+         "RangeSync", "Allocate", "FileOpen", "FileRead", "BytesWritten", "BytesRead", "FileWriteCPU")
+NON_SYNC = "WalNonSync"
 
 
 def check_profile_point(p):
@@ -156,7 +161,89 @@ def check_stage_distribution(h, n):
               h["P50UpperNS"] == h["P99UpperNS"] == h["MaxNS"] == -1, "empty distribution")
 
 
-def check_profiles(m, cfg, offset):
+def check_rocks(lane, m, cfg, offset):
+    profile = lane["CommitProfile"]
+    n = lane["Counts"]["Succeeded"]
+    metrics = profile.get("Rocks", {})
+    worst = profile.get("RocksSlowest", {})
+    sync = profile["Wall"]["WALSync"]
+    check("WalNonSyncMissingSync" in profile and "WalNonSyncUnderflow" in profile,
+          "missing RocksDB counters")
+    missing = profile["WalNonSyncMissingSync"]
+    underflow = profile["WalNonSyncUnderflow"]
+    check(type(missing) is int and type(underflow) is int and
+          0 <= missing == n - sync["Count"] and 0 <= underflow <= n - missing,
+          "RocksDB WAL exception counts")
+    if n == 0:
+        check(not metrics and not worst, "unexpected RocksDB data")
+        return
+    valid = n - missing - underflow
+    check(set(metrics) == set(ROCKS + (NON_SYNC,)), "RocksDB metric set")
+    check(set(worst) == set(ROCKS + ((NON_SYNC,) if valid else ())), "RocksDB maximum set")
+    for k, h in metrics.items():
+        unit = "bytes" if k in ("BytesWritten", "BytesRead") else "ns"
+        check(h["Unit"] == unit, k + " unit")
+        check(all(type(h[x]) is int for x in ("Count", "MaxRequestID", "Sum", "P50Upper", "P99Upper", "Max")),
+              k + " integer statistics")
+        check_stage_distribution(dict(Count=h["Count"], MaxRequestID=h["MaxRequestID"],
+                                      SumNS=h["Sum"], MaxNS=h["Max"],
+                                      P50UpperNS=h["P50Upper"], P99UpperNS=h["P99Upper"]),
+                                 valid if k == NON_SYNC else n)
+
+    # One completed commit can appear in several independently ranked lists.
+    # Check every retained copy, but count it only once in the lower bounds.
+    points = list(lane["Samples"] or []) + [lane["LongestArrival"], lane["LongestSend"]]
+    points += list(profile["Slowest"].values()) + list(worst.values())
+    seen = {}
+    values = {}
+    inverted = 0
+    deficit = 0
+    for p in points:
+        if not p["ID"]:
+            continue
+        validate_sample(p, ("commit", cfg["Concurrency"]), m, cfg, offset)
+        rid = p["RequestID"]
+        check(p["ServerID"] == p["ID"], "RocksDB token mismatch")
+        if rid in seen:
+            check(seen[rid] == p, "RocksDB conflicting copies")
+            continue
+        seen[rid] = p
+        check_profile_point(p)
+        raw = p["Commit"].get("Rocks")
+        check(isinstance(raw, list) and len(raw) == len(ROCKS) and
+              all(type(v) is int and 0 <= v < 2**63 for v in raw), "invalid RocksDB counters")
+        values[rid] = dict(zip(ROCKS, raw))
+        delta = raw[0] - p["Commit"]["WALSyncNS"]
+        if delta < 0:
+            inverted += 1
+            deficit -= delta
+        else:
+            values[rid][NON_SYNC] = delta
+    for k, h in metrics.items():
+        if not h["Count"]:
+            check(all(k not in v for v in values.values()), k + " unexpected sample")
+            continue
+        p = worst[k]
+        rid = h["MaxRequestID"]
+        check(p["ID"] and p["RequestID"] == rid and values[rid].get(k) == h["Max"],
+              k + " maximum identity")
+        retained = [v[k] for v in values.values() if k in v]
+        remaining = h["Count"] - len(retained)
+        check(remaining >= 0 and max(retained) == h["Max"] and
+              sum(retained) <= h["Sum"] <= sum(retained) + remaining*h["Max"],
+              k + " inconsistent retained samples")
+
+    # D = sum(max(group_i - sync_i, 0)) for complete pairs. Every
+    # inverted pair contributes its positive deficit to D + sum(sync) - sum(group).
+    group, nonsync = metrics["WalGroup"], metrics[NON_SYNC]
+    check(inverted <= underflow and nonsync["Sum"] <= group["Sum"], "RocksDB WAL pairing")
+    if not missing:
+        residual = nonsync["Sum"] + sync["SumNS"] - group["Sum"] - deficit
+        check(underflow - inverted <= residual <= (underflow - inverted)*sync["MaxNS"],
+              "RocksDB non-sync total")
+
+
+def check_profiles(m, cfg, offset, rocks=False):
     lanes = m["trace"]["Lanes"]
     by_kind = {kind: Counter() for kind in ("read", "commit", "probe")}
     out = {"cpu": by_kind}
@@ -192,6 +279,8 @@ def check_profiles(m, cfg, offset):
               "aggregate lock interval")
         check(profile["Wall"]["WALSync"]["SumNS"] <= profile["Wall"]["Write"]["SumNS"]+1000*n,
               "aggregate WAL duration")
+        if rocks:
+            check_rocks(lane, m, cfg, offset)
         out["commit"] = profile
     windowed = Counter()
     for r in m["read_seconds"]:
@@ -201,21 +290,24 @@ def check_profiles(m, cfg, offset):
     return out
 
 
-def validate(data, hour=False, profile=False):
+def validate(data, hour=False, profile=False, rocks=False):
+    check(not rocks or profile, "--rocks requires --profile")
     summary = audit(data, hour)
     w = data["workload"]
+    if rocks:
+        check(w["config"]["UpdateRate"] > 0, "--rocks requires updates")
     if profile:
         check(data["environment"]["profile_commits"], "missing RocksDB statistics")
     offset = 1_000_000
     if w["config"]["Warmup"]:
         summary["warmup"]["trace"], _ = validate_phase(w["warmup"], w["config"], 0)
         if profile:
-            summary["warmup"]["profile"] = check_profiles(w["warmup"], w["config"], 0)
+            summary["warmup"]["profile"] = check_profiles(w["warmup"], w["config"], 0, rocks)
         offset = max(offset, w["warmup"]["offered"])
     totals, points = validate_phase(w["measurement"], w["config"], offset)
     summary["measurement"]["trace"] = totals
     if profile:
-        summary["measurement"]["profile"] = check_profiles(w["measurement"], w["config"], offset)
+        summary["measurement"]["profile"] = check_profiles(w["measurement"], w["config"], offset, rocks)
     return summary, points
 
 
@@ -224,10 +316,13 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("--hour", action="store_true")
     parser.add_argument("--profile", action="store_true", help="also require matching CPU and WAL coverage")
+    parser.add_argument("--rocks", action="store_true", help="require RocksDB counters and paired maxima with --profile")
     parser.add_argument("--samples", type=Path, help="write unique selected measurement calls to a new CSV")
     args = parser.parse_args()
+    if args.rocks and not args.profile:
+        parser.error("--rocks requires --profile")
     try:
-        summary, points = validate(json.loads(args.input.read_text()), args.hour, args.profile)
+        summary, points = validate(json.loads(args.input.read_text()), args.hour, args.profile, args.rocks)
         if args.samples:
             with args.samples.open("x", newline="") as out:
                 if points:

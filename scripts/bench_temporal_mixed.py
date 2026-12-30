@@ -40,7 +40,7 @@ def environment(args, home):
                 python=sys.version.split()[0], go=output("go", "version"),
                 rustc=output("rustc", "--version"), revision=output("git", "rev-parse", "HEAD"),
                 dirty=None if status is None else bool(status), build_profile=args.build_profile,
-                client_args=args.flags, profile_commits=args.profile_commits)
+                client_args=args.flags, profile_commits=args.profile_commits, watch_stalls=args.watch_stalls)
 
 
 class Child:
@@ -120,12 +120,34 @@ class Child:
             time.sleep(0.005)
 
 
+def read_watch(path):
+    # Completed lines only. The observer can be partway through the last
+    # write. The service emits at most 8192 windows, with at most 201
+    # samples in a window. Never wait on the monitor to drain the workload.
+    windows = []
+    with path.open("rb") as stream:
+        stream.readline(128)
+        while line := stream.readline(32769):
+            if len(line) > 32768 or len(windows) >= 8192:
+                raise ValueError("watch output exceeds limits")
+            if not line.endswith(b"\n"):
+                break
+            window = json.loads(line)
+            if (not isinstance(window, dict) or not isinstance(window.get("samples"), list)
+                    or len(window["samples"]) > 201):
+                raise ValueError("invalid writer samples")
+            windows.append(window)
+    return windows
+
+
 def run(args, directory, report):
     deadline = time.monotonic() + args.timeout
     resources = report["resources"]
     server_args = [args.server, Path(directory) / "db"]
     if args.profile_commits:
         server_args.append("--profile-commits")
+    if args.watch_stalls:
+        server_args.append("--watch-stalls")
     server = Child(server_args, directory, "server", resources)
     client = None
     try:
@@ -148,6 +170,8 @@ def run(args, directory, report):
                     if not isinstance(workload, dict):
                         raise ValueError("expected a JSON object from the Go client")
                     report["workload"] = workload
+                    if args.watch_stalls:
+                        report["watch"] = read_watch(server.log)
                 except ValueError as exc:
                     report["error"] = str(exc)
                 if args.pause_process and "pause" not in report:
@@ -176,6 +200,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=180, help="total run deadline in seconds")
     parser.add_argument("--profile-commits", action="store_true",
                         help="enable DB-local RocksDB statistics for traced WAL sync measurements")
+    parser.add_argument("--watch-stalls", action="store_true",
+                        help="sample only the benchmark writer and Rust wakeup gaps")
     parser.add_argument("--pause-process", choices=("client", "server"),
                         help="diagnostic only: suspend this child once, then resume it")
     parser.add_argument("--pause-at-ms", type=int, default=2000,
@@ -189,6 +215,8 @@ def main():
         parser.error("the runner supplies the fresh loopback endpoint")
     if sys.platform not in ("linux", "darwin") or args.timeout < 1:
         parser.error("requires Linux or macOS and a positive timeout")
+    if args.watch_stalls and not args.profile_commits:
+        parser.error("--watch-stalls requires --profile-commits")
     if args.pause_process and (args.pause_at_ms < 0 or not 1 <= args.pause_ms <= 1000 or
                                args.pause_at_ms + args.pause_ms >= args.timeout * 1000):
         parser.error("invalid diagnostic pause or pause exceeds runner deadline")

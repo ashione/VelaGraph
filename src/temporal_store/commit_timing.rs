@@ -33,6 +33,9 @@ pub struct CommitTiming {
     pub wal_sync_ns: Option<u64>,
     /// Both publication lock acquisitions, nested in the interval index phase.
     pub index_lock_ns: u64,
+    /// Optional thread-local PerfContext and IOStats deltas in wire order.
+    /// Slots 15 and 16 are byte counts. Other entries are overlapping ns.
+    pub rocks: Option<[u64; 18]>,
 }
 
 impl TemporalStore {
@@ -71,6 +74,9 @@ pub(super) trait Profile {
     fn end(&mut self, stage: Stage, start: Self::Stamp);
     fn lock<T>(&mut self, take: impl FnOnce() -> T) -> T {
         take()
+    }
+    fn write<T>(&mut self, op: impl FnOnce() -> T) -> T {
+        op()
     }
     fn before_sync(&mut self, _store: &TemporalStore) {}
     fn after_sync(&mut self, _store: &TemporalStore) {}
@@ -123,6 +129,15 @@ impl Profile for Recorder {
         let start = Instant::now();
         let result = take();
         self.timing.index_lock_ns += start.elapsed().as_nanos() as u64;
+        result
+    }
+    #[cfg(feature = "rocksdb-profile")]
+    fn write<T>(&mut self, op: impl FnOnce() -> T) -> T {
+        if self.before.is_none() {
+            return op();
+        }
+        let (result, counters) = super::rocks_profile::measure(op);
+        self.timing.rocks = counters;
         result
     }
     fn before_sync(&mut self, store: &TemporalStore) {
@@ -185,6 +200,10 @@ mod tests {
         let after = sample(stats);
         assert_eq!(t.wal_sync_ns, single_sync_ns(before, after));
         assert_eq!(after.0, before.0 + 1);
+        #[cfg(feature = "rocksdb-profile")]
+        assert!(t.rocks.unwrap()[15] > 0);
+        #[cfg(not(feature = "rocksdb-profile"))]
+        assert!(t.rocks.is_none());
 
         assert!(matches!(
             store.commit_profiled_with_control(0, &changes, &control),
@@ -215,6 +234,7 @@ mod tests {
             .commit_profiled_with_control(1, &[], &control)
             .unwrap();
         assert_eq!(t.wal_sync_ns, None);
+        assert!(t.rocks.is_none());
         assert_eq!(t.index_lock_ns, 0);
     }
 }

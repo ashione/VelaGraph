@@ -197,6 +197,10 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 		}
 	}()
 	start := time.Now()
+	var stopHeartbeat func()
+	if traces != nil {
+		stopHeartbeat = traces.startHeartbeat(start)
+	}
 	readStats := reads.reduce(duration, true, start, d.progress)
 	writeStats := updates.reduce(duration, false, start, d.progress)
 	wg.Add(1)
@@ -208,6 +212,9 @@ func (d *driver) phase(duration time.Duration, seed int64, offset uint64) (map[s
 	time.Sleep(time.Until(start.Add(duration)))
 	wg.Wait()
 	elapsed := time.Since(start)
+	if stopHeartbeat != nil {
+		stopHeartbeat()
+	}
 	statsErr := errors.Join(readStats.finish(reads, elapsed), writeStats.finish(updates, elapsed))
 	scratchBytes := readStats.ranks.end + writeStats.ranks.end
 	statsErr = errors.Join(statsErr, readStats.ranks.close(), writeStats.ranks.close())

@@ -63,3 +63,59 @@ func TestCPUObservation(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestRocksProfilePairedCountersAndExtrema(t *testing.T) {
+	var profile commitProfile
+	add := func(id uint64, raw *[18]int64, sync int64) {
+		c := &vg.TemporalCommitTrace{WallNS: [6]int64{1, 2, 3, 200, 5, 6}, WALSyncNS: sync, Rocks: raw}
+		token := id<<1 | 1
+		profile.observe(&tracePoint{ID: token, ServerID: token, RequestID: id, RustNS: 220, Commit: c})
+	}
+	add(1, nil, 12)
+	if report := profile.report(); report.Rocks != nil || report.RocksSlowest != nil || report.Wall["WALSync"].Count != 1 {
+		t.Fatal("missing RocksDB counters affected existing commit statistics")
+	}
+	a := &[18]int64{100, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1500, 1600, 17}
+	add(2, a, 40)
+	add(3, &[18]int64{110, 0, 0, 0, 0, 0, 0, 0, 90, 0, 0, 0, 0, 0, 0, 100, 0, 51}, 110)
+	add(4, &[18]int64{50}, 51)
+	add(5, &[18]int64{66}, -1)
+	r := profile.report()
+	if len(r.Rocks) != 19 || len(r.RocksSlowest) != 19 || r.WalNonSyncUnderflow != 1 || r.WalNonSyncMissingSync != 1 ||
+		r.Rocks["WalNonSync"] != (rocksStats{Unit: "ns", Count: 2, Sum: 60, P50Upper: 0, P99Upper: 60, Max: 60, MaxRequestID: 2}) {
+		t.Fatalf("incorrect paired difference or missing samples: %+v", r.Rocks)
+	}
+	for i, name := range rocksMetricNames[:18] {
+		v := r.Rocks[name]
+		p := r.RocksSlowest[name]
+		if v.Count != 4 || p.RequestID != v.MaxRequestID || p.Commit == nil || p.Commit.Rocks == nil || p.Commit.Rocks[i] != v.Max {
+			t.Fatalf("wrong maximum for %s: %+v %+v", name, v, p)
+		}
+	}
+	if r.Rocks["BytesWritten"].Unit != "bytes" || r.Rocks["BytesWritten"].Sum != 1600 ||
+		r.Rocks["BytesRead"].Unit != "bytes" || r.Rocks["BytesRead"].Max != 1600 ||
+		r.Rocks["FileWriteCPU"].Unit != "ns" || r.Rocks["FileWriteCPU"].Max != 51 ||
+		r.Rocks["FileWrite"].MaxRequestID != 3 || r.RocksSlowest["WalNonSync"].Commit.Rocks != a {
+		t.Fatalf("incorrect units or samples: %+v", r.Rocks)
+	}
+}
+
+func TestRocksProfileRejectsMismatchAndMissingDifference(t *testing.T) {
+	var profile commitProfile
+	p := tracePoint{ID: 3, ServerID: 5, RequestID: 1, RustNS: 20,
+		Commit: &vg.TemporalCommitTrace{WallNS: [6]int64{0, 0, 0, 20}, WALSyncNS: 1, Rocks: &[18]int64{}}}
+	profile.observe(&p)
+	if profile.report().Rocks != nil {
+		t.Fatal("mismatched server token contributed RocksDB counters")
+	}
+	p.ServerID = p.ID
+	profile.observe(&p)
+	r := profile.report()
+	if r.Rocks["WalNonSync"].Count != 0 || r.Rocks["WalNonSync"].Max != -1 || r.WalNonSyncUnderflow != 1 ||
+		r.Rocks["WalGroup"].Count != 1 || r.Rocks["WalGroup"].Max != 0 {
+		t.Fatal("confused a missing difference with a real zero")
+	}
+	if _, ok := r.RocksSlowest["WalNonSync"]; ok {
+		t.Fatal("retained a fabricated maximum")
+	}
+}

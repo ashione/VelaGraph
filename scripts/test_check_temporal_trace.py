@@ -1,10 +1,12 @@
 import unittest
+from copy import deepcopy
 
-from check_temporal_trace import SECOND, check_cpu, check_profile_point, check_stage_distribution, validate
+from check_temporal_trace import (NON_SYNC, PHASE_NAMES, ROCKS, SECOND, check_cpu, check_profile_point,
+                                  check_stage_distribution, validate)
 from test_check_temporal_soak import profile
 
 
-def traced():
+def traced(rust=4):
     d = profile()
     m = d["workload"]["measurement"]
     lanes = []
@@ -12,13 +14,13 @@ def traced():
         n = 50 if i < 8 else 400
         rid = 1_000_001 + (i if i < 8 else 400)
         token = 2*rid + (kind == "commit")
-        intervals = dict(GoNS=28, EncodeNS=4, RoundTripNS=20, DecodeNS=3,
-                         GetConnNS=2, WriteNS=2, FirstByteNS=15, DownloadNS=1,
-                         DispatchNS=1, RustParseNS=1, RustNS=4, RustSerializeNS=1,
+        intervals = dict(GoNS=24+rust, EncodeNS=4, RoundTripNS=16+rust, DecodeNS=3,
+                         GetConnNS=2, WriteNS=2, FirstByteNS=11+rust, DownloadNS=1,
+                         DispatchNS=1, RustParseNS=1, RustNS=rust, RustSerializeNS=1,
                          RustResumeNS=2, ToWriteNS=1, SendNS=2)
         p = dict(intervals, RequestID=rid, ID=token, ServerID=token, ReceiptID=token, Worker=i,
                  DueNS=i*SECOND//100 if i < 8 else 0, Kind=kind, StartLagNS=7, ReleaseLagNS=2,
-                 QueueNS=4, RustStartUnixNS=100, RustHandlerNS=10)
+                 QueueNS=4, RustStartUnixNS=100, RustHandlerNS=6+rust)
         complete = n - int(kind != "commit")
         counts = dict(Calls=n, Succeeded=n, HTTPComplete=n, ServerMatched=n, Receipts=complete,
                       Complete=complete, WrongReceipt=0, **{k: v*complete for k, v in intervals.items()})
@@ -81,3 +83,115 @@ class ProfileTests(unittest.TestCase):
             check_stage_distribution(dict(h, P99UpperNS=25), 3)
         with self.assertRaises(ValueError):
             check_stage_distribution(h, 4)
+
+
+def profiled(wal_group=1500):
+    data = traced(4000)
+    data["environment"] = dict(profile_commits=True)
+    m = data["workload"]["measurement"]
+
+    def cpu(n):
+        return dict(Count=n, WallNS=n*4000, ThreadNS=n*1200, WallOver5ms=0,
+                    WallOver5msCPUUnder1ms=0, CPUOver5ms=0)
+
+    for window in m["read_seconds"]:
+        window["CPU"] = cpu(100)
+    for lane in m["trace"]["Lanes"]:
+        n = lane["Counts"]["Succeeded"]
+        lane["CPU"] = cpu(n)
+        p = lane["Samples"][0]
+        p.update(RustCPUNS=1200, Commit=None)
+        if lane["Kind"] != "commit":
+            continue
+        raw = [wal_group] + list(range(1, 18))
+        c = p["Commit"] = dict(WallNS=[10, 20, 30, 2000, 40, 50], CPUNS=[100]*6,
+                               IndexLockNS=10, WALSyncNS=1000, Rocks=raw)
+        rid = p["RequestID"]
+
+        def stages(v):
+            return dict(Count=n, MaxRequestID=rid, P50UpperNS=v, P99UpperNS=v, MaxNS=v, SumNS=n*v)
+
+        wall = {k: stages(v) for k, v in check_profile_point(p).items()}
+        counters = dict(zip(ROCKS, raw))
+        counters[NON_SYNC] = wal_group - c["WALSyncNS"]
+        metrics, worst = {}, {}
+        for key, v in counters.items():
+            unit = "bytes" if key in ("BytesWritten", "BytesRead") else "ns"
+            if v >= 0:
+                metrics[key] = dict(Unit=unit, Count=n, Sum=n*v, P50Upper=v, P99Upper=v,
+                                    Max=v, MaxRequestID=rid)
+                worst[key] = deepcopy(p)
+            else:
+                metrics[key] = dict(Unit=unit, Count=0, Sum=0, P50Upper=-1, P99Upper=-1,
+                                    Max=-1, MaxRequestID=0)
+        lane["CommitProfile"] = dict(Wall=wall, CPU={k: stages(100) for k in PHASE_NAMES},
+                                     Slowest={k: p for k in wall}, Invalid=0,
+                                     Rocks=metrics, RocksSlowest=worst,
+                                     WalNonSyncUnderflow=n if wal_group < 1000 else 0,
+                                     WalNonSyncMissingSync=0)
+    return data
+
+
+def commit_lane(data):
+    return next(l for l in data["workload"]["measurement"]["trace"]["Lanes"] if l["Kind"] == "commit")
+
+
+class RocksTests(unittest.TestCase):
+    def test_opt_in_and_unchanged_qualification(self):
+        data = profiled()
+        with self.assertRaisesRegex(ValueError, "--rocks requires --profile"):
+            validate(data, rocks=True)
+        validate(data, profile=True, rocks=True)
+        data["workload"]["measurement"]["statistics_stalls"] = 1
+        self.assertEqual(validate(data, profile=True, rocks=True)[0]["issues"],
+                         ["measurement statistics stalls"])
+        lane = commit_lane(data)
+        for k in ("Rocks", "RocksSlowest", "WalNonSyncUnderflow", "WalNonSyncMissingSync"):
+            del lane["CommitProfile"][k]
+        del lane["Samples"][0]["Commit"]["Rocks"]
+        validate(data, profile=True)
+        with self.assertRaisesRegex(ValueError, "missing RocksDB counters"):
+            validate(data, profile=True, rocks=True)
+
+    def test_units_counts_and_extrema(self):
+        for change in (
+                lambda r: r["Rocks"]["BytesRead"].update(Unit="ns"),
+                lambda r: r["Rocks"]["FileWriteCPU"].update(Unit="bytes"),
+                lambda r: r["Rocks"]["FileRead"].update(Count=399),
+                lambda r: r["Rocks"]["FileRead"].update(P99Upper=99),
+                lambda r: r["Rocks"]["BytesWritten"].update(MaxRequestID=1),
+                lambda r: r["RocksSlowest"]["FileWrite"].update(Worker=1),
+                lambda r: r["RocksSlowest"]["WalGroup"].update(ServerID=0),
+                lambda r: r["RocksSlowest"]["FileRead"]["Commit"]["Rocks"].pop(),
+                lambda r: r["RocksSlowest"][NON_SYNC]["Commit"].update(Rocks=[999]+list(range(1, 18))),
+                lambda r: r["Rocks"].pop("ScheduleFlushCompaction"),
+                lambda r: r["RocksSlowest"].pop("WriteThreadWait"),
+                lambda r: r["Rocks"][NON_SYNC].update(Max=501),
+                lambda r: r["Rocks"][NON_SYNC].update(Sum=199999),
+                lambda r: r.update(WalNonSyncMissingSync=1),
+                lambda r: r.update(WalNonSyncUnderflow=1)):
+            data = profiled()
+            change(commit_lane(data)["CommitProfile"])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate(data, profile=True, rocks=True)
+
+    def test_inverted_and_missing_pairs_never_become_zeroes(self):
+        validate(profiled(1000), profile=True, rocks=True)  # equal clocks yield a real zero
+        data = profiled(999)
+        validate(data, profile=True, rocks=True)
+        r = commit_lane(data)["CommitProfile"]
+        r["RocksSlowest"][NON_SYNC] = r["RocksSlowest"]["WalGroup"]
+        with self.assertRaises(ValueError):
+            validate(data, profile=True, rocks=True)
+        del r["RocksSlowest"][NON_SYNC]
+        r["Wall"]["WALSync"]["SumNS"] = 399000
+        with self.assertRaisesRegex(ValueError, "non-sync total"):
+            validate(data, profile=True, rocks=True)
+        data = profiled()
+        r = commit_lane(data)["CommitProfile"]
+        r["Wall"]["WALSync"]["Count"] -= 1
+        r["WalNonSyncMissingSync"] = 1
+        r["Rocks"][NON_SYNC]["Count"] -= 1
+        # A consistent missing-pair counter cannot waive the --profile gate.
+        with self.assertRaisesRegex(ValueError, "incomplete stage coverage"):
+            validate(data, profile=True, rocks=True)

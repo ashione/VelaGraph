@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
 mod commit_timing;
+#[cfg(feature = "rocksdb-profile")]
+mod rocks_profile;
 pub use commit_timing::{thread_cpu_ns, CommitTiming};
 use commit_timing::{Profile, Stage};
 mod interval_index;
@@ -239,7 +241,7 @@ impl TemporalStore {
         profile.before_sync(self);
         check()?;
         let mark = P::start();
-        self.db.write_opt(batch, &write)?;
+        profile.write(|| self.db.write_opt(batch, &write))?;
         profile.end(Stage::Write, mark);
         profile.after_sync(self);
 

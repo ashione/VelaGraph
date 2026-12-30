@@ -61,12 +61,13 @@ type traceWorker struct {
 }
 
 type traceSession struct {
-	workers []*traceWorker
+	workers   []*traceWorker
+	heartbeat []heartbeatGap
 }
 
 func newTraceSession(c config, duration time.Duration) *traceSession {
 	seconds := arrivals(1, duration)
-	t := &traceSession{}
+	t := &traceSession{heartbeat: make([]heartbeatGap, seconds)}
 	for i := 0; i <= c.Concurrency; i++ {
 		w := &traceWorker{rate: c.ReadRate}
 		if i == c.Concurrency {
@@ -225,10 +226,12 @@ type traceLaneReport struct {
 	Samples                     []tracePoint
 }
 type traceReport struct {
-	StartUnixNS int64
-	Seconds     []int
-	Lanes       []traceLaneReport
-	FirstMisses []traceMiss
+	StartUnixNS       int64
+	HeartbeatPeriodNS int64
+	Heartbeat         []heartbeatGap
+	Seconds           []int
+	Lanes             []traceLaneReport
+	FirstMisses       []traceMiss
 }
 
 // Choose a shared set of seconds after drain. Prioritize losses, then read
@@ -236,7 +239,7 @@ type traceReport struct {
 // The retained sample is the slowest successful call of that kind in the
 // scheduled second for that worker. This is diagnostic, not an estimator.
 func (s *traceSession) report(start time.Time, offset uint64, r, u *reducer) traceReport {
-	out := traceReport{StartUnixNS: start.UnixNano()}
+	out := traceReport{StartUnixNS: start.UnixNano(), HeartbeatPeriodNS: int64(heartbeatPeriod), Heartbeat: s.heartbeat}
 	for _, a := range []*reducer{r, u} {
 		for _, x := range a.misses {
 			x.RequestID += offset

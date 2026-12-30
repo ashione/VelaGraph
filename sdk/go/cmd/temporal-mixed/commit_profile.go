@@ -86,17 +86,81 @@ func (h *phaseHistogram) report() phaseStats {
 
 var commitPhaseNames = [...]string{"Encode", "WriterLock", "Prepare", "Write", "IntervalIndex", "RevisionCache", "WALSync", "IndexLock", "Other"}
 
+// RocksDB counters may overlap. Preserve the raw file-write CPU value
+// even on platforms that cannot provide a reliable thread clock.
+var rocksMetricNames = [...]string{
+	"WalGroup", "WriteThreadWait", "MemTable", "WriteDelay", "ScheduleFlushCompaction",
+	"PrePost", "DBMutex", "DBCondition", "FileWrite", "FileSync", "PrepareWrite",
+	"RangeSync", "Allocate", "FileOpen", "FileRead", "BytesWritten", "BytesRead", "FileWriteCPU",
+	"WalNonSync",
+}
+
+type rocksProfile struct {
+	hist                   [len(rocksMetricNames)]phaseHistogram
+	worst                  [len(rocksMetricNames)]tracePoint
+	underflow, missingSync int
+}
+
+// Units are explicit because two wire counters measure bytes.
+type rocksStats struct {
+	Unit                         string
+	Count                        int
+	Sum, P50Upper, P99Upper, Max int64
+	MaxRequestID                 uint64
+}
+
+func (s *rocksProfile) observe(p *tracePoint) {
+	raw := p.Commit.Rocks
+	for i, value := range raw {
+		if s.hist[i].add(value, p.RequestID) {
+			s.worst[i] = *p
+		}
+	}
+	// The sync timer can have a coarser resolution than WalGroup.
+	// Never turn a missing or inverted pair into a zero-duration sample.
+	sync := p.Commit.WALSyncNS
+	if sync < 0 {
+		s.missingSync++
+	} else if raw[0] < sync {
+		s.underflow++
+	} else if s.hist[len(raw)].add(raw[0]-sync, p.RequestID) {
+		s.worst[len(raw)] = *p
+	}
+}
+
+func (s *rocksProfile) report(out *commitProfileReport) {
+	out.WalNonSyncUnderflow, out.WalNonSyncMissingSync = s.underflow, s.missingSync
+	out.Rocks = make(map[string]rocksStats, len(s.hist))
+	out.RocksSlowest = make(map[string]tracePoint, len(s.hist))
+	for i, name := range rocksMetricNames {
+		unit := "ns"
+		if name == "BytesWritten" || name == "BytesRead" {
+			unit = "bytes"
+		}
+		h := s.hist[i].report()
+		out.Rocks[name] = rocksStats{Unit: unit, Count: h.Count, Sum: h.SumNS, P50Upper: h.P50UpperNS,
+			P99Upper: h.P99UpperNS, Max: h.MaxNS, MaxRequestID: h.MaxRequestID}
+		if h.Count > 0 {
+			out.RocksSlowest[name] = s.worst[i]
+		}
+	}
+}
+
 type commitProfile struct {
 	wall     [len(commitPhaseNames)]phaseHistogram
 	cpu      [6]phaseHistogram
 	worst    [len(commitPhaseNames)]tracePoint
 	rejected int
+	rocks    *rocksProfile
 }
 
 type commitProfileReport struct {
-	Wall, CPU map[string]phaseStats
-	Slowest   map[string]tracePoint
-	Invalid   int
+	Wall, CPU                                  map[string]phaseStats
+	Slowest                                    map[string]tracePoint
+	Invalid                                    int
+	Rocks                                      map[string]rocksStats `json:",omitempty"`
+	RocksSlowest                               map[string]tracePoint `json:",omitempty"`
+	WalNonSyncUnderflow, WalNonSyncMissingSync int
 }
 
 func (s *commitProfile) observe(p *tracePoint) {
@@ -129,6 +193,12 @@ func (s *commitProfile) observe(p *tracePoint) {
 	for i, ns := range c.CPUNS {
 		s.cpu[i].add(ns, p.RequestID)
 	}
+	if c.Rocks != nil && p.ID != 0 && p.ServerID == p.ID {
+		if s.rocks == nil {
+			s.rocks = &rocksProfile{}
+		}
+		s.rocks.observe(p)
+	}
 }
 
 func (s *commitProfile) report() *commitProfileReport {
@@ -144,6 +214,9 @@ func (s *commitProfile) report() *commitProfileReport {
 		if s.worst[i].ID != 0 {
 			out.Slowest[k] = s.worst[i]
 		}
+	}
+	if s.rocks != nil {
+		s.rocks.report(out)
 	}
 	return out
 }

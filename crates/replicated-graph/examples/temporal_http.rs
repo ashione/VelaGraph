@@ -2,6 +2,8 @@
 //! One fresh database per run. No managed listener or Raft protocol changes.
 #[path = "temporal_http/send.rs"]
 mod send;
+#[path = "temporal_http/watch.rs"]
+mod watch;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, State},
@@ -185,6 +187,13 @@ fn commit_header(headers: &mut HeaderMap, token: u64, t: CommitTiming) {
     let wal = t.wal_sync_ns.map_or(-1, i128::from);
     write!(text, ",{wal},{}", t.index_lock_ns).unwrap();
     headers.insert("x-velagraph-commit-stages-ns", text.parse().unwrap());
+    if let Some(metrics) = t.rocks {
+        let mut rocks = token.to_string();
+        for n in metrics {
+            write!(rocks, ",{n}").unwrap();
+        }
+        headers.insert("x-velagraph-rocks-ns", rocks.parse().unwrap());
+    }
 }
 
 fn cpu_start(token: u64) -> Option<u64> {
@@ -195,6 +204,7 @@ fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl, token: u
     let entered = Instant::now();
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mutations: Vec<_> = batch.mutations.into_iter().map(Into::into).collect();
+    let registration = watch::enter(token);
     let cpu = cpu_start(token);
     let start = Instant::now();
     let (version, stages) = if token != 0 {
@@ -211,6 +221,7 @@ fn commit(db: &TemporalStore, bytes: &[u8], control: &ExecutionControl, token: u
     };
     let elapsed = start.elapsed().as_nanos() as u64;
     let end = cpu_start(token);
+    drop(registration);
     // Headers preserve the strict JSON contract for existing clients.
     let parse_ns = start.duration_since(entered).as_nanos() as u64;
     let (mut headers, body, parse, serialize) =
@@ -335,6 +346,11 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     println!("http://{}", listener.local_addr()?);
     io::stdout().flush()?;
+    match std::env::args().nth(3).as_deref() {
+        None => (),
+        Some("--watch-stalls") => watch::start()?,
+        _ => anyhow::bail!("expected --watch-stalls or no additional arguments"),
+    }
     axum::serve(TimedListener(listener), app).await?;
     Ok(())
 }
@@ -343,6 +359,20 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rocks_header_matches_token_and_preserves_raw_counter_order() {
+        let mut headers = HeaderMap::new();
+        let mut t = CommitTiming::default();
+        commit_header(&mut headers, 9, t);
+        assert!(!headers.contains_key("x-velagraph-rocks-ns"));
+        t.rocks = Some(std::array::from_fn(|i| i as u64));
+        commit_header(&mut headers, 9, t);
+        assert_eq!(
+            headers["x-velagraph-rocks-ns"],
+            "9,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"
+        );
+    }
 
     #[test]
     fn wire_pairs_timing_and_identity_with_exact_snapshot_and_missing_cells() {

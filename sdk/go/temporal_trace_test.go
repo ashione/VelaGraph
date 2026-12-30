@@ -210,3 +210,39 @@ func TestTemporalTraceBadStagesPreserveAcknowledgement(t *testing.T) {
 		t.Fatalf("commit: version %d, calls %d, timing %+v, error %v", v, calls.Load(), timing, err)
 	}
 }
+
+func TestTemporalRocksTraceRequiresMatchingCommit(t *testing.T) {
+	const rocks = "X-Velagraph-Rocks-Ns"
+	const values = ",0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,9223372036854775807"
+	const stages = "X-Velagraph-Commit-Stages-Ns"
+	const phases = ",11,12,13,14,15,16,1,2,3,4,5,6,10,8"
+	h := make(http.Header)
+	rec := &temporalTrace{id: 7}
+	snapshot := func() TemporalHTTPTrace { return rec.snapshot(time.Time{}, time.Time{}, h) }
+	h.Set(rocks, "7"+values)
+	h.Set(stages, "7"+phases)
+	if snapshot().Commit != nil {
+		t.Fatal("accepted RocksDB counters without primary token")
+	}
+	h.Set("X-Velagraph-Stages-Ns", "7,1,2,3")
+	h.Set(stages, "8"+phases)
+	if snapshot().Commit != nil {
+		t.Fatal("accepted RocksDB counters for a different commit")
+	}
+	h.Set(stages, "7"+phases)
+	got := snapshot()
+	want := [18]int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, math.MaxInt64}
+	if got.Commit == nil || got.Commit.Rocks == nil || *got.Commit.Rocks != want {
+		t.Fatalf("lost raw RocksDB counters: %+v", got.Commit)
+	}
+	for _, bad := range [][]string{
+		nil, {"7" + values, "7" + values}, {"8" + values}, {"0" + values}, {"7" + values + ",0"},
+		{"7" + values + "0"}, {"7,0,1,2"}, {"7,-1" + values[2:]}, {"7, 1" + values[2:]}, {"7," + values[2:]},
+	} {
+		h[rocks] = bad
+		got := snapshot()
+		if got.ID != 7 || got.Commit == nil || got.Commit.WALSyncNS != 10 || got.Commit.Rocks != nil {
+			t.Fatalf("bad RocksDB header %q changed timing or paired incorrectly: %+v", bad, got.Commit)
+		}
+	}
+}

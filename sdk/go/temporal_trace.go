@@ -25,6 +25,9 @@ type temporalTraceKey struct{}
 type TemporalCommitTrace struct {
 	WallNS, CPUNS          [6]int64
 	WALSyncNS, IndexLockNS int64
+	// Optional paired RocksDB counters in wire order. Positions 15 and 16
+	// (zero based) are bytes. The remaining counters are nanoseconds.
+	Rocks *[18]int64 `json:",omitempty"`
 }
 
 // TemporalHTTPTrace reports timing intervals in nanoseconds. With tracing
@@ -142,10 +145,15 @@ func commitTrace(header http.Header, id uint64) *TemporalCommitTrace {
 			return nil
 		}
 	}
-	return &TemporalCommitTrace{
+	c := &TemporalCommitTrace{
 		WallNS: [6]int64(ns[:6]), CPUNS: [6]int64(ns[6:12]),
 		WALSyncNS: ns[12], IndexLockNS: ns[13],
 	}
+	var counters [18]int64
+	if traceHeader(header, "X-Velagraph-Rocks-Ns", counters[:]) == id {
+		c.Rocks = &counters
+	}
+	return c
 }
 
 // Accept a single decimal ID and exactly the expected decimal durations.
