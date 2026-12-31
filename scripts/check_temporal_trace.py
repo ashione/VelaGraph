@@ -99,8 +99,12 @@ def validate_phase(m, cfg, offset):
                               ("commit", u["Attempted"], u["CommitsAcknowledged"]),
                               ("probe", u["VisibilityProbes"], u["Successful"])):
         check(totals[kind]["Calls"] == calls and totals[kind]["Succeeded"] == good, kind + " calls")
+    for pair in r.get("FirstPairs", []):
+        point = samples.get(pair["RequestID"] * 2)
+        if point is not None:
+            check(all(point.get(k) == pair[k] for k in ("Version", "GoNS", "RustNS")), "trace pair")
     missed = Counter()
-    ids = set()
+    ids = {p["RequestID"] for p in r.get("FirstPairs", [])}
     for p in misses:
         kind, reason = p["Kind"], p["Reason"]
         check(kind in ("read", "commit") and reason in REJECTIONS, "unknown rejection")

@@ -27,7 +27,89 @@ def distribution(q, n, where):
     if not n:
         check(q is None, where + " should be empty")
         return
-    check(q and q["N"] == n and q["P50"] <= q["P95"] <= q["P99"], where)
+    check(q and type(q["N"]) is int and q["N"] == n
+          and q["P50"] <= q["P95"] <= q["P99"], where)
+
+
+def audit_resources(resources):
+    check(isinstance(resources, dict), "process resources")
+    for name in ("client", "server"):
+        r = resources.get(name)
+        check(isinstance(r, dict), name + " process resources")
+        rss = r.get("peak_rss_bytes")
+        check(type(rss) is int and rss > 0, name + " peak RSS")
+        for key in ("elapsed_s", "user_cpu_s", "system_cpu_s", "cpu_s", "cpu_s_per_elapsed_s"):
+            value = r.get(key)
+            check(type(value) in (int, float) and 0 <= value <= sys.float_info.max, name + " " + key)
+        # The runner serializes both operands of each calculation from wait4.
+        check(r["elapsed_s"] > 0 and r["cpu_s"] == r["user_cpu_s"] + r["system_cpu_s"]
+              and r["cpu_s_per_elapsed_s"] == r["cpu_s"] / r["elapsed_s"], name + " CPU accounting")
+
+
+def check_ranks(q, pairs, field):
+    # A retained subset cannot put more values on either side of a nearest
+    # rank than there are slots. With all values retained, this is exact.
+    values = [p[field] for p in pairs]
+    seen = {}
+    for pct in (50, 95, 99):
+        rank = (q["N"] * pct + 99) // 100
+        value = q[f"P{pct}"]
+        check(type(value) is int and -(1 << 63) <= value < 1 << 63
+              and (field == "DifferenceNS" or value >= 0)
+              and seen.setdefault(rank, value) == value
+              and sum(x < value for x in values) < rank
+              and sum(x > value for x in values) <= q["N"] - rank, field + " paired sample rank")
+
+
+def audit_pairs(m, offset, first_version, last_version):
+    t = m["reads"]
+    good = t["Successful"]
+    pairs = t.get("FirstPairs", [])
+    check(type(good) is int and type(t["Attempted"]) is int and 0 <= good <= t["Attempted"]
+          and isinstance(pairs, list) and len(pairs) == min(16, good), "paired sample count")
+    # CallNS includes attempted failures, whereas PairedGoNS is success-only.
+    if good == t["Attempted"]:
+        check(t["CallNS"] == t["PairedGoNS"], "paired Go and call ranks")
+    windows = m["read_seconds"]
+    for field in ("CallNS", "PairedRustNS"):
+        # A pooled percentile lies between the corresponding nonempty
+        # window percentiles, even when the window sizes differ.
+        if t[field]:
+            for rank in ("P50", "P95", "P99"):
+                bounds = [w[field][rank] for w in windows if w[field]]
+                check(bounds and min(bounds) <= t[field][rank] <= max(bounds), field + " window ranks")
+    previous = offset
+    i = 0
+    for window in windows:
+        if i == len(pairs):
+            break
+        if not window["Verified"]:
+            continue
+        start = offset + window["First"] + 1
+        skipped = window["Offered"] - window["Verified"]
+        retained = pairs[i:i + window["Verified"]]
+        for j, pair in enumerate(retained):
+            check(isinstance(pair, dict) and all(type(pair.get(k)) is int for k in
+                  ("RequestID", "Version", "GoNS", "RustNS", "DifferenceNS")), "paired sample fields")
+            rid = pair["RequestID"]
+            # Only failed arrivals can account for holes in schedule order.
+            check(previous < rid and start + j <= rid <= start + j + skipped, "paired request ID")
+            check(first_version <= pair["Version"] <= last_version, "paired version")
+            check(0 <= pair["GoNS"] < 1 << 63 and 0 <= pair["RustNS"] < 1 << 63
+                  and pair["GoNS"] - pair["RustNS"] == pair["DifferenceNS"], "paired difference")
+            check(pair["GoNS"] <= window["SlowestCall"]["GoNS"], "paired call maximum")
+            for slow in (window["SlowestCall"], window["SlowestResponse"]):
+                if slow["RequestID"] == rid:
+                    check(all(slow[k] == pair[k] for k in ("Version", "GoNS", "RustNS")), "paired slow read")
+            previous = rid
+        check_ranks(window["CallNS"], retained, "GoNS")
+        check_ranks(window["PairedRustNS"], retained, "RustNS")
+        i += len(retained)
+    check(i == len(pairs), "paired window counts")
+    if pairs:
+        check_ranks(t["CallNS"], pairs, "GoNS")
+        for field in ("GoNS", "RustNS", "DifferenceNS"):
+            check_ranks(t["Paired" + field], pairs, field)
 
 
 def audit_stream(m, duration, cfg, reads):
@@ -61,8 +143,6 @@ def audit_stream(m, duration, cfg, reads):
     if reads:
         for k in ("PairedGoNS", "PairedRustNS", "PairedDifferenceNS", "EncodeNS", "RoundTripNS", "DecodeNS", "VerifyNS"):
             distribution(t[k], good, k)
-        for pair in t.get("FirstPairs", []):
-            check(pair["GoNS"] - pair["RustNS"] == pair["DifferenceNS"], "paired difference")
     else:
         check(t["CommitsAcknowledged"] == t["VisibilityProbes"] == sum(x["Probes"] for x in windows), "probes")
         check(good <= t["VisibilityProbes"] <= t["Attempted"], "probe bounds")
@@ -124,6 +204,7 @@ def audit(data, hour=False):
     w = data["workload"]
     cfg = w["config"]
     issues = []
+    audit_resources(data.get("resources", {}))
     if hour:
         check(cfg == dict(Seed=364, Roots=32, Fanout=64, Selectivity=50, FilteredPct=80,
                           HistoricalPct=20, Concurrency=8, ReadRate=10000, UpdateRate=50,
@@ -143,11 +224,15 @@ def audit(data, hour=False):
     if "error" in data or data["resources"]["client"]["exit_code"] != 0:
         issues.append("runner or client failure")
     start = w["base_version"]
+    uncertain = False
+    warmup_offered = w["warmup"]["offered"] if cfg["Warmup"] else 0
+    measured = 0
     result = {}
     for phase, duration in (("warmup", cfg["Warmup"]), ("measurement", cfg["Duration"])):
         if not duration:
             continue
         m = w[phase]
+        measured += m["elapsed_s"]
         check(not m.get("statistics_error") and m["statistics_stalls"] >= 0, "invalid statistics")
         if m["statistics_stalls"]:
             issues.append(phase+" statistics stalls")
@@ -161,9 +246,19 @@ def audit(data, hour=False):
             issues.append(phase+" failures")
         if phase == "measurement":
             check(start == w["measurement_start_version"], "warmup version")
-        start += m["updates"]["CommitsAcknowledged"]
+        # A failed Commit stops the sole writer, but that one write might
+        # have landed. Its version can also be visible in the next phase.
+        updates = m["updates"]
+        uncertain |= updates["Attempted"] > updates["CommitsAcknowledged"]
+        previous = start
+        start += updates["CommitsAcknowledged"]
         result[phase] = dict(reads=audit_stream(m, duration, cfg, True), updates=audit_stream(m, duration, cfg, False),
                              failed=m["failed"], achieved_per_s=m["achieved_per_s"])
+        offset = 0 if phase == "warmup" else max(1_000_000, warmup_offered)
+        audit_pairs(m, offset, previous, start + int(uncertain))
+    resources = data["resources"]
+    check(resources["server"]["elapsed_s"] >= resources["client"]["elapsed_s"] >= measured,
+          "process lifetime shorter than workload")
     check(start == w["last_ack_version"], "final version")
     # Each stream rounds its own partial window up. Compare successes per
     # elapsed ns with 99% of planned arrivals per requested ns, exactly.

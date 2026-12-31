@@ -129,6 +129,25 @@ ceiling. Seeded choices are reproducible, actual interleavings can vary.
   lifetime, including ingestion and warm-up. Normal runner shutdown sends
   SIGTERM to the example server. Unknown machine details are null.
 
+Both offline checkers require the runner JSON. Keep the first
+`min(16, Successful)` read pairs for each phase, including warm-up. With
+zero successes the Go client omits `FirstPairs`. IDs follow schedule order
+within each phase, allowing gaps for unsuccessful arrivals. Concurrent
+reads can observe versions in a different order. When every attempted read
+succeeds, `CallNS` and `PairedGoNS` must agree exactly. The retained pairs
+constrain the per-second and phase nearest ranks. With at most 16 successes,
+the samples determine all paired percentiles. The trace checker also compares
+version and both timings for requests retained in both samples.
+
+Keep both `resources.client` and `resources.server` from the same run.
+Each needs a positive elapsed time and integer peak RSS in bytes, finite
+nonnegative user and system CPU seconds, their sum and the sum divided by
+elapsed seconds. Server lifetime must cover the client lifetime, which must
+cover the measured phases including drain. The checkers exit with code 2
+for incomplete or inconsistent evidence.
+Rerun to obtain missing evidence. These consistency checks cannot establish
+the provenance of a report or reconstruct discarded samples.
+
 ## Separating load-generator delay from service time
 
 Use the same release server binary for every comparison. For example, use
