@@ -8,6 +8,11 @@
 //! The normative subset, semantics, limits, and errors live in
 //! `docs/QUERY_SPEC.md`.
 
+#[cfg(test)]
+mod ordered_adjacency_tests;
+mod walk;
+pub use walk::BoundedWalk;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -23,6 +28,11 @@ use crate::value::Value;
 /// live reads into a view, silently truncate an internal cap, or collect an
 /// unbounded adjacency list. This is not a distributed storage-node contract.
 pub(crate) trait QueryReadBackend {
+    // A hint for one direction at one vertex. Expansion verifies the order
+    // as it goes and falls back to the ordinary map on a repeated or lower ID.
+    fn ordered_adjacency(&self) -> bool {
+        false
+    }
     fn get_vertex(&self, id: u64, budget: &Budget) -> Result<Option<Accounted<Vertex>>>;
     fn get_edge(&self, id: u64, budget: &Budget) -> Result<Option<Accounted<Edge>>>;
     // Optional borrowed reads. Defaults retain the existing owned backend's
@@ -937,12 +947,7 @@ pub(crate) fn apply_global_element_step(
     }))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Direction {
-    Out,
-    In,
-    Both,
-}
+use crate::TraversalDirection as Direction;
 
 fn expand<'a>(
     graph: &'a impl QueryReadBackend,
@@ -961,14 +966,30 @@ fn expand<'a>(
                 "a vertex (not an edge or value)",
             ));
         };
-        // Input, current source, adjacent map and next rows all keep their own
-        // reservations alive throughout this overlap.
+        // A single ordered scan can append instead of sorting by edge ID.
+        // Both scans can overlap, so Both always uses the original map.
+        let mut ordered = !matches!(direction, Direction::Both) && graph.ordered_adjacency();
+        let mut prefix: AccountedVec<(u64, _)> = AccountedVec::new(budget);
         let mut adjacent = BTreeMap::new();
         let mut visit = |edge: Accounted<Cow<'a, Edge>>| -> Result<()> {
             check()?;
-            if adjacent.contains_key(&edge.id) {
-                return Ok(());
+            let last = prefix.iter().next_back();
+            if ordered && last.is_some_and(|(id, _)| *id >= edge.id) {
+                // Move entries before duplicate detection and the target read.
+                // The iterator keeps the slots charged throughout the transfer.
+                adjacent.extend(std::mem::replace(&mut prefix, AccountedVec::new(budget)));
+                ordered = false;
             }
+            let count = prefix.len() + adjacent.len();
+            let slot = if ordered {
+                None
+            } else {
+                let std::collections::btree_map::Entry::Vacant(slot) = adjacent.entry(edge.id)
+                else {
+                    return Ok(());
+                };
+                Some(slot)
+            };
             let target_id = match direction {
                 Direction::Out => edge.to,
                 Direction::In => edge.from,
@@ -979,7 +1000,7 @@ fn expand<'a>(
                 return Ok(());
             };
             check()?;
-            enforce_row_cap(next.len() + adjacent.len() + 1)?;
+            enforce_row_cap(next.len() + count + 1)?;
             let len = query_memory::add(path.len(), 2)?;
             target
                 .charge
@@ -990,7 +1011,11 @@ fn expand<'a>(
             next_path.push(PathElement::Edge(edge.id));
             next_path.push(PathElement::Vertex(target_id));
             let row = target.map(|v| Row::Element(Element::Vertex(v), next_path));
-            adjacent.insert(edge.id, (row, map_slot));
+            if let Some(slot) = slot {
+                slot.insert((row, map_slot));
+            } else {
+                prefix.push((edge.id, (row, map_slot)))?;
+            }
             Ok(())
         };
         if matches!(direction, Direction::Out | Direction::Both) {
@@ -1006,9 +1031,9 @@ fn expand<'a>(
         if matches!(direction, Direction::In | Direction::Both) {
             graph.visit_query_edges(vertex.id, true, label, &mut || check(), &mut visit, budget)?;
         }
-        // BTreeMap's allocator node packing is excluded; the defined per-entry
-        // charge moves out and is released only after the output slot is reserved.
-        for (_, (row, _map_slot)) in adjacent {
+        // Both paths keep the per-entry fee through destination admission.
+        // The prefix iterator also retains its entire capacity during transfer.
+        for (_, (row, _map_slot)) in prefix.into_iter().chain(adjacent) {
             check()?;
             next.push(row)?;
         }

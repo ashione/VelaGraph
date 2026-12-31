@@ -19,6 +19,16 @@ and [issue #376](https://github.com/ashione/VelaGraph/issues/376).
 
 Local temporal [vertex property projection](TEMPORAL_VERTEX_PROPERTIES.md)
 supports up to 64 IDs and 64 keys through Rust and ABI1 operation 13.
+[Bounded temporal walks](TEMPORAL_WALKS.md) add local multi-start paths
+over one V/T using indexed traversal and filtered neighborhood pages.
+The [mixed temporal benchmark](benchmarks/temporal-mixed.md) uses the Go SDK
+and a separate loopback HTTP example to measure reads during ingestion.
+Optional `-trace` pairs Go timing with Rust thread CPU and socket writes.
+Add `--profile-commits` on the runner for per-commit WAL sync statistics.
+Optional [RocksDB profiling](benchmarks/temporal-mixed.md#rocksdb-write-phases-and-wakeup-gaps)
+pairs file and write-phase timings with local wakeup gaps.
+The traced 10,000 read/s and 50 write/s hour missed arrivals. Zero-loss
+capacity at this rate remains unverified.
 Managed reads and traversal queries retain their existing contracts.
 
 

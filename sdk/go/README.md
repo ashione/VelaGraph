@@ -154,3 +154,69 @@ Maintainers keep `native/velagraph.h` identical to the canonical repository
 `include/velagraph.h`. Native CI verifies the copies and runs a separate consumer
 through both an isolated module proxy and an offline vendor tree, supplying only
 the native library directory.
+
+## Standalone temporal HTTP example
+
+`NewTemporalClient(endpoint)` targets the [local temporal example](../../docs/benchmarks/temporal-mixed.md)
+on 127.0.0.1. Use the endpoint printed at startup, reuse the client across
+calls and close idle connections at the end. Set a deadline on each context.
+`Commit(ctx, native.WriteBatch)` requires the current local ExpectedVersion
+and Valid on every mutation. There is no metadata, retry or outcome recovery.
+The `native` package supplies pure Go wire types without requiring cgo.
+The client rejects malformed UTF-8 in request strings before JSON encoding.
+This keeps distinct property names from collapsing into a replacement
+character. A literal U+FFFD is valid. The encoded body must fit in 2 MiB.
+`Read` checks the deadline after decoding and validating the result, even
+when the context timer callback is pending. A valid commit acknowledgement
+retains its version if the deadline expires during decoding.
+`CommitWithTiming` submits the same single write and returns its version,
+`TemporalCallTiming` and error. On success, Dispatch and RustCommit are
+server intervals within RoundTrip. Missing or invalid timing headers yield
+negative durations while the acknowledged version remains valid. A read
+also reports Dispatch. Its query duration is the existing RustNS field.
+
+```go
+client, err := velagraph.NewTemporalClient(endpoint)
+if err != nil { return err }
+defer client.CloseIdleConnections()
+label := "link"
+result, err := client.Read(ctx, velagraph.TemporalRead{
+    RequestID: 1, ValidTime: 10, Starts: []uint64{1},
+    Direction: "out", EdgeLabel: &label, MinHops: 1, MaxHops: 2,
+    Keys: []string{"rank", "epoch"},
+    Filter: &velagraph.TemporalFilter{Key: "keep", Value: native.Boolean(true)},
+})
+if err != nil { return err }
+fmt.Println(result.Version, result.RustNS, result.Rows)
+```
+
+On success, `result.Timing` reports local request encoding, HTTP round trip
+through body download and response decoding as Go durations. The round trip
+includes `result.RustNS` (server execution in nanoseconds). Local timing is
+excluded from JSON. See the [timing boundaries](../../docs/benchmarks/temporal-mixed.md#separating-load-generator-delay-from-service-time).
+
+For [paired HTTP diagnostics](../../docs/benchmarks/temporal-mixed.md#paired-http-diagnostics),
+pass `WithTemporalTrace(ctx, uniqueNonzeroToken)` to Read or CommitWithTiming.
+Check the echoed ID in Timing.Trace. Match PreviousID with a previous call
+before using its socket timings. A zero ID or negative duration indicates
+missing telemetry on a traced request. Zero as the requested token disables
+the feature. No additional request is issued. The compact read decoder
+handles integer, Boolean, null and missing cells. Other wire shapes use
+the full JSON decoder and both paths validate the result against the query.
+
+On Linux and macOS, `Trace.RustCPUNS` measures the Rust execution thread.
+A non-nil `Trace.Commit` contains paired WallNS and CPUNS arrays ordered
+by encoding, writer lock, preparation, RocksDB write, interval index and
+revision cache. IndexLockNS belongs to interval index time. Start the
+example with `--profile-commits` after the database path for WALSyncNS
+within the write stage. Missing CPU or sync times are -1 on traced calls.
+The optional `Trace.Commit.Rocks` array carries 18 thread-local counters
+from a server built with `velagraph/rocksdb-profile`. A nil array means
+unavailable. See the [wire order and units](../../docs/benchmarks/temporal-mixed.md#rocksdb-write-phases-and-wakeup-gaps).
+See [profiling and controls](../../docs/benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).
+
+A nil Version resolves the head once. Pass a pointer to a local version for
+a historical read. Each call returns the full bounded result in
+[walk order](../../docs/TEMPORAL_WALKS.md). Missing cells are nil. A stored
+null has a non-nil pointer to native.Null(). The managed gRPC Client and
+its certified version selectors retain their separate contract.

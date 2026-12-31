@@ -37,13 +37,19 @@ impl ExecutionControl {
     }
     /// Fail when cancelled or expired. Call again at safe execution boundaries.
     pub fn check(&self) -> Result<()> {
+        self.check_and_now().map(|_| ())
+    }
+    // One monotonic sample for both the caller and the backend's own
+    // deadline. Keep cancellation ahead of either deadline check.
+    pub(crate) fn check_and_now(&self) -> Result<Instant> {
         if self.token.is_cancelled() {
             return Err(Error::ExecutionCancelled);
         }
-        if Instant::now() >= self.deadline {
+        let now = Instant::now();
+        if now >= self.deadline {
             return Err(Error::ExecutionDeadlineExceeded);
         }
-        Ok(())
+        Ok(now)
     }
 }
 /// Positive, caller-tightened limits shared by all queries in one fixed view.

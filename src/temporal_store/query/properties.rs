@@ -30,21 +30,15 @@ impl TemporalStoreView<'_> {
     ) -> Result<Vec<VertexPropertyRow>> {
         control.check()?;
         limits.validate(ids.len())?;
-        if keys.is_empty() || keys.len() > 64 || ids.len() * keys.len() > limits.max_rows {
+        // Reject the projection shape before inspecting individual key sizes.
+        if keys.is_empty() || ids.len().saturating_mul(keys.len()) > limits.max_rows {
             return Err(Error::TraversalLimitExceeded(
                 "property projection shape".into(),
             ));
         }
-        let mut remaining = 16 * 1024usize;
-        for key in keys {
-            remaining = remaining.checked_sub(key.len()).ok_or_else(|| {
-                Error::TraversalLimitExceeded("property projection key bytes".into())
-            })?;
-        }
+        validate_keys(keys)?;
         let budget = Budget::new(limits.max_live_bytes);
-        let mut backend = Backend::new(self, &budget);
-        backend.control = Some(control.clone());
-        backend.limits = limits;
+        let backend = Backend::controlled(self, &budget, control, limits);
         let mut retained = budget.reserve(ids.len() * size_of::<VertexPropertyRow>())?;
         let mut rows: Vec<VertexPropertyRow> = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -78,7 +72,22 @@ impl TemporalStoreView<'_> {
     }
 }
 
-fn copy_cells<'a>(
+pub(super) fn validate_keys(keys: &[&str]) -> Result<()> {
+    if keys.len() > 64 {
+        return Err(Error::TraversalLimitExceeded(
+            "property projection shape".into(),
+        ));
+    }
+    let mut remaining = 16 * 1024usize;
+    for key in keys {
+        remaining = remaining
+            .checked_sub(key.len())
+            .ok_or_else(|| Error::TraversalLimitExceeded("property projection key bytes".into()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn copy_cells<'a>(
     cells: impl ExactSizeIterator<Item = Option<&'a Value>>,
     retained: &mut Reservation,
     control: &ExecutionControl,

@@ -145,6 +145,28 @@ func decodeVariant(b []byte) (string, json.RawMessage, error) {
 	return k, v, nil
 }
 func (v *Value) UnmarshalJSON(b []byte) error {
+	// Avoid a token decoder and RawMessage allocation for compact wire scalars.
+	// ParseInt alone also accepts +1 and 01. Require a byte-for-byte decimal
+	// round trip and leave all other spellings and errors to decodeVariant.
+	const prefix = `{"Integer":`
+	var decimal [20]byte // signed int64, including MinInt64
+	if len(b) > len(prefix)+1 && len(b) <= len(prefix)+len(decimal)+1 &&
+		b[len(b)-1] == '}' && bytes.HasPrefix(b, []byte(prefix)) {
+		raw := b[len(prefix) : len(b)-1]
+		if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil &&
+			bytes.Equal(raw, strconv.AppendInt(decimal[:0], n, 10)) {
+			*v = Integer(n)
+			return nil
+		}
+	}
+	switch string(b) {
+	case `{"Boolean":true}`:
+		*v = Boolean(true)
+		return nil
+	case `{"Boolean":false}`:
+		*v = Boolean(false)
+		return nil
+	}
 	if bytes.Equal(bytes.TrimSpace(b), []byte(`"Null"`)) {
 		*v = Null()
 		return nil

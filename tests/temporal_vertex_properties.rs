@@ -84,6 +84,27 @@ fn projection_matches_point_reads_across_updates_deletion_and_reopen() {
 }
 
 #[test]
+fn projection_rejects_shape_before_key_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TemporalStore::open(dir.path()).unwrap();
+    let view = store.view(None, 0).unwrap();
+    let limits = QueryBatchLimits {
+        max_rows: 1,
+        ..Default::default()
+    };
+    let oversized = "x".repeat(16 * 1024 + 1);
+    for (ids, message) in [
+        (&[1, 2][..], "property projection shape"),
+        (&[1][..], "property projection key bytes"),
+    ] {
+        assert!(matches!(
+            view.project_vertex_properties(ids, &[&oversized], &control(), limits),
+            Err(Error::TraversalLimitExceeded(reason)) if reason == message
+        ));
+    }
+}
+
+#[test]
 fn projection_charges_distinct_reads_and_all_output_positions() {
     let dir = tempfile::tempdir().unwrap();
     let store = TemporalStore::open(dir.path()).unwrap();

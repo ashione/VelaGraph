@@ -100,6 +100,73 @@ cohort or memory limits. Caller-provided input memory and RocksDB allocations ar
 not a total RSS guarantee. Temporal indexed adjacency uses the candidate contract below. The explicit-ID Gremlin
 backend described below already uses cooperative deadline and memory accounting.
 
+## Optional interval index for long histories
+
+`TemporalStore::open_with_interval_index` enables a volatile index for a single
+store. The standalone `temporal_http` example uses this constructor by default. Ordinary
+`TemporalStore::open` retains the original scan behavior. Both constructors
+use format 2, the same validation and the same atomic, synchronous writes.
+
+After each successful commit the writer records the first version of the
+latest consecutive run of equal valid intervals for each changed identity.
+Commits to other identities leave that run intact. A different interval
+starts a new run. A batch containing several intervals for one identity
+discards that identity's entry. This works for corrections, endpoint changes
+and explicit absence. A RocksDB sequence gap invalidates the old table.
+
+Each read view pins one RocksDB snapshot and its exact index generation.
+A reader that sees a newly written sequence before publication waits for the
+writer to publish, keeping the original snapshot. It uses a matching successor
+or falls back to that snapshot's ordinary lookup. The publication lock is
+released before waiting and is never held over WAL I/O. The writer copies
+only changed shards of the index, sharing unaffected shards and immutable
+record bytes with earlier views. Rejecting a new key at capacity or dropping
+an unindexed run leaves the shared shard in place.
+
+For a requested version V at or after the run's start S, all revisions of
+that identity from S through V have the same valid interval. If T lies
+outside that interval, the lookup seeks at S−1. The bounded revision cache
+uses this reduced seek bound as well. The externally visible V, T, adjacency
+candidate order and endpoint checks remain unchanged. If T lies inside the
+interval and the newest assertion is at or before V, an indexed canonical
+record can satisfy the read. Other cases use the original lookup at V.
+The head retains the encoded assertion, including the absence flag, and
+its key coordinates. Small vertices can also retain a validated decoded
+value. The writer decodes the committed canonical assertion and validates
+the vertex ID and properties before publication. Only cache this value if
+its logical decoded charge plus the assertion fits the same 2,048-byte
+allowance. Larger values keep the existing encoded-only or storage path.
+A borrowed vertex is tied to this exact generation. A per-query memo marker
+can resolve it again only against that same pinned table. Under tight live
+budgets the query takes the original field-by-field decoding path.
+
+The table admits up to 8,192 identities across 128 shards and at most
+2,048 bytes of encoded head data per identity. A larger assertion retains
+only interval metadata. At capacity new identities use storage, while
+already admitted identities continue to track their latest interval.
+A generation retains at most 16 MiB of logical payloads plus map, entry,
+allocation and indirection overhead. This is not an RSS limit.
+Pinned views can retain older generations until drop. The index holds no
+history chain or query results. This bound applies per generation.
+
+Each logical record lookup that hits the index costs one operation and
+the logical size of a key and run entry. A memo hit retains its existing
+accounting even when resolving a marker requires looking up the pinned
+head again. Borrowed vertices keep their full decoded memory charges. An indexed head additionally costs one operation and its complete
+revision key and encoded bytes. A seek before a run charges the actual
+earlier records it visits. The query backend also reserves the corresponding
+temporary live bytes. The existing 4,096-operation and 64 MiB ceilings, caller
+limits, cancellation and deadline checks remain in force. Small work limits
+can therefore distinguish an indexed head from a one-row ordinary lookup.
+A reopened database starts with an empty table. Older history can still
+exceed the scan limit, including after subsequent writes to that identity.
+No data is trimmed, rewritten or inferred at open.
+
+The regression suite in `tests/temporal_interval_index.rs` exercises long
+histories, concurrent pinned snapshots, interval boundaries, multiple
+assertions in one commit, oversized heads, saturation, cold reopen and
+tight work and memory limits.
+
 ## Recovery, retention and migration
 
 Each acknowledged commit requests a synced WAL batch. Reopen recovers the version
@@ -134,6 +201,9 @@ Next: global scans, then certified distributed V/T with shared session/page
 identity. #196 remains open. CoreHR is one eventual acceptance
 fixture, not a storage label or optimization rule.
 
+
+For multi-start paths at a range of depths, see
+[bounded walks](TEMPORAL_WALKS.md).
 
 ## Official Gremlin point-query integration
 
@@ -237,8 +307,11 @@ deadline; misses retain the cumulative actual revision/byte read limits.
 
 Each memo admits at most 512 entries and 512 KiB of logical charges, for at most
 1,024 entries / 1 MiB total. Every slot costs 128 bytes plus the full original
-decoded-record charge. Returned copies are independently charged. A hit moves
-the cached record to the caller and only best-effort retains a new copy.
+decoded-record charge. Returned copies are independently charged. A hit
+clones in place when the caller's copy fits, or moves the cached record
+to the caller when it does not. Endpoint existence checks can reuse the
+validated presence bit and move a newly loaded record directly into the
+memo. They apply the same admission and eviction checks as a payload read.
 The same query budget reclaims optional memo entries before rejecting required
 allocations; no query retry, limit increase or partial success is introduced.
 Reservations are released on eviction or execution drop. These are logical
@@ -436,3 +509,26 @@ Point and Gremlin reads can reuse [bounded revision prefixes](TEMPORAL_REVISION_
 across acknowledged unchanged local versions and varying valid times. Snapshot
 sequence guards, endpoint validation and original query budgets remain enforced.
 No format migration or additional dependency is required.
+
+### Per-commit timing on the standalone store
+
+`open_profiled_with_interval_index` enables statistics on that private
+RocksDB instance. `commit_profiled_with_control` uses the same version
+check, writer mutex, final cancellation check, synced write, interval index
+and revision-cache publication as `commit_with_control`. Each successful
+request returns its version and `CommitTiming`. The ordinary API skips the
+timing recorder. A missing diagnostic cannot change a commit outcome.
+
+The six elapsed and CPU intervals cover encoding, writer mutex acquisition,
+head lookup and batch construction, RocksDB write, interval index update,
+and revision cache maintenance. Index acquisition time is a subset of the
+index stage. While holding the writer mutex, sample the private
+`WalFileSyncMicros` histogram before and after the write. Report a delta
+only when exactly one observation was added. This RocksDB interval covers
+the sync loop and possible directory sync. It excludes earlier WAL append
+work. Blocking and scheduling can occur inside the measured interval.
+On Linux and macOS a failed thread clock read leaves the CPU sample absent.
+Even a failure immediately after the synced write preserves index publication
+and the acknowledgement. CPU readings bracket
+the elapsed timer calls and have independent resolution. Short CPU times
+may slightly exceed wall times. See the [measurement guide](benchmarks/temporal-mixed.md#thread-cpu-and-synchronous-commit-stages).

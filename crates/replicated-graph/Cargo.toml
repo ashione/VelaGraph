@@ -54,3 +54,7 @@ sha2 = "=0.10.9"
 rustix = { version = "=1.1.6", features = ["fs"] }
 d2-raft = { path = "../d2-raft", features = ["test-hooks"] }
 tempfile = "3"
+
+# Optional self-observation by the temporal HTTP benchmark on Darwin.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"

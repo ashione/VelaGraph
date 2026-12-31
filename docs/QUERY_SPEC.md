@@ -715,6 +715,14 @@ not on independent shard prefixes. Existing 1..=1000 validation, hop, work,
 result and deadline bounds remain unchanged. This does not extend renewable
 jobs, global starts, filters or other currently unsupported local syntax.
 
+### Typed local temporal walks
+
+[Bounded walks](TEMPORAL_WALKS.md) reuse the expansion order and path
+elements above. Their explicit depth interval and shared limits govern
+complete typed results. Neighborhood pages filter endpoints before projection
+and preserve the ordered walk multiplicity at the same V/T. The Gremlin
+text result cap is unchanged.
+
 ## Owned materialized temporal entrypoint
 
 The standalone temporal store's optional [owned read model](MATERIALIZED_TEMPORAL_READS.md)

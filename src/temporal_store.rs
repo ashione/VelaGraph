@@ -3,6 +3,12 @@
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
+mod commit_timing;
+#[cfg(feature = "rocksdb-profile")]
+mod rocks_profile;
+pub use commit_timing::{thread_cpu_ns, CommitTiming};
+use commit_timing::{Profile, Stage};
+mod interval_index;
 pub mod materialized;
 mod plan_cache;
 mod query_memo;
@@ -98,11 +104,34 @@ pub struct TemporalStore {
     snapshot_head: RwLock<Option<(u64, u64)>>,
     plan_cache: Mutex<plan_cache::PlanCache>,
     revision_cache: revision_cache::RevisionCache,
+    interval_index: Option<interval_index::Index>,
+    // Private to this DB. No other store contributes to its WAL histogram.
+    statistics: Option<Box<Options>>,
 }
 impl TemporalStore {
+    /// Open the same database with a volatile, bounded index of recent
+    /// intervals. Only subsequent successful commits populate it. A reopen
+    /// starts cold and can still hit the ordinary scan limits on old history.
+    pub fn open_with_interval_index(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, true, false)
+    }
+
+    /// Open an interval-indexed store with per-database RocksDB statistics.
+    /// Statistics have a cost even on operations without a timing report.
+    pub fn open_profiled_with_interval_index(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, true, true)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, false, false)
+    }
+
+    fn open_inner(path: impl AsRef<Path>, indexed: bool, profile: bool) -> Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
+        if profile {
+            options.enable_statistics();
+        }
         let db = DB::open(&options, path)?;
         match db.get(FORMAT_KEY)? {
             Some(value) if value == [2] => {
@@ -122,12 +151,16 @@ impl TemporalStore {
                 db.write_opt(batch, &write)?;
             }
         }
+        let interval_index =
+            indexed.then(|| interval_index::Index::new(db.latest_sequence_number()));
         Ok(Self {
             db,
             write: Mutex::new(()),
             snapshot_head: RwLock::new(None),
             plan_cache: Mutex::new(plan_cache::PlanCache::default()),
             revision_cache: revision_cache::RevisionCache::default(),
+            interval_index,
+            statistics: profile.then(|| Box::new(options)),
         })
     }
 
@@ -156,25 +189,53 @@ impl TemporalStore {
         mutations: &[TemporalMutation],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
+        self.commit_inner(expected, mutations, check, &mut ())
+    }
+
+    fn commit_inner<P: Profile>(
+        &self,
+        expected: Option<u64>,
+        mutations: &[TemporalMutation],
+        check: &dyn Fn() -> Result<()>,
+        profile: &mut P,
+    ) -> Result<u64> {
+        let mark = P::start();
         check()?;
         let encoded = encode_batch_checked(mutations, check)?;
+        profile.end(Stage::Encode, mark);
+
+        let mark = P::start();
         let _guard = self.write.lock().map_err(|_| TemporalStoreError::Corrupt)?;
+        profile.end(Stage::WriterLock, mark);
+
+        let mark = P::start();
         check()?;
-        let head = decode_version(self.db.get(HEAD_KEY)?.as_deref())?;
+        let head = decode_version(self.db.get_pinned(HEAD_KEY)?.as_deref())?;
         if expected.is_some_and(|v| v != head) {
             return Err(TemporalStoreError::Graph(crate::Error::TransactionConflict));
         }
         let version = head.checked_add(1).ok_or(TemporalStoreError::Limit)?;
-        let mut batch = WriteBatch::default();
-        for (i, (mutation, value)) in mutations.iter().zip(encoded).enumerate() {
+        // The encoded payload is already bounded by MAX_BATCH_BYTES. Allow
+        // for the batch header, tags and length prefixes. Adjacency puts
+        // are conditional and can still grow this hint without a second read.
+        let reserve = 12
+            + HEAD_KEY.len()
+            + 8
+            + 3
+            + encoded
+                .iter()
+                .map(|v| REVISION_KEY_LEN + v.len() + 7)
+                .sum::<usize>();
+        let mut batch = WriteBatch::with_capacity_bytes(reserve);
+        for (i, (mutation, value)) in mutations.iter().zip(&encoded).enumerate() {
             check()?;
-            batch.put(revision_key(mutation.key(), version, i as u32), value);
+            batch.put(revision_key_bytes(mutation.key(), version, i as u32), value);
             if let TemporalMutation::Edge { edge, .. } = mutation {
                 for (incoming, vertex) in [(false, edge.from), (true, edge.to)] {
                     let key = adjacency_key(vertex, incoming, edge.id);
                     // Earliest system version is immutable. Candidates survive all
                     // corrections/deletions; canonical resolution decides visibility.
-                    if self.db.get(&key)?.is_none() {
+                    if self.db.get_pinned(&key)?.is_none() {
                         batch.put(key, version.to_be_bytes());
                     }
                 }
@@ -183,23 +244,47 @@ impl TemporalStore {
         batch.put(HEAD_KEY, version.to_be_bytes());
         let mut write = WriteOptions::default();
         write.set_sync(true);
-        check()?;
         let base_sequence = self.db.latest_sequence_number();
-        self.db.write_opt(batch, &write)?;
-        self.revision_cache.committed(
-            head,
-            version,
-            base_sequence,
-            self.db.latest_sequence_number(),
-            mutations,
-        );
+        profile.end(Stage::Prepare, mark);
+
+        // Both histogram samples belong to this database and are protected
+        // by the same writer mutex. Preserve the final pre-write check.
+        profile.before_sync(self);
+        check()?;
+        let mark = P::start();
+        profile.write(|| self.db.write_opt(batch, &write))?;
+        profile.end(Stage::Write, mark);
+        profile.after_sync(self);
+
+        let mark = P::start();
+        // The writer guard remains held through both publications.
+        let committed_sequence = self.db.latest_sequence_number();
+        if let Some(index) = &self.interval_index {
+            index.committed(
+                base_sequence,
+                committed_sequence,
+                version,
+                mutations,
+                &encoded,
+                profile,
+            );
+        }
+        profile.end(Stage::Index, mark);
+
+        let mark = P::start();
+        self.revision_cache
+            .committed(head, version, base_sequence, committed_sequence, mutations);
+        profile.end(Stage::Cache, mark);
         Ok(version)
     }
 
     /// Pin RocksDB and both temporal coordinates once. None selects this local
     /// store's latest synced prefix, not a distributed latest/linearizable read.
     pub fn view(&self, version: Option<u64>, valid_time: i64) -> Result<TemporalStoreView<'_>> {
-        let snapshot = self.db.snapshot();
+        let (snapshot, interval_index) = match &self.interval_index {
+            Some(index) => index.snapshot(&self.db, &self.write),
+            None => (self.db.snapshot(), None),
+        };
         let head = self.head_at(&snapshot)?;
         let version = version.unwrap_or(head);
         if version > head {
@@ -212,6 +297,7 @@ impl TemporalStore {
             valid_time,
             plan_cache: &self.plan_cache,
             revision_cache: &self.revision_cache,
+            interval_index,
         })
     }
 
@@ -293,6 +379,7 @@ pub struct TemporalStoreView<'a> {
     valid_time: i64,
     plan_cache: &'a Mutex<plan_cache::PlanCache>,
     revision_cache: &'a revision_cache::RevisionCache,
+    interval_index: Option<std::sync::Arc<interval_index::Table>>,
 }
 impl TemporalStoreView<'_> {
     pub fn version(&self) -> u64 {
@@ -301,26 +388,45 @@ impl TemporalStoreView<'_> {
     pub fn valid_time(&self) -> i64 {
         self.valid_time
     }
+    fn indexed(&self, key: Key) -> Option<interval_index::Access<'_>> {
+        self.interval_index
+            .as_ref()?
+            .lookup(key, self.version, self.valid_time)
+    }
     fn read_assertion<'a, T>(
         &'a self,
         cursor: &mut Option<DBRawIterator<'a>>,
         key: Key,
         decode: fn(&[u8]) -> crate::Result<T>,
     ) -> Result<Option<T>> {
-        if let Some(block) =
-            self.revision_cache
-                .get(key, self.version, self.snapshot.sequence_number())
+        let (bound, mut rows, mut bytes) = match self.indexed(key) {
+            Some(interval_index::Access::Head(head)) => {
+                // The fixed index entry and one bounded row fit both limits.
+                return head
+                    .payload(key, self.version)?
+                    .map(decode)
+                    .transpose()
+                    .map_err(Into::into);
+            }
+            Some(interval_index::Access::Before(v)) => (v, 1, interval_index::ENTRY_BYTES),
+            None => (self.version, 0, 0),
+        };
+        // Cache prefixes at their actual seek bound, never at a newer V.
+        if let Some(block) = self
+            .revision_cache
+            .get(key, bound, self.snapshot.sequence_number())
         {
             if let Some(hit) = block.lookup(self.valid_time) {
+                if rows + hit.rows > MAX_READ_REVISIONS || bytes + hit.bytes > MAX_READ_BYTES {
+                    return Err(TemporalStoreError::Limit);
+                }
                 return hit.payload.map(decode).transpose().map_err(Into::into);
             }
         }
         let mut builder = self.revision_cache.builder();
         let cursor = cursor.get_or_insert_with(|| self.snapshot.raw_iterator());
-        let start = revision_key_bytes(key, self.version, 0);
+        let start = revision_key_bytes(key, bound, 0);
         let prefix = &start[..IDENTITY_PREFIX_LEN];
-        let mut rows = 0;
-        let mut bytes = 0usize;
         cursor.seek(start);
         while let Some((row_key, value)) = cursor.item() {
             if !row_key.starts_with(prefix) {
@@ -330,7 +436,7 @@ impl TemporalStoreView<'_> {
                 return Err(TemporalStoreError::Limit);
             }
             rows += 1;
-            let (valid, payload) = decode_revision(row_key, value, self.version)?;
+            let (valid, payload) = decode_revision(row_key, value, bound)?;
             bytes = bytes
                 .checked_add(row_key.len() + value.len())
                 .ok_or(TemporalStoreError::Limit)?;
@@ -343,7 +449,7 @@ impl TemporalStoreView<'_> {
                 if let Some(builder) = builder {
                     self.revision_cache.insert(
                         key,
-                        self.version,
+                        bound,
                         self.snapshot.sequence_number(),
                         builder,
                         false,
@@ -355,13 +461,8 @@ impl TemporalStoreView<'_> {
         }
         cursor.status()?;
         if let Some(builder) = builder {
-            self.revision_cache.insert(
-                key,
-                self.version,
-                self.snapshot.sequence_number(),
-                builder,
-                true,
-            );
+            self.revision_cache
+                .insert(key, bound, self.snapshot.sequence_number(), builder, true);
         }
         Ok(None)
     }
@@ -473,7 +574,7 @@ fn encode_assertion(valid: Interval, payload: Option<&[u8]>) -> Result<Vec<u8>> 
     if valid.to.is_some_and(|to| to <= valid.from) {
         return Err(TemporalStoreError::InvalidInterval);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(19 + payload.map_or(0, <[u8]>::len));
     bytes.push(1);
     bytes.push(u8::from(valid.to.is_some()));
     bytes.extend_from_slice(&valid.from.to_be_bytes());
@@ -985,7 +1086,11 @@ mod tests {
 }
 
 mod query;
-pub use query::VertexPropertyRow;
+pub use crate::gremlin::BoundedWalk;
+pub use query::{
+    NeighborRow, NeighborhoodCursor, NeighborhoodPage, NeighborhoodPageError, NeighborhoodPages,
+    NeighborhoodQuery, TemporalPath, VertexPropertyRow,
+};
 
 /// Temporal records inside the existing D1/managed state-machine database.
 pub mod managed;

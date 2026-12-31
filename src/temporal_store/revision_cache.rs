@@ -337,6 +337,16 @@ impl Builder<'_> {
         true
     }
     fn finish(self, complete: bool) -> Block {
+        // winning_row always checks the first interval directly. A singleton
+        // cannot contribute another winner, even for an incomplete prefix.
+        if self.rows.len() <= 1 {
+            return Block {
+                rows: self.rows,
+                index: Vec::new(),
+                complete,
+                _charge: self.charge,
+            };
+        }
         let mut index: Vec<_> = self
             .rows
             .iter()
@@ -420,6 +430,25 @@ mod tests {
             assert_eq!(hit.selected_bytes, REVISION_KEY_LEN + selected.value.len());
         }
         assert!(block.lookup(-3).is_none());
+    }
+    #[test]
+    fn singleton_index_is_unnecessary_for_complete_and_partial_prefixes() {
+        let cache = RevisionCache::default();
+        for complete in [false, true] {
+            let mut builder = cache.builder().unwrap();
+            row(&mut builder, 10, Some(20));
+            let block = builder.finish(complete);
+            assert_eq!(block.index.capacity(), 0);
+            assert_eq!(block.lookup(10).unwrap().payload, Some(&[42][..]));
+            for t in [9, 20] {
+                let hit = block.lookup(t);
+                assert_eq!(hit.is_some(), complete);
+                if let Some(hit) = hit {
+                    assert!(hit.payload.is_none());
+                    assert_eq!(hit.rows, 1);
+                }
+            }
+        }
     }
     #[test]
     fn incomplete_prefix_never_claims_absence() {
