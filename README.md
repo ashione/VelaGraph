@@ -147,6 +147,8 @@ and duplicate start positions at one local version and valid time.
 filter and project matching endpoints before pagination.
 The [mixed temporal benchmark](docs/benchmarks/temporal-mixed.md) uses the Go SDK
 and a separate loopback HTTP example to measure reads during ingestion.
+Both offline audits require the original paired read samples and CPU and
+peak RSS records for both processes.
 Optional `-trace` pairs Go timing with Rust thread CPU and socket writes.
 Add `--profile-commits` on the runner for per-commit WAL sync statistics.
 Optional [RocksDB profiling](docs/benchmarks/temporal-mixed.md#rocksdb-write-phases-and-wakeup-gaps)

@@ -1,7 +1,8 @@
 import io
 import unittest
+from copy import deepcopy
 
-from check_temporal_soak import audit, timeline, MS, SECOND
+from check_temporal_soak import audit, audit_pairs, timeline, MS, SECOND
 
 
 def profile():
@@ -19,7 +20,11 @@ def profile():
         keys = ("PairedGoNS", "PairedRustNS", "PairedDifferenceNS", "EncodeNS",
                 "RoundTripNS", "DecodeNS", "VerifyNS") if reads else ("VisibilityNS",)
         total.update({k: ranks(400) for k in common + keys})
-        if not reads:
+        if reads:
+            total["FirstPairs"] = [dict(RequestID=1_000_001+i, Version=1, GoNS=MS, RustNS=MS,
+                                        DifferenceNS=0) for i in range(16)]
+            total["PairedDifferenceNS"] = ranks(400, 0, 0)
+        else:
             total.update(CommitsAcknowledged=400, VisibilityProbes=400)
         extra = ("PairedRustNS",) if reads else ("VisibilityNS", "ArrivalToVisibleNS", "CommitRustNS", "ProbeGoNS", "ProbeRustNS")
         windows = []
@@ -28,6 +33,9 @@ def profile():
                      ResponseOver50ms=0, MaxReleaseLagNS=MS, MaxScheduleLagNS=MS, Probes=100, DispatchSamples=100)
             x.update(reasons)
             x.update({k: ranks(100) for k in common + extra})
+            if reads:
+                slow = dict(RequestID=1_000_100+second*100, Version=1, GoNS=MS, RustNS=MS)
+                x.update(SlowestCall=slow, SlowestResponse=slow)
             x.update(MeanGoNS=MS, MeanRustNS=0, MeanHistoricalRustNS=0, MeanCurrentRustNS=0, MeanDispatchNS=0,
                      Runtime=dict(HeapObjectsBytes=123, GCCycles=0, GCPausesGE1ms=0, RunnableWaitGE1ms=0))
             windows.append(x)
@@ -41,8 +49,10 @@ def profile():
     m = dict(reads=reads, updates=updates, read_seconds=rs, update_seconds=us, write_stages=stages, failed=0,
              peak_read_workers=8, statistics_stalls=0, offered=800, offered_per_s=200, elapsed_s=4, drain_ns=0, achieved_per_s=200)
     cfg = dict(ReadRate=100, UpdateRate=100, Concurrency=8, QueueWindow=250*MS, Duration=4*SECOND, Warmup=0)
+    usage = dict(elapsed_s=8, user_cpu_s=1.5, system_cpu_s=0.5, cpu_s=2,
+                 cpu_s_per_elapsed_s=0.25, peak_rss_bytes=4096)
     return dict(workload=dict(config=cfg, base_version=1, measurement_start_version=1, last_ack_version=401, measurement=m),
-                resources=dict(client=dict(exit_code=0)))
+                resources=dict(client=dict(usage, exit_code=0), server=dict(usage, exit_code=-15)))
 
 
 class SoakTests(unittest.TestCase):
@@ -56,6 +66,107 @@ class SoakTests(unittest.TestCase):
             audit(d, hour=True)
         d["pause"] = {"process": "client"}
         self.assertIn("diagnostic pause", audit(d)["issues"])
+
+    def test_pair_identity_and_same_calls(self):
+        for change in (
+                lambda r: r.pop("FirstPairs"),
+                lambda r: r["FirstPairs"].pop(),
+                lambda r: r["FirstPairs"].append(r["FirstPairs"][-1]),
+                lambda r: r["FirstPairs"][0].update(RequestID=1),
+                lambda r: r["FirstPairs"][1].update(RequestID=1_000_001),
+                lambda r: r["FirstPairs"][-1].update(RequestID=1_000_017),
+                lambda r: r["FirstPairs"][0].update(Version=402),
+                lambda r: r["FirstPairs"][0].update(GoNS=2**63, RustNS=2**63),
+                lambda r: r["CallNS"].update(N=400.0),
+                lambda r: r["FirstPairs"][0].update(RustNS=-1, DifferenceNS=MS+1),
+                lambda r: r["FirstPairs"][0].update(DifferenceNS=1),
+                lambda r: r["PairedGoNS"].update(P99=2*MS),
+                lambda r: r["CallNS"].update(P50=0)):
+            d = profile()
+            change(d["workload"]["measurement"]["reads"])
+            with self.assertRaises(ValueError):
+                audit(d)
+
+    def test_window_contradictions(self):
+        m = profile()["workload"]["measurement"]
+        w = m["read_seconds"][0]
+        r = m["reads"]
+        r["FirstPairs"][0].update(GoNS=2*MS, RustNS=2*MS)
+        with self.assertRaisesRegex(ValueError, "paired call maximum"):
+            audit_pairs(m, 1_000_000, 1, 401)
+        w["SlowestCall"].update(GoNS=2*MS, RustNS=2*MS)
+        r["FirstPairs"][1].update(GoNS=2*MS, RustNS=2*MS)
+        with self.assertRaisesRegex(ValueError, "paired sample rank"):
+            audit_pairs(m, 1_000_000, 1, 401)
+        for key in ("CallNS", "PairedGoNS"):
+            r[key]["P99"] = 2*MS
+        with self.assertRaisesRegex(ValueError, "window ranks"):
+            audit_pairs(m, 1_000_000, 1, 401)
+
+    def test_small_prefix_with_failures_and_skipped_ids(self):
+        m = profile()["workload"]["measurement"]
+        r = m["reads"]
+        r.update(Successful=2, Attempted=3)
+        r["CallNS"].update(N=3, P95=3*MS, P99=3*MS)
+        for key in ("PairedGoNS", "PairedRustNS", "PairedDifferenceNS"):
+            r[key]["N"] = 2
+        r["FirstPairs"] = r["FirstPairs"][:2]
+        slow = dict(RequestID=1, Version=2, GoNS=MS, RustNS=MS)
+        m["read_seconds"] = [dict(First=0, Offered=3, Verified=2, SlowestCall=slow, SlowestResponse=slow,
+                                  CallNS=r["CallNS"], PairedRustNS=r["PairedRustNS"])]
+        r["FirstPairs"][0].update(RequestID=1, Version=2)
+        r["FirstPairs"][1].update(RequestID=3, Version=1)
+        audit_pairs(m, 0, 1, 2)
+        r["CallNS"]["P95"] = MS  # both upper percentiles select the third observation
+        with self.assertRaisesRegex(ValueError, "paired sample rank"):
+            audit_pairs(m, 0, 1, 2)
+        r["CallNS"]["P95"] = 3*MS
+        r["PairedGoNS"]["P99"] += 1
+        with self.assertRaisesRegex(ValueError, "paired sample rank"):
+            audit_pairs(m, 0, 1, 2)
+        r.update(Successful=0, Attempted=0, CallNS=None, PairedGoNS=None, PairedRustNS=None)
+        del r["FirstPairs"]
+        audit_pairs(m, 0, 1, 2)
+
+    def test_warmup_and_measurement_use_separate_ids(self):
+        d = profile()
+        w = d["workload"]
+        w["config"]["Warmup"] = 4*SECOND
+        w["warmup"] = deepcopy(w["measurement"])
+        w.update(measurement_start_version=401, last_ack_version=801)
+        for pair in w["warmup"]["reads"]["FirstPairs"]:
+            pair["RequestID"] -= 1_000_000
+        for pair in w["measurement"]["reads"]["FirstPairs"]:
+            pair["Version"] = 401
+        self.assertEqual(audit(d)["issues"], [])
+        w["measurement"]["reads"]["FirstPairs"] = w["warmup"]["reads"]["FirstPairs"]
+        with self.assertRaisesRegex(ValueError, "paired request ID"):
+            audit(d)
+
+    def test_process_resources(self):
+        for who in ("server", "client"):
+            for key, value in (("peak_rss_bytes", 0), ("peak_rss_bytes", True),
+                               ("elapsed_s", 0), ("user_cpu_s", -1), ("system_cpu_s", None),
+                               ("cpu_s", 3), ("cpu_s_per_elapsed_s", 0.5),
+                               ("cpu_s", float("inf")), ("user_cpu_s", float("nan"))):
+                with self.subTest(process=who, field=key, value=value):
+                    d = profile()
+                    d["resources"][who][key] = value
+                    with self.assertRaises(ValueError):
+                        audit(d)
+            d = profile()
+            d["resources"][who].update(elapsed_s=1, cpu_s_per_elapsed_s=2)
+            with self.assertRaisesRegex(ValueError, "process lifetime"):
+                audit(d)
+            for key in ("peak_rss_bytes", "cpu_s", "user_cpu_s", "system_cpu_s", "cpu_s_per_elapsed_s"):
+                d = profile()
+                del d["resources"][who][key]
+                with self.assertRaises(ValueError):
+                    audit(d)
+        d = profile()
+        del d["resources"]["server"]
+        with self.assertRaises(ValueError):
+            audit(d)
 
     def test_refuse_partial_or_altered_statistics(self):
         for change in (lambda m: m.update(statistics_error="disk full"),

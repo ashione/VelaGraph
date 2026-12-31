@@ -9,6 +9,14 @@ from test_check_temporal_soak import profile
 def traced(rust=4):
     d = profile()
     m = d["workload"]["measurement"]
+    for pair in m["reads"]["FirstPairs"]:
+        pair.update(GoNS=24+rust, RustNS=rust, DifferenceNS=24)
+    for key, ns in (("CallNS", 24+rust), ("PairedGoNS", 24+rust), ("PairedRustNS", rust), ("PairedDifferenceNS", 24)):
+        m["reads"][key].update(P50=ns, P95=ns, P99=ns)
+    for w in m["read_seconds"]:
+        for key in ("CallNS", "PairedRustNS"):
+            w[key] = dict(m["reads"][key], N=100)
+        w["SlowestCall"].update(GoNS=25+rust, RustNS=rust)
     lanes = []
     for i, kind in [(j, "read") for j in range(8)] + [(8, "commit"), (8, "probe")]:
         n = 50 if i < 8 else 400
@@ -18,7 +26,7 @@ def traced(rust=4):
                          GetConnNS=2, WriteNS=2, FirstByteNS=11+rust, DownloadNS=1,
                          DispatchNS=1, RustParseNS=1, RustNS=rust, RustSerializeNS=1,
                          RustResumeNS=2, ToWriteNS=1, SendNS=2)
-        p = dict(intervals, RequestID=rid, ID=token, ServerID=token, ReceiptID=token, Worker=i,
+        p = dict(intervals, RequestID=rid, Version=1, ID=token, ServerID=token, ReceiptID=token, Worker=i,
                  DueNS=i*SECOND//100 if i < 8 else 0, Kind=kind, StartLagNS=7, ReleaseLagNS=2,
                  QueueNS=4, RustStartUnixNS=100, RustHandlerNS=6+rust)
         complete = n - int(kind != "commit")
@@ -35,6 +43,13 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(audit["issues"], [])
         self.assertEqual(len(points), 10)
         self.assertEqual(audit["measurement"]["trace"]["read"]["Receipts"], 392)
+
+    def test_sample_must_match_retained_read_pair(self):
+        for change in (dict(Version=2), dict(GoNS=29, DifferenceNS=25)):
+            d = traced()
+            d["workload"]["measurement"]["reads"]["FirstPairs"][0].update(change)
+            with self.assertRaisesRegex(ValueError, "trace pair"):
+                validate(d)
 
     def test_invalid_sample(self):
         for key, value in (("Worker", 3), ("RequestID", 0), ("ServerID", 9),
