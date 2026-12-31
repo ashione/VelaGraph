@@ -238,12 +238,10 @@ fn replay(journal: &mut Journal, event: Command) -> anyhow::Result<()> {
     journal.replay_event(event).map_err(history_error)
 }
 fn event_size(event: &Command) -> anyhow::Result<usize> {
-    let bytes = serde_json::to_vec(event)?.len();
-    anyhow::ensure!(
-        bytes <= MAX_REQUEST_EVENT_BYTES,
-        "ledger event exceeds existing bound"
-    );
-    Ok(bytes)
+    // Count compact JSON without materializing a throwaway copy. The raw walk
+    // still re-encodes into an exact-size slice and checks it before hashing.
+    crate::capacity_policy::canonical_size(event, MAX_REQUEST_EVENT_BYTES)
+        .map_err(|_| anyhow::anyhow!("ledger event exceeds existing bound"))
 }
 fn fits(count: usize, bytes: usize, next_bytes: usize) -> bool {
     count < MAX_HISTORY_PAGE_EVENTS && next_bytes <= MAX_HISTORY_PAGE_BYTES - bytes
@@ -5137,7 +5135,9 @@ mod tests {
             for event in &events {
                 // This width upper bound deliberately ignores Plan validity: no
                 // valid event can require a wider integer, array, or payload.
-                assert!(event_size(event).unwrap() <= MAX_REQUEST_EVENT_BYTES);
+                let encoded = serde_json::to_vec(event).unwrap();
+                assert!(encoded.len() <= MAX_REQUEST_EVENT_BYTES);
+                assert_eq!(event_size(event).unwrap(), encoded.len());
             }
             let row = Row {
                 version: domain.cohort.profile.storage_format(),
@@ -5183,6 +5183,20 @@ mod tests {
         assert_eq!(serde_json::to_vec(&event).unwrap().len(), target);
         event
     }
+    #[test]
+    fn event_size_checks_the_individual_limit_before_row_partitioning() {
+        let exact = event_with_size(MAX_REQUEST_EVENT_BYTES);
+        assert_eq!(event_size(&exact).unwrap(), MAX_REQUEST_EVENT_BYTES);
+        let excess = event_with_size(MAX_REQUEST_EVENT_BYTES + 1);
+        // The oversized command alone would still fit the 4 MiB page.
+        assert!(event_size(&excess).is_err());
+        let error = row_end(&[excess], 0).unwrap_err();
+        assert_eq!(
+            super::super::ledger_read_error(error),
+            D1Error::EventLedgerHistory
+        );
+    }
+
     #[test]
     fn exact_count_and_byte_partition_boundaries_are_greedy() {
         for count in [31, 32, 33] {

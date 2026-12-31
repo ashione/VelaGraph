@@ -209,6 +209,21 @@ Loss, failed verification and missing evidence cannot supply a breakdown.
 The 64-report limit is unchanged. Only successful, matched singleton calls
 are used in this comparison. No report is emitted per event or per segment.
 
+### Counting ledger bytes without a temporary vector
+
+The ledger size pass uses the same bounded JSON counter as journal history.
+Previously it encoded each command into a temporary vector just to obtain its
+length. This removes that allocation at each ledger sizing site, including
+tail checks and staging. The counter enforces the 2 MiB command limit while
+counting. Row admission keeps its 32-event, 4 MiB and lifetime checks.
+
+The raw walk still serializes the command again into the exact-size buffer
+used for hashing. It independently rejects both short and long encodings.
+Canonical row comparison, complete hash-chain verification and semantic replay
+are unchanged. No bytes or verdicts are cached across reads. The walk timer
+includes all of this scan's callbacks, so changes in that interval alone
+cannot quantify allocation cost or predict throughput.
+
 ### Paired cost of the durable observer
 
 Run this optional comparison from a clean checkout on one host. Set
