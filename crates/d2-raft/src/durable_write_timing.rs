@@ -49,17 +49,44 @@ pub struct Instance {
     pub incarnation: [u8; 16],
 }
 
+/// The complete member ledger walk inside archive verification, including
+/// projection and decision checks performed by its callback. Counts describe
+/// the verified ledger prefix, not physical I/O or the incoming write batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerWalk {
+    pub begin_ns: u64,
+    pub end_ns: u64,
+    pub events: u64,
+    pub segments: u64,
+    pub encoded_bytes: u64,
+}
+
 /// Monotonic marks on the same local clock as the enclosing report.
 /// Each mark covers the batch as a whole, even with multiple commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyMarks {
+    /// Absent in older reports. Both endpoints use the enclosing sink clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_walk: Option<LedgerWalk>,
     pub archive_verified_ns: u64,
     pub entries_begin_ns: u64,
     pub entries_end_ns: u64,
 }
 
-pub(crate) struct ApplyTrace {
+pub(crate) struct ArchiveTrace {
+    origin: Instant,
     pub begin: Instant,
+    pub walk: Option<LedgerWalk>,
+}
+
+impl ArchiveTrace {
+    pub(crate) fn now_ns(&self) -> u64 {
+        nanos(self.origin.elapsed())
+    }
+}
+
+pub(crate) struct ApplyTrace {
+    pub archive: ArchiveTrace,
     pub archive_verified: Instant,
     pub entries_begin: Instant,
     pub entries_end: Instant,
@@ -136,6 +163,14 @@ impl Sink {
         self
     }
 
+    pub(crate) fn begin_archive(&self) -> ArchiveTrace {
+        ArchiveTrace {
+            origin: self.origin,
+            begin: Instant::now(),
+            walk: None,
+        }
+    }
+
     pub(crate) fn measure<T, E>(
         &self,
         kind: Kind,
@@ -152,8 +187,9 @@ impl Sink {
             batch,
             instance: self.instance,
             write_start_ns: nanos(start - self.origin),
-            apply_begin_ns: apply.as_ref().map(|t| nanos(t.begin - self.origin)),
+            apply_begin_ns: apply.as_ref().map(|t| nanos(t.archive.begin - self.origin)),
             apply_marks: apply.map(|t| ApplyMarks {
+                ledger_walk: t.archive.walk,
                 archive_verified_ns: nanos(t.archive_verified - self.origin),
                 entries_begin_ns: nanos(t.entries_begin - self.origin),
                 entries_end_ns: nanos(t.entries_end - self.origin),
@@ -193,13 +229,23 @@ mod tests {
             last: id,
             count: 1,
         };
+        let mut archive = sink.begin_archive();
+        let begin_ns = nanos(archive.begin - sink.origin);
+        archive.walk = Some(LedgerWalk {
+            begin_ns: archive.now_ns(),
+            end_ns: archive.now_ns(),
+            events: 4,
+            segments: 1,
+            encoded_bytes: 100,
+        });
         let trace = ApplyTrace {
-            begin: sink.origin,
+            archive,
             archive_verified: Instant::now(),
             entries_begin: Instant::now(),
             entries_end: Instant::now(),
         };
         let expected = ApplyMarks {
+            ledger_walk: trace.archive.walk,
             archive_verified_ns: nanos(trace.archive_verified - sink.origin),
             entries_begin_ns: nanos(trace.entries_begin - sink.origin),
             entries_end_ns: nanos(trace.entries_end - sink.origin),
@@ -210,17 +256,30 @@ mod tests {
         );
         let report = reports.drain().pop().unwrap();
         assert!(!report.ok);
-        assert_eq!(report.apply_begin_ns, Some(0));
+        assert_eq!(report.apply_begin_ns, Some(begin_ns));
         assert_eq!(report.apply_marks, Some(expected));
         assert!(expected.entries_end_ns <= report.write_start_ns);
         let mut legacy = serde_json::to_value(report).unwrap();
+        legacy["apply_marks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ledger_walk")
+            .unwrap();
+        let prior: Report = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            prior.apply_marks,
+            Some(ApplyMarks {
+                ledger_walk: None,
+                ..expected
+            })
+        );
         legacy
             .as_object_mut()
             .unwrap()
             .remove("apply_marks")
             .unwrap();
         let old: Report = serde_json::from_value(legacy).unwrap();
-        assert_eq!(old.apply_begin_ns, Some(0));
+        assert_eq!(old.apply_begin_ns, Some(begin_ns));
         assert_eq!(old.apply_marks, None);
     }
 

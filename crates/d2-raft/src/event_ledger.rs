@@ -2,6 +2,7 @@
 //! Raw commands are replayed with the original admission and reservation rules.
 //! The full namespace is closed: no derived index or archived snapshot is a fallback.
 use crate::d1::D1State;
+use crate::durable_write_timing::{ArchiveTrace, LedgerWalk};
 use crate::participant_writes::Authority;
 use crate::request_index::{RecoveredRequest, RequestLookup};
 use crate::target_evidence::{TargetEvidence, TargetRecord};
@@ -928,6 +929,7 @@ fn verify_active_inner<'db, 'cut>(
         db,
         cut,
         retain_member_tail,
+        None,
         ArchiveQueries::default(),
         |_| {},
     )
@@ -951,7 +953,7 @@ pub(super) fn verify_member_prefix(
         cut.descriptor.domain.cohort.clone(),
         version,
     );
-    verify_active_observed(db, cut, false, ArchiveQueries::default(), |tx| {
+    verify_active_observed(db, cut, false, None, ArchiveQueries::default(), |tx| {
         collector.observe(tx)
     })?;
     collector
@@ -1006,6 +1008,7 @@ pub(super) fn verify_coordinator_command<'db, 'cut>(
         db,
         cut,
         false,
+        None,
         ArchiveQueries::admission(*id, *transaction_id),
         |_| {},
     )
@@ -1016,6 +1019,7 @@ pub(super) fn verify_member_command<'db, 'cut>(
     db: &'db DB,
     cut: &'cut PublishedArchiveCut,
     command: Option<&crate::D1Command>,
+    timing: Option<&mut ArchiveTrace>,
 ) -> Result<(VerifiedArchive<'db, 'cut>, Vec<Transaction>), D1Error> {
     use crate::D1Command;
     if cut.descriptor.domain.role != Role::Member {
@@ -1044,13 +1048,14 @@ pub(super) fn verify_member_command<'db, 'cut>(
         },
         _ => {}
     }
-    verify_active_observed(db, cut, true, queries, |_| {})
+    verify_active_observed(db, cut, true, timing, queries, |_| {})
 }
 
 fn verify_active_observed<'db, 'cut>(
     db: &'db DB,
     cut: &'cut PublishedArchiveCut,
     retain_member_tail: bool,
+    timing: Option<&mut ArchiveTrace>,
     mut queries: ArchiveQueries,
     mut observe_terminal: impl FnMut(&Transaction),
 ) -> Result<(VerifiedArchive<'db, 'cut>, Vec<Transaction>), D1Error> {
@@ -1099,6 +1104,7 @@ fn verify_active_observed<'db, 'cut>(
         let mut overflowed_tail = false;
         let mut projection = OrderedTerminals::new(domain.cohort.profile);
         let mut failed_decision = None;
+        let timer = timing.map(|trace| (trace.now_ns(), trace));
         let result = walk(&snapshot, &cut.descriptor, |event, _, _| {
             queries.observe_keys(&event);
             projection.observe(&event, &mut |tx| {
@@ -1122,6 +1128,7 @@ fn verify_active_observed<'db, 'cut>(
                 Ok(())
             })
         });
+        let measured = timer.map(|(start, trace)| (start, trace.now_ns(), trace));
         if let Some(error) = failed_decision {
             return Err(decision_error(error));
         }
@@ -1138,6 +1145,16 @@ fn verify_active_observed<'db, 'cut>(
                 .any(|(offset, tx)| tx.ordinal != tail_after + offset as u64 + 1)
         {
             return Err(D1Error::EventLedgerHistory);
+        }
+        // Only retain sizes and marks after the complete verification succeeds.
+        if let Some((begin_ns, end_ns, trace)) = measured {
+            trace.walk = Some(LedgerWalk {
+                begin_ns,
+                end_ns,
+                events: cut.descriptor.event_count,
+                segments: cut.descriptor.segment_count,
+                encoded_bytes: cut.descriptor.encoded_bytes,
+            });
         }
         tail
     } else if queries.by_id.is_empty() {
@@ -3198,7 +3215,23 @@ mod tests {
                 mode_id: [7; 16],
                 page: Box::new(page),
             };
-            let (verified, _) = verify_member_command(&db, &cut, Some(&command)).unwrap();
+            let (sink, _reports) = crate::durable_write_timing::channel();
+            let mut trace = sink.begin_archive();
+            let walks = raw_walks();
+            let (verified, _) =
+                verify_member_command(&db, &cut, Some(&command), Some(&mut trace)).unwrap();
+            assert_eq!(raw_walks(), walks + 1);
+            let walk = trace.walk.unwrap();
+            assert!(walk.begin_ns <= walk.end_ns && walk.end_ns <= trace.now_ns());
+            assert_eq!(walk.events, journal.events().len() as u64);
+            let raw = rows(&db);
+            assert_eq!(walk.segments, raw.len() as u64);
+            assert_eq!(
+                walk.encoded_bytes,
+                raw.iter()
+                    .map(|(k, v)| (k.len() + v.len()) as u64)
+                    .sum::<u64>()
+            );
             let suffix = [begin(3000), decide(3000, Decision::Abort)];
             for key in [
                 LookupKey::Request(original.id),
@@ -3225,7 +3258,15 @@ mod tests {
             // A new operation must verify even when the requested record was
             // successfully projected before damage elsewhere in the archive.
             db.put(&rows(&db)[0].0, b"{}").unwrap();
-            assert!(verify_member_command(&db, &cut, Some(&command)).is_err());
+            let mut failed = sink.begin_archive();
+            let expected = verify_member_command(&db, &cut, Some(&command), None)
+                .err()
+                .unwrap();
+            assert_eq!(
+                verify_member_command(&db, &cut, Some(&command), Some(&mut failed)).err(),
+                Some(expected)
+            );
+            assert!(failed.walk.is_none());
         }
     }
 

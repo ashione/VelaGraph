@@ -161,13 +161,14 @@ singleton PrepareRetained entry.
 | Duration | Work included |
 | --- | --- |
 | `archive_ns` | Apply entry, first-command inspection and member archive verification |
-| `tail_setup_ns` | Tail projection and checks, overlay and batch setup |
+| `tail_setup_ns` | Checkpoint tail projection and checks, overlay and batch setup |
 | `entries_ns` | Entire entry loop including reduction and result collection |
 | `stage_ns` | Candidate validation, ledger and metadata staging, batch finalization and write setup |
 
 Use the original total or its breakdown once. These are elapsed times including
-scheduling and any local reads, with three extra diagnostic clock reads per
-completed batch. They do not isolate CPU, queueing, fsync or publication.
+scheduling and any local reads. The three marks above and two ledger walk
+marks below cost five extra clock reads per completed batch. They do not
+isolate CPU, queueing, fsync or publication.
 A failure before the database call produces no write report. Appends and
 older JSON samples have no `apply_marks` and cannot supply this breakdown.
 The optional field extends the in-process Rust report, so literal constructors
@@ -178,6 +179,35 @@ cargo test --locked -p replicated-graph --test managed_process \
   managed_storage_timing::matches_prepare_append_and_apply_to_public_receipt \
   -- --ignored --exact --nocapture --test-threads=1
 ```
+
+### Member ledger walk within archive verification
+
+In the four singleton samples from [#552](https://github.com/ashione/VelaGraph/pull/552),
+the archive interval accounted for 63.5–78.3% of pre-write elapsed time.
+The same opt-in diagnostic now brackets the existing member ledger walk
+with two more monotonic clock reads per batch. It does not start an extra
+scan. Use the process command above and read each `prepare-storage` line.
+
+| Part of `archive_ns` | Work included |
+| --- | --- |
+| `before_walk_ns` | Apply entry, command inspection, snapshot and checkpoint checks, decision iterator setup |
+| `ledger_walk_ns` | Ledger scan, decoding, canonical checks and hashing, including projections, decision checks and tail collection inside the callback |
+| `after_walk_ns` | Projection and decision completion, terminal tail validation and return to member apply |
+
+The three parts sum to `archive_ns`. Do not add them to that parent or to
+`apply_prewrite_ns`. They include scheduling and cannot isolate CPU, physical
+I/O or individual callbacks. `apply.apply_marks.ledger_walk` also carries
+the verified prior prefix's event and segment counts and encoded ledger
+key/value bytes. These describe the input to one batch, regardless of its
+entry count. In this serial fixture the event count must match the exact
+PrepareRetained cut reopened from disk. Concurrent workloads can have later
+local history.
+
+Older JSON lacking the optional walk decodes with unknown timing. Rust
+`ApplyMarks` literals need `ledger_walk: None` when no observation exists.
+Loss, failed verification and missing evidence cannot supply a breakdown.
+The 64-report limit is unchanged. Only successful, matched singleton calls
+are used in this comparison. No report is emitted per event or per segment.
 
 ### Paired cost of the durable observer
 
@@ -205,7 +235,8 @@ Each interval runs from the client request through the decoded reply or
 error. The first two writes must be visible at ordinals 1 and 2. Retrying
 the first ID must reproduce its full receipt. Changing the vertex under
 that ID must return Identity. Status must still match, latest must be V2,
-and both the retained V0 and fixed V2 must read correctly on both shards.
+and the retained V0, fixed V1 and fixed V2 must read correctly on both shards.
+Point reads and full vertex label traversals run outside the timed calls.
 The disk and singleton checks above apply to each cohort. Only use a
 complete passing run. Process counters bracket the four calls together
 and include concurrent work. Missing counters are unknown. Report counts
