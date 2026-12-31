@@ -87,21 +87,56 @@ async fn expect_cut(rpc: &GatewayClient, session: &Session, version: u64) -> any
         else {
             anyhow::bail!("expected a fixed query result")
         };
-        let expected = if version == 0 {
-            vec![]
-        } else {
+        let present = version >= if partition == 7 { 1 } else { 2 };
+        let expected = if present {
             vec![vertex(partition)]
+        } else {
+            vec![]
         };
         assert_eq!(&actual, session);
         assert_eq!(data.rows, expected);
         assert_eq!(data.completeness, QueryCompleteness::Unverified);
     }
+    // An unqualified V() enumerates both partitions, including any stray replay vertex.
+    let query = Query {
+        partition: 7,
+        text: "g.V().label()".into(),
+    };
+    let Reply::Traverse {
+        session: returned,
+        query: echo,
+        data,
+    } = rpc
+        .request(
+            Operation::Traverse {
+                session: session.clone(),
+                query: query.clone(),
+            },
+            BUDGET,
+        )
+        .await?
+    else {
+        anyhow::bail!("expected a fixed traversal")
+    };
+    assert_eq!(&returned, session);
+    assert_eq!(echo, query);
+    assert_eq!(data.completeness, QueryCompleteness::Unverified);
+    let labels = match version {
+        0 => vec![],
+        1 => vec![value(7, 1, "person")],
+        2 => vec![value(7, 1, "person"), value(8, 1, "person")],
+        _ => anyhow::bail!("unexpected fixture version"),
+    };
+    assert_eq!(data.rows, labels);
     Ok(())
 }
 
 /// Resolve the public receipt against the actual stored command after its owner exits.
 /// Keep transaction IDs and command contents out of the diagnostic output.
-async fn receipt_log_id(node: &mut Process, tx: [u8; 16]) -> anyhow::Result<openraft::LogId<u64>> {
+async fn receipt_log_id(
+    node: &mut Process,
+    tx: [u8; 16],
+) -> anyhow::Result<(openraft::LogId<u64>, u64)> {
     use openraft::{storage::RaftLogStorage, RaftLogReader};
     node.stop()?;
     let data = node.directory.path().join("data");
@@ -120,10 +155,10 @@ async fn receipt_log_id(node: &mut Process, tx: [u8; 16]) -> anyhow::Result<open
         {
             assert_eq!(p.request.request_id, tx);
             assert_eq!(p.participant.shard, node.shard);
-            matches.push(entry.log_id);
+            matches.push((entry.log_id, p.cut.event_count));
         }
     }
-    let [id] = matches.as_slice() else {
+    let [(id, cut_events)] = matches.as_slice() else {
         anyhow::bail!("expected exactly one retained prepare on disk");
     };
     let applied = state.applied().await.context("unapplied")?;
@@ -131,9 +166,9 @@ async fn receipt_log_id(node: &mut Process, tx: [u8; 16]) -> anyhow::Result<open
     assert!(applied.index >= id.index && committed.index >= id.index);
     eprintln!(
         "disk-check {}",
-        serde_json::json!({"pid":node.child.id(),"group":node.shard,"prepare":id,"applied":applied,"committed":committed})
+        serde_json::json!({"pid":node.child.id(),"group":node.shard,"prepare":id,"cut_events":cut_events,"applied":applied,"committed":committed})
     );
-    Ok(*id)
+    Ok((*id, *cut_events))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -237,6 +272,10 @@ async fn compare(modes: &[bool], warmups: usize) -> anyhow::Result<()> {
         rpc.request(Operation::Close { session: latest }, BUDGET)
             .await?;
         expect_cut(&rpc, &old, 0).await?;
+        let middle = session(&rpc, Some(1)).await?;
+        expect_cut(&rpc, &middle, 1).await?;
+        rpc.request(Operation::Close { session: middle }, BUDGET)
+            .await?;
         let new = session(&rpc, Some(2)).await?;
         expect_cut(&rpc, &new, 2).await?;
         rpc.request(Operation::Close { session: old }, BUDGET)
@@ -254,7 +293,7 @@ async fn compare(modes: &[bool], warmups: usize) -> anyhow::Result<()> {
             let (reports, dropped) = drain(node).await?;
             assert_eq!(dropped, 0);
             report_counts.insert(node.shard, reports.len());
-            let id = receipt_log_id(node, tx).await?;
+            let (id, cut_events) = receipt_log_id(node, tx).await?;
             assert_eq!(id.leader_id.term, leader.term);
             if enabled {
                 let single = |kind| -> anyhow::Result<Report> {
@@ -288,8 +327,16 @@ async fn compare(modes: &[bool], warmups: usize) -> anyhow::Result<()> {
                 let marks = apply
                     .apply_marks
                     .context("missing member apply boundaries")?;
+                let walk = marks.ledger_walk.context("missing member ledger walk")?;
+                // No concurrent writer in this fixture. The retained cut is the whole prefix.
+                assert_eq!(walk.events, cut_events);
+                assert!(
+                    walk.segments > 0 && walk.segments <= walk.events && walk.encoded_bytes > 0
+                );
                 assert!([
                     apply_begin,
+                    walk.begin_ns,
+                    walk.end_ns,
                     marks.archive_verified_ns,
                     marks.entries_begin_ns,
                     marks.entries_end_ns,
@@ -305,6 +352,9 @@ async fn compare(modes: &[bool], warmups: usize) -> anyhow::Result<()> {
                     "intervening_unknown_ns":apply_begin-append_end,
                     "apply_prewrite_ns":apply.write_start_ns-apply_begin,
                     "archive_ns":marks.archive_verified_ns-apply_begin,
+                    "before_walk_ns":walk.begin_ns-apply_begin,
+                    "ledger_walk_ns":walk.end_ns-walk.begin_ns,
+                    "after_walk_ns":marks.archive_verified_ns-walk.end_ns,
                     "tail_setup_ns":marks.entries_begin_ns-marks.archive_verified_ns,
                     "entries_ns":marks.entries_end_ns-marks.entries_begin_ns,
                     "stage_ns":apply.write_start_ns-marks.entries_end_ns})
@@ -319,7 +369,7 @@ async fn compare(modes: &[bool], warmups: usize) -> anyhow::Result<()> {
                 "submit_ns":[a_ns,b_ns],"retry_ns":retry_ns,"reject_ns":reject_ns,
                 "before":before,"after":after,"reports":report_counts,"dropped":0,
                 "receipt_ordinals":[one,two],"status_and_retry_ordinal":one,
-                "changed_command":"Identity","checked_views":[0,2],"latest":two})
+                "changed_command":"Identity","checked_views":[0,1,2],"latest":two})
         );
         service.shutdown().await;
     }

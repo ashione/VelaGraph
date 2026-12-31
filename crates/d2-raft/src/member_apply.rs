@@ -170,10 +170,10 @@ impl StateMachine {
             .storage
             .as_ref()
             .ok_or_else(|| fail(anyhow::anyhow!("active member lacks disk")))?;
-        let apply_begin = storage
+        let mut archive = storage
             .write_timing
             .as_ref()
-            .map(|_| std::time::Instant::now());
+            .map(|sink| sink.begin_archive());
         let mut span = None;
         let mut entries = entries.into_iter().peekable();
         let first_command = entries.peek().and_then(|entry| match &entry.payload {
@@ -182,11 +182,11 @@ impl StateMachine {
         });
         let (verified, verified_tail) = self
             .verify_member_archive(sm, |db, cut| {
-                event_ledger::verify_member_command(db, cut, first_command)
+                event_ledger::verify_member_command(db, cut, first_command, archive.as_mut())
             })
             .map_err(|e| fail(anyhow::anyhow!("member archive: {e:?}")))?
             .ok_or_else(|| fail(anyhow::anyhow!("active member lacks publication cut")))?;
-        let verified_at = apply_begin.map(|begin| (begin, std::time::Instant::now()));
+        let verified_at = archive.map(|trace| (trace, std::time::Instant::now()));
         let old_a = sm.d1.as_ref().unwrap().visibility.as_ref().unwrap().applied;
         let domain = &verified.descriptor().domain;
         let identity = crate::decision_segments::CheckpointIdentity {
@@ -233,9 +233,9 @@ impl StateMachine {
         let mut out = Vec::new();
         let mut batch = WriteBatch::default();
         let loop_start =
-            verified_at.map(|(begin, verified)| (begin, verified, std::time::Instant::now()));
+            verified_at.map(|(trace, verified)| (trace, verified, std::time::Instant::now()));
         for entry in entries {
-            if apply_begin.is_some() {
+            if loop_start.is_some() {
                 crate::durable_write_timing::LogBatch::note(&mut span, entry.log_id);
             }
             next.last_applied_log = Some(entry.log_id);
@@ -271,9 +271,9 @@ impl StateMachine {
             }
             out.push(result);
         }
-        let trace = loop_start.map(|(begin, archive_verified, entries_begin)| {
+        let trace = loop_start.map(|(archive, archive_verified, entries_begin)| {
             crate::durable_write_timing::ApplyTrace {
-                begin,
+                archive,
                 archive_verified,
                 entries_begin,
                 entries_end: std::time::Instant::now(),
